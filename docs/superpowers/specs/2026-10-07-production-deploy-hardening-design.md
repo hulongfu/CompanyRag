@@ -1,0 +1,352 @@
+# 上线就绪加固设计（Production Deploy Hardening）v1.0
+
+> 日期：2026-10-07
+> 类型：设计方案（Design Spec）
+> 状态：**已批准**（五段设计逐段批准；四项裁决已按助手推荐定案，见 §0.2）
+> 范围：修复「本地能跑」与「部署出去不会出事」之间的断链 —— 环境变量契约漂移、prod 弱配置无声启动、告警链从抓取第一步即失效、`docker build` / `docker compose up` 无法一键起。**不新增业务功能，不改动 RAG/Agent 主链路逻辑。**
+> 定位前提（用户确认）：本项目下一步**准备真实上线**，且要求 **docker-compose 与 k8s 两套部署形态都能一键起，共用同一份环境变量契约**。
+
+---
+
+## 0. 前置结论与裁决记录
+
+### 0.1 现状定性
+
+主链路代码质量高：全仓 `src/main` + `src/test` 检索 `TODO|FIXME|XXX|HACK|UnsupportedOperationException|@Disabled|@Ignore` 仅命中 2 处历史注释（`company-rag-bootstrap/src/test/java/com/company/rag/bootstrap/MultiRetrieveIntegrationIT.java:18`、`company-rag-rag/src/test/java/com/company/rag/rag/retriever/MultiRetrieveIntegrationTest.java:5`），唯一降级放行痕迹为 `company-rag-rag/.../SqlSchemaValidator.java:58`。**缺口不在业务代码，全部集中在部署与可观测性配置层。**
+
+### 0.2 已定案裁决（均按助手推荐）
+
+| # | 议题 | 裁决 |
+|---|---|---|
+| D1 | 弱配置防护方式 | 只做**统一启动校验器**（prod fail-fast，dev/test 豁免）。不引入 preflight 强度校验（`preflight.sh` 只管必需项存在性，强度判定全部归校验器，见 §1.2）；不采用「删除 yml 默认值以强制注入」策略（会打断本机开发）。§2.3 清空 Redis 明文默认值属泄露止血，不是该策略 |
+| D2 | 范围 | 方案二：可上线 + 契约单一来源 + 告警/变量自检脚本。租户隔离回归网进 CI **不在本次范围**（登记为 §7 后续阶段） |
+| D3 | 指标抓取鉴权 | 拆管理端口 `9081`（方案 B），前提是**不对宿主机发布该端口** |
+| D4 | 镜像构建 | 改**多阶段构建**，使干净 clone 可 `docker compose up --build` 一键起；接受首次构建变慢 |
+| D5 | DB 用户 | 统一为 `company_rag_app`；本机 5433 PG 由用户手动执行 §6.1 一次性 SQL |
+| D6 | 端口 | 保持本机 **5433**（本机 5432 的 PG 无 vector 扩展，不可用） |
+| D7 | `.env.docker.example` | **废弃**，compose 直接消费根目录 `.env` |
+
+### 0.3 一处对早期判断的更正（重要）
+
+初判「`prometheus-rules.yml` 引用的指标名一个都不存在」**不成立**。Micrometer Prometheus 命名约定会把点号转下划线、给 Counter 追加 `_total`，故 `rag.requests.total` → `rag_requests_total`、`rag.cache.hits` → `rag_cache_hits_total` 均为**正确**引用。真实失效项见 §3，范围显著小于初判。
+
+---
+
+## 1. 环境变量契约：按「拓扑 / 凭据」二分
+
+### 1.1 问题事实
+
+同一个「数据库用户」在 6 处取值互不相同：
+
+| 位置 | DB 用户 | DB 端口 |
+|---|---|---|
+| `company-rag-bootstrap/src/main/resources/application.yml:36-37` | `company_rag_app` / 口令默认 `company_rag_app123456` | 5433 |
+| `application-prod.yml:3` | — | 5432 |
+| `.env.example:14` | `company_rag_user` | 5433 |
+| `company-rag-bootstrap/.env.docker.example:20` | `postgres` | 5432 |
+| `docker-compose.yml:9` | `company_rag_user`（容器超管语义） | — |
+| `sql/init.sql:21` | 仅创建 `company_rag_app` | — |
+
+后果：按 `.env.example` 起 compose，应用会以 `company_rag_user` 连接一个**只存在 `company_rag_app`** 的库 → 认证失败。
+
+**根因 A（语义冲突）**：`POSTGRES_USER` 一名两义 —— `docker-compose.yml:9` 用它作 **PostgreSQL 容器超级用户**（官方镜像语义），`application.yml:36` 用它作**应用连接用户**（最小权限、受 RLS 约束）。二者**必须不同值**：若应用用户即超管，`init.sql:155-160` 的 `FORCE ROW LEVEL SECURITY` 对超管不生效，租户隔离静默失效。k8s 侧已分开（`k8s/postgres.yaml:41` 用 `postgres`，`k8s/secret.yaml` 另有 `POSTGRES_SUPERUSER_PASSWORD`），仅 compose 侧混用。
+
+**根因 B（dev profile 绕过契约）**：`application-dev.yml:3` 硬编码 `jdbc:postgresql://localhost:5433/company_rag`，**未使用占位符** —— dev profile 下 `.env` 的 `POSTGRES_HOST/PORT/DB/USER` 四项全部失效，改 `.env` 不生效。契约要成立，此行必须改为占位符形式。
+
+修法（口径明确，避免实现时二次决策）：改为与 `application.yml:35` 完全同构的形式
+
+```yaml
+url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5433}/${POSTGRES_DB:company_rag}
+```
+
+保留 `5433` 作默认值（D6：本机 5432 的 PG 无 vector 扩展），使 `.env` 缺失时本机仍能起。注意 `application.yml:35` 的默认端口同为 5433，而 `application-prod.yml:3` 为 5432 —— 二者不矛盾（前者本机、后者容器内），保持现状不改，仅在 §1.2 的注释约定里说明。
+
+### 1.2 设计：变量分两类，各有唯一来源
+
+| 类别 | 变量 | 唯一来源 | 理由 |
+|---|---|---|---|
+| **拓扑类**（随部署位置变化） | `POSTGRES_HOST`、`POSTGRES_PORT`、`REDIS_HOST`、`REDIS_PORT` | 部署清单：compose 的 `environment:` 写死 `postgres`/`5432`/`redis`/`6379`；k8s ConfigMap 同值；**本机 dev 由 `.env` 提供** | 同一镜像需跑在本机 dev / compose 内网 / k8s 集群内三种网络位置。`POSTGRES_PORT` 会被拼进 JDBC URL，容器内填 5433 必然连不上（pgvector 镜像内部固定监听 5432），故它**不可能**由一份共享 `.env` 同时满足三种拓扑 |
+| **凭据 / 开关类**（与部署位置无关） | `DASHSCOPE_API_KEY`、`SILICONFLOW_API_KEY`、`JWT_SECRET`、`POSTGRES_USER`、`POSTGRES_PASSWORD`、`POSTGRES_SUPERUSER`、`POSTGRES_SUPERUSER_PASSWORD`、`REDIS_PASSWORD`、`GRAFANA_ADMIN_PASSWORD`、SMTP 四项、各业务开关与路径 | `.env`（唯一契约源，由 `.env.example` 定义 key 集合） | 与网络位置无关，一份即可 |
+
+配套约定：
+
+- `.env.example` 保留拓扑类变量但逐条注明「仅本机开发用；容器/k8s 由部署清单覆盖，勿依赖此值」。
+- `scripts/preflight.sh` **只校验凭据/开关类**必需项非空；必需 key 列表**从 `.env.example` 解析得出**（约定：值不得为空或以 `your-` / `sk-your-` / `<` 开头），脚本内不重复硬编码清单，避免两处漂移。
+- k8s Secret/ConfigMap 的 key 名与 `.env` 完全同名（现已部分同名，本次补齐 `REDIS_PASSWORD`、`GRAFANA_ADMIN_PASSWORD`）。
+
+### 1.3 变量改名与拆分
+
+```
+POSTGRES_SUPERUSER / POSTGRES_SUPERUSER_PASSWORD   → 仅 postgres 容器初始化消费（compose / k8s），应用不读，值 = postgres
+POSTGRES_USER / POSTGRES_PASSWORD                  → 仅应用连接消费（application.yml），值 = company_rag_app
+```
+
+`docker-compose.yml:9-10` 相应改为 `POSTGRES_USER: ${POSTGRES_SUPERUSER:?...}` / `POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?...}`。
+
+### 1.4 `.env.docker.example` 废弃
+
+删除 `company-rag-bootstrap/.env.docker.example`，compose 与 k8s 统一消费根目录 `.env`。连带删除 `Dockerfile:52` 对该文件的 COPY（见 §4.3，该 COPY 同时是干净 clone 构建失败的原因之一）。
+
+---
+
+## 2. prod fail-fast 启动校验器
+
+### 2.1 现状（实读 `company-rag-bootstrap/src/main/java/com/company/rag/bootstrap/CompanyRagApplication.java:57-105`）
+
+| 变量 | 当前行为 | prod 下后果 |
+|---|---|---|
+| `JWT_SECRET` | prod 下缺失或等于某固定串 → 抛异常（`:63-74`）✅ | 黑名单仅 1 个串，`changeme` 可通过；长度/Base64 校验另存于 `JwtSecurityValidator`，两处重复 |
+| `POSTGRES_PASSWORD` | **仅 warn**（`:81-91`） | prod 以默认口令 `company_rag_app123456` 起服务 |
+| `DASHSCOPE_API_KEY` | **仅 warn**（`:94-103`） | 以 `default_dashscope_api_key` 一路跑到调 LLM 才 401 |
+| `SILICONFLOW_API_KEY` | **完全不检查** | embedding 首次入库才炸 |
+| `REDIS_PASSWORD` | **完全不检查** | 叠加 §4.2 根因 ⑤ 直接连不上 |
+
+### 2.2 设计
+
+新增 `company-rag-common/src/main/java/com/company/rag/common/config/ProductionConfigValidator.java`（与 `JwtSecurityValidator` 同包），由 `CompanyRagApplication.main()` 在 `SpringApplication.run` **之前**调用（保持现有 fail-fast 时机，可覆盖 `java -jar` 路径），替换现有 `validateProductionEnvironment()` 内联逻辑。
+
+| 变量 | prod 必需 | 判定规则 |
+|---|---|---|
+| `DASHSCOPE_API_KEY` / `SILICONFLOW_API_KEY` | 是 | 非空，且不以 `sk-your-` / `default_` 开头 |
+| `JWT_SECRET` | 是 | 沿用 `JwtSecurityValidator` 的 Base64 + 解码后 ≥32 字节 + 黑名单（黑名单补 `changeme`） |
+| `POSTGRES_PASSWORD` | 是 | 非空，且 ∉ {`company_rag_app123456`, `changeme`, `your_strong_database_password_here`} |
+| `REDIS_PASSWORD` | 是 | 非空（依据 §4.2 根因 ⑤：Redis 服务端将强制 requirepass） |
+| `GRAFANA_ADMIN_PASSWORD` | 否 | 由 compose `${VAR:?}` 拦截（`docker-compose.yml:99` 已是此形态），不重复 |
+
+判定口径：
+
+- **调用形态**：`ProductionConfigValidator` 提供静态入口 `validate(String activeProfile, Function<String,String> envLookup)`，由 `main()` 直接调用（不注册为 Spring Bean）。理由：需在 `SpringApplication.run` 之前执行，此时容器尚不存在。依赖方向合规 —— `company-rag-bootstrap` 依赖 `company-rag-common`（铁律 R1 允许的方向）。
+- 仅当 active profile 含 `prod` 时启用（复用现有 `resolveActiveProfile()`，`CompanyRagApplication.java:115-122`）；dev / test / 无 profile 全部跳过，本地开发与单测不受影响。
+- 失败时抛 `IllegalStateException`，消息包含变量名 + 生成方法提示，**不得打印变量值**（仅可打印掩码，沿用 `JwtSecurityValidator.maskKey` 思路）。
+- 黑名单常量抽到单一位置（`ProductionConfigValidator` 内定义，`JwtSecurityValidator` 引用），消除现有两处重复。
+- `JwtSecurityValidator` **保留**：它校验的是 `JwtProperties` 绑定后的值，覆盖「绕过 `main()` 直接跑测试切片 / 其他启动入口」的场景，两者互补不冲突。
+
+### 2.3 顺带修复：仓库明文口令（根因 ⑥）
+
+`application-dev.yml:60` 与 `application-test.yml:44` 形如 `${REDIS_PASSWORD:<真实口令>}`，两个文件均被 git 跟踪（行长 59 字符，已核实含明文口令）。这违反项目 iron-rules「敏感信息通过环境变量注入」。
+
+改法：默认值清空为 `${REDIS_PASSWORD:}`，真实口令只留 `.env`。
+
+⚠️ **风险（必须声明）**：此项属**已入库的历史凭据**。清空默认值只止血，不撤销泄露。是否轮换该 Redis 口令由用户决定；彻底清除 git 历史需 `git filter-repo` + 强制推送，影响所有协作者，**本设计不将其纳入实施范围**。
+
+---
+
+## 3. 可观测性告警链修复
+
+### 3.1 五条根因（逐条实读核实）
+
+| # | 根因 | 证据 |
+|---|---|---|
+| 0 | **Prometheus 当前根本抓不到数据**：`/actuator/prometheus` 要求认证，而抓取配置无任何 authorization | `company-rag-bootstrap/src/main/java/com/company/rag/bootstrap/config/SecurityConfig.java:117` 为 `.authenticated()`；`prometheus.yml:15-22` 无 `basic_config`/`authorization`。后果：每次抓取 401 → 自定义指标全缺 → `up{job="company-rag"} == 0` **恒成立** → `prometheus-rules.yml:14` 的 `CompanyRagInstanceDown` 在应用健康时持续误报，其余规则因无数据永不触发 |
+| 1 | 两条 P95 告警引用的 `_bucket` 序列不存在 | `prometheus-rules.yml:39,50` 用 `rag_llm_duration_seconds_bucket` / `rag_request_total_seconds_bucket`；全仓检索 `publishPercentileHistogram` / `management.metrics.distribution` 命中 0，Micrometer 默认不导出桶 → `histogram_quantile` 恒空 |
+| 2 | `CompanyRagNoTraffic` 逻辑错 | `prometheus-rules.yml:26` 的 `max_over_time(rag_requests_total[10m]) == 0` 作用在**累计型 Counter** 上，服务收到过 1 个请求后永久 >0，永不告警 |
+| 3 | `CompanyRagCacheHitRateLow` 表达式不自洽 | `prometheus-rules.yml:74-75`：瞬时绝对值 `(misses+hits) > 0` 与 `rate()` 混在同一表达式比较 |
+| 4 | 告警末端本来就空转 | `alertmanager.yml:5` 自述「当前【不实际发送告警邮件】」（163 SMTP 仅 PLAIN，Alertmanager 底层 Go `net/smtp` 只支持 LOGIN/CRAM-MD5） |
+
+### 3.2 抓取鉴权：拆管理端口（D3）
+
+`application.yml` 的 `management` 段（现 `:208-233`）新增：
+
+```yaml
+management:
+  server:
+    port: 9081
+```
+
+`SecurityConfig.java:117` 的 8080 侧鉴权规则**保持不变**（仍 `authenticated()`）。
+
+- compose：app 服务用 `expose: ["9081"]` 而**非** `ports:`；`prometheus.yml:19` 的 target 改为 `app:9081`。
+- k8s：`k8s/deployment.yaml` 增加 `containerPort: 9081`，**不为其建 Service、不对外暴露**；Prometheus 抓取走集群内网（Prometheus 本身的 k8s 清单不在本次范围，见 §7）。
+
+⚠️ **前提假设，必须先实测再继续实现**：Spring Boot 管理端口是子 Web 上下文，其 Security 继承行为需实测确认。验收判据（§6 第 3 项）：`localhost:9081/actuator/prometheus` 返回 200，`localhost:8080/actuator/prometheus` 返回 401。若行为不符（例如 9081 也被拦截，或 8080 规则被一并放开），**退回方案 A**（`/actuator/prometheus` 改 `permitAll()` + 内网 IP 白名单），并在计划中重记该裁决。
+
+⚠️ **风险（必须声明）**：9081 免鉴权的安全前提是**绝不对宿主机发布该端口**。若误写 `ports: "9081:9081"`，等同于把 JVM/流量/连接池指标暴露公网。此项列为 code review 必查点。
+
+### 3.3 规则表达式修复
+
+- 根因 1：`application.yml` 的 `management.metrics.distribution` 段为 `rag.llm.duration` 与 `rag.request.total` 开启 `percentiles-histogram: true`（仅 yml，不改 Java），使 `_bucket` 序列真实存在。
+- 根因 2：改为 `absent(rag_requests_total) or increase(rag_requests_total[10m]) == 0`。
+- 根因 3：统一 `rate()` 口径，前置条件同改 rate 形式：
+  ```
+  sum(rate(rag_cache_misses_total[5m])) / (sum(rate(rag_cache_hits_total[5m])) + sum(rate(rag_cache_misses_total[5m]))) > 0.8
+  ```
+  分母为零时表达式结果为 NaN 不触发告警，符合「无流量不应报缓存命中率低」的预期语义。
+- 根因 4：**本次不引入新告警渠道**（YAGNI）。只做两件事：① `alertmanager.yml` 顶部注释由「文档化占位」改为明确的「当前无有效通知渠道，告警仅在 Alertmanager UI 可见」；② 增加一个名为 `blackhole` 的显式空接收器并让 `route.receiver` 指向它，避免读者误以为邮件会发出。真实发信（换支持 LOGIN 的 SMTP 或接 webhook）单独立项。
+
+### 3.4 指标名自检脚本
+
+新增 `scripts/check-alert-metrics.sh`：从 `prometheus-rules.yml` 抽取所有 `rag_*` 指标基名（剥离 `_total` / `_seconds_bucket` 等后缀），与 `curl -s <管理端口>/actuator/prometheus` 输出的 `# TYPE` 行集合比对；凡「规则引用但端点未暴露」则打印差异并以非零码退出。
+
+作用：把「告警是活的」从口头承诺变成可执行断言 —— 这是本次踩坑（初判与真实失效项不一致）的根治手段。脚本对本地已启动的应用运行，不依赖 CI。
+
+**必须先区分「抓取失败」与「指标缺失」**：脚本先取 HTTP 状态码，非 200 直接以「端点不可达 / 需鉴权」报错退出（否则 §3.1 根因 0 的 401 会被误判成"所有指标都不存在"，掩盖真实差异类型）。两类失败用不同退出码：2 = 抓取失败，3 = 存在未暴露的指标。
+
+---
+
+## 4. 部署链一键起
+
+### 4.1 根因 5：`POSTGRES_USER` 语义冲突
+
+见 §1.1 / §1.3，修复即解。
+
+### 4.2 根因 ⑤：compose 的 Redis 无密码，应用却带密码去连
+
+`docker-compose.yml:22-32` 的 redis 服务无 `requirepass`，而应用读 `REDIS_PASSWORD`（`application.yml:78`、`application-prod.yml:59`）。Redisson 向未设密码的服务端发 `AUTH` 会被直接拒绝（`ERR Client sent AUTH, but no password is set`）→ prod profile 下 compose 起来即崩。
+
+改法：redis 服务加
+
+```yaml
+command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
+```
+
+healthcheck 同步为 `redis-cli -a "$REDIS_PASSWORD" ping`。k8s 侧 `k8s/redis.yaml`（现无 `command`，见 `:19-24`）同步加 `--requirepass`，密码从 Secret 取。
+
+### 4.3 根因 7：镜像构建不可复现
+
+两个独立原因：
+
+1. `Dockerfile:52` `COPY company-rag-bootstrap/.env.docker /app/.env`，而 `.gitignore:25` 正忽略 `.env.docker`（仓库只有 `.env.docker.example`）→ 干净 clone 必失败。随 §1.4 废弃该文件一并删除此 COPY。
+2. `Dockerfile:42` `COPY company-rag-bootstrap/target/*.jar app.jar` 要求先手工 `mvn package`（Dockerfile 头部注释说明这是刻意选择：复用本地 Maven 缓存，构建 2-3 分钟）。这与「一键起」直接冲突。按 D4 改多阶段构建：
+
+```dockerfile
+# 阶段 1：构建
+FROM maven:3.9-eclipse-temurin-17 AS builder
+WORKDIR /build
+COPY maven-settings.xml /root/.m2/settings.xml     # 复用仓库已有的阿里云镜像配置
+COPY pom.xml .
+COPY company-rag-common/pom.xml company-rag-common/
+# ...（其余 7 个模块 pom.xml 同理，先只拷 pom 以最大化依赖层缓存）
+RUN mvn -B -q dependency:go-offline
+COPY . .
+RUN mvn -B -q clean package -DskipTests
+
+# 阶段 2：运行（现有 python3/pip 安装、非 root 用户、目录属主逻辑原样保留）
+FROM docker.m.daocloud.io/library/eclipse-temurin:17-jre
+WORKDIR /app
+# ...（保留现 Dockerfile:15-40、55-94 的依赖安装与用户创建）
+COPY --from=builder /build/company-rag-bootstrap/target/*.jar app.jar
+COPY agent_skills /app/agent_skills
+```
+
+配套要点：
+
+- `.dockerignore` 已含 `target/`（已核实），无需改动；`COPY . .` 因此不会把宿主机构建产物带入镜像层。但 `.dockerignore` 现忽略 `docs/`、`*.md`、`*.sh`、`Dockerfile`、`docker-compose.yml`，对构建无影响，保持不变。
+- 采用 `dependency:go-offline` + 镜像层缓存这条更稳的路，**不引入 `RUN --mount=type=cache`**，以保持构建行为可预测（Docker 28.5.1 已就绪，BuildKit 默认开启，但 cache mount 会掩盖 `go-offline` 未收全依赖的问题）。
+- 保留 `ENV SPRING_PROFILES_ACTIVE=prod`（现 `Dockerfile:89`）与 `ENV PYTHON_EXEC_PATH` / `SKILLS_PATH`（`:83,86`）；凭据全部由 compose `env_file` / k8s Secret 注入。
+- 已知代价（用户接受）：首次构建需在容器内下载全部依赖，明显变慢。
+
+### 4.4 根因 6：compose 的 app 服务缺环境变量注入
+
+`docker-compose.yml:34-40` 仅注入 3 个变量（`DASHSCOPE_API_KEY`、`SILICONFLOW_API_KEY`、`JWT_SECRET`），`POSTGRES_HOST/PORT/DB/USER`、`REDIS_HOST/PORT` 全靠 `application-prod.yml` 的 `localhost` 默认值 → 容器内连不上 postgres 服务。
+
+按 §1.2 二分法改：
+
+```yaml
+  app:
+    build: .
+    env_file: .env                     # 凭据/开关类（唯一契约源）
+    environment:                       # 拓扑类：容器内网固定值，写死
+      SPRING_PROFILES_ACTIVE: prod
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    expose: ["9081"]                   # 仅供 prometheus 内部抓取，不发布到宿主机
+```
+
+`postgres` 服务的 `POSTGRES_USER` / `POSTGRES_PASSWORD` 改用 §1.3 的超管变量；`grafana` 已是 `${GRAFANA_ADMIN_PASSWORD:?...}` 形态（`docker-compose.yml:95`），保持不变。
+
+⚠️ **实现时的易错点（优先级顺序）**：compose 会**自动**加载根目录 `.env` 用于 `${VAR}` 插值，同时 `env_file:` 会把整个文件注入容器。你当前 `.env` 里是 `POSTGRES_HOST=localhost`、`POSTGRES_PORT=5433`、`SPRING_PROFILES_ACTIVE=dev` —— 若不依赖优先级，容器会拿到本机拓扑值而连不上库。保证正确性的机制是：**服务级 `environment:` 优先级高于 `env_file:`**，故上述拓扑类四项必须写在 `environment:` 里（不可只依赖 `env_file`）。验收第 4 项即验证此点。
+
+### 4.5 k8s 侧对齐（仅为「同一份契约」，改动最小）
+
+| 文件 | 改动 |
+|---|---|
+| `k8s/configmap.yaml`（现仅 4 个 key） | 补 `POSTGRES_DB`、`POSTGRES_USER=company_rag_app`，与 compose 写死值同名同义 |
+| `k8s/secret.yaml` | `POSTGRES_PASSWORD` 由 base64("company_rag_app123456")（`:16`）改为占位提示；补 `REDIS_PASSWORD`；`k8s/generate-secret.sh` 增加「拒绝 `changeme`」与 JWT 强度校验 |
+| `k8s/deployment.yaml` | 补 `REDIS_PASSWORD` 注入；补 `containerPort: 9081`（不建 Service） |
+| `k8s/redis.yaml` | 加 `--requirepass`（§4.2） |
+| `k8s/initdb-configmap.yaml` | 与 §4.6 的 init.sql 改造同步（其注释已声明「密码由 postgres 主进程 env 覆盖」） |
+
+### 4.6 `sql/init.sql` 的应用用户口令改为环境变量注入
+
+`sql/init.sql:19-22` 现为 `CREATE USER company_rag_app WITH PASSWORD 'company_rag_app123456';`（硬编码）。改为由环境变量提供：
+
+- `sql/init.sql` → `sql/init.sql.template`，其中口令处替换为占位符 `${APP_DB_PASSWORD}`。
+- 新增 `sql/00-user.sh`：`docker-entrypoint-initdb.d` 内的 `.sh` 会被官方镜像以超管执行，脚本内用 `envsubst` 渲染 template 后 `psql -f`。
+- **为何不直接复用 `POSTGRES_PASSWORD`**：postgres 官方镜像容器内的 `POSTGRES_PASSWORD` 已被占用为**超管口令**语义（compose `:10` 即将注入 `POSTGRES_SUPERUSER_PASSWORD` 的值），复用会自相矛盾。故 postgres 服务额外注入一个**容器内变量** `APP_DB_PASSWORD: ${POSTGRES_PASSWORD:?...}`。注意：`APP_DB_PASSWORD` 只是 postgres 容器内的中转名，**不进入 `.env` 契约**（`.env` 侧仍是唯一的 `POSTGRES_PASSWORD`），与 §1.2「单一契约源」不冲突。
+- compose 挂载点由单文件（`docker-compose.yml:15`）改为挂载整个 `./sql:/docker-entrypoint-initdb.d`。
+- k8s 侧同理：`k8s/postgres.yaml:42-43` 的 `POSTGRES_PASSWORD` 来自 Secret（超管语义），需另加 `APP_DB_PASSWORD` 指向 Secret 的应用口令 key；`k8s/initdb-configmap.yaml` 采用同一渲染方式。
+
+⚠️ **风险（数据库/权限，本次最高风险项）**：`init.sql` 内 `GRANT ... TO company_rag_app`（`:75-76,207-209`）依赖该用户**先存在**。改写后必须严格保持「建用户 → 建表 → 授权 → 启用 RLS（`:155-175`）」顺序，顺序错误会**静默漏授权**（应用运行期报 42501）或**静默漏 RLS**（租户隔离失效）。故 §6 验收必须显式包含一次「跨租户查询被数据库拒绝」的实测，不接受仅「应用启动成功」。
+
+### 4.7 本机 5433 PG 的一次性 SQL（用户手动执行）
+
+见 §6.1。
+
+---
+
+## 5. 明确不做（范围外）
+
+| 项 | 不做理由 |
+|---|---|
+| 租户隔离/RLS 回归测试进 CI（现 `RlsIsolationTest.java:33`、`AuditLogTenantIsolationIT.java:31`、`MultiRetrieveIntegrationIT.java:29` 均被 `@EnabledIfSystemProperty(named="it.pg", matches="true")` 守卫，CI 中静默 Skipped） | 属工程质量而非部署链，需改 CI 服务容器配置；登记为 §7 后续阶段 |
+| JaCoCo 覆盖率门禁收紧（现 `pom.xml:247` 门槛 0.30，且只在默认关闭的 `quality` profile，CI 不加 `-Pquality`） | 同上 |
+| k8s 的 HPA / Ingress / NetworkPolicy / PodDisruptionBudget；Prometheus + Alertmanager + Grafana 的 k8s 清单；Grafana dashboard JSON（仓库当前一个都没有） | ROADMAP L3「生产环境高可用部署」，单独立项 |
+| 真实告警发信渠道（换 SMTP 服务商或 webhook） | 需外部账号决策，单独立项 |
+| git 历史敏感信息清除（`git filter-repo` + 强推） | 影响所有协作者，需用户单独批准 |
+| plan 文档勾选框与代码状态漂移的批量回填（如 `docs/superpowers/plans/2026-09-22-mcp-dynamic-loading.md` 42/42 未勾而 `McpHealthScheduler` 已落地） | 文档治理，与本设计目标正交 |
+
+---
+
+## 6. 验收标准
+
+| # | 验收项 | 验证方式（窄命令，不跑全量套件） |
+|---|---|---|
+| 1 | prod fail-fast 生效 | 新增 `ProductionConfigValidatorTest`（company-rag-common）：① prod + 缺失 key → 抛 `IllegalStateException`；② prod + 完整配置 → 通过；③ dev + 缺失 → 不抛；④ prod + `POSTGRES_PASSWORD=company_rag_app123456` → 抛。仅运行该测试类 |
+| 2 | 指标名自检可用 | ① 修复前对 8080 运行 `scripts/check-alert-metrics.sh` → 退出码 2（401 不可达），证明脚本能区分「抓取失败」与「指标缺失」；② 修复后对 9081 运行 → 退出码 0；③ 临时在 `prometheus-rules.yml` 加一条引用假指标 `rag_nonexistent_total` 的规则再运行 → 退出码 3 并列出该名，随后撤销该临时改动 |
+| 3 | **管理端口行为（§3.2 前提假设）** | `curl -o /dev/null -w %{http_code} localhost:9081/actuator/prometheus` = 200；同法对 8080 = 401。**此项须在其余实现前先行实测** |
+| 4 | compose 一键起 | 干净工作树 `docker compose up --build` → `/actuator/health` 为 UP；Prometheus `up{job="company-rag"}` = 1；`rag_requests_total` 有值；Redis 带密码连接成功（应用日志无 AUTH 错误） |
+| 5 | **RLS 未被削弱** | 以 `company_rag_app` 身份跨租户查询 `rag_document` 返回 0 行（非报错、非全量）；确认 `company_rag_app` 非超管（`SELECT rolsuper FROM pg_roles`） |
+| 6 | 本机 dev 不被打断 | 执行 §6.1 后 `mvn -pl company-rag-bootstrap spring-boot:run` 起得来，能列文档；改 `.env` 的 `POSTGRES_DB` 能生效（验证 §1.1 根因 B 已修） |
+| 7 | 编译不回归 | `mvn -o -q -pl company-rag-common,company-rag-bootstrap -am -DskipTests compile` |
+
+### 6.1 本机 5433 PG 一次性 SQL
+
+以超管在**本机 5433 的 `company_rag` 库**执行（口令自定，需与 `.env` 的 `POSTGRES_PASSWORD` 一致）：
+
+```sql
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'company_rag_app') THEN
+    CREATE USER company_rag_app WITH PASSWORD '<与 .env 的 POSTGRES_PASSWORD 相同>';
+  ELSE
+    ALTER USER company_rag_app WITH PASSWORD '<与 .env 的 POSTGRES_PASSWORD 相同>';
+  END IF;
+END $$;
+
+-- public 系统表授权（对齐 sql/init.sql:75-76,207-209）
+GRANT USAGE ON SCHEMA public TO company_rag_app;
+GRANT SELECT ON public.sys_tenant TO company_rag_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_user, public.audit_log TO company_rag_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO company_rag_app;
+
+-- 各租户 schema 授权（对齐 TenantServiceImpl.java:154-158 的运行期授权）
+-- 对每个已存在的 tenant_{code} schema 重复执行：
+--   GRANT USAGE ON SCHEMA tenant_x TO company_rag_app;
+--   GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA tenant_x TO company_rag_app;
+--   GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA tenant_x TO company_rag_app;
+--   ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_x GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO company_rag_app;
+```
+
+⚠️ 若本机 5433 的库此前一直以 `postgres` 超管运行，其租户 schema 的表 owner 为 `postgres`；上述授权覆盖既有对象，但**新建**表依赖 `ALTER DEFAULT PRIVILEGES` 对该 schema 生效 —— 该语句只对**执行者（postgres）后续创建**的对象生效，与 `TenantServiceImpl.java:157` 的运行期行为一致，故无需额外处理。执行后须跑 §6 第 5、6 项确认。
+
+---
+
+## 7. 后续阶段登记（不在本设计范围）
+
+1. **P0** 租户隔离/RLS 回归网进 CI：CI Job 起 pgvector 容器并传 `-Dit.pg=true`，使 `RlsIsolationTest` / `AuditLogTenantIsolationIT` / `MultiRetrieveIntegrationIT` 真实执行（当前静默 Skipped 易被误读为通过）。
+2. **P1** 质量门禁进构建主线：`-Pquality` 进 CI，JaCoCo 门槛按实际覆盖率阶梯收紧至 ROADMAP 承诺值。
+3. **P2** 真实告警通知渠道。
+4. **P3** k8s 高可用（HPA/Ingress/NetworkPolicy/PDB）+ 可观测性组件的 k8s 清单 + Grafana dashboard。
+5. **P3** SQL 单一事实来源：`sql/init.sql`、`TenantServiceImpl.java:178-288`（新租户建表）、`SchemaMigrationConfig.java`（6 个存量迁移 runner）三处收敛，并处理 Flyway 被 `CompanyRagApplication.java:27-30` 显式 exclude 造成的「配置声明与实际执行相反」。
