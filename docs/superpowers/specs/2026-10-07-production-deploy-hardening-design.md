@@ -25,6 +25,8 @@
 | D5 | DB 用户 | 统一为 `company_rag_app`；本机 5433 PG 由用户手动执行 §6.1 一次性 SQL |
 | D6 | 端口 | 保持本机 **5433**（本机 5432 的 PG 无 vector 扩展，不可用） |
 | D7 | `.env.docker.example` | **废弃**，compose 直接消费根目录 `.env` |
+| D8 | 已泄露凭据（镜像仓库口令 / Redis 口令） | 镜像仓库口令已在公开仓库历史约 2 个月，**本次仅登记不处置**（见 §2.4）；Redis 口令清空 yml 默认值止血 |
+| D9 | RLS 回归网位置 | **不进 CI**（Gitee Go 无 service container 用法证据，见 §5 P0 前置调研）；改为把 `scripts/run-it.sh` 修成可信关卡（§4.7）并作为 §6 第 5 项验收 |
 
 ### 0.3 一处对早期判断的更正（重要）
 
@@ -128,6 +130,15 @@ POSTGRES_USER / POSTGRES_PASSWORD                  → 仅应用连接消费（a
 改法：默认值清空为 `${REDIS_PASSWORD:}`，真实口令只留 `.env`。
 
 ⚠️ **风险（必须声明）**：此项属**已入库的历史凭据**。清空默认值只止血，不撤销泄露。是否轮换该 Redis 口令由用户决定；彻底清除 git 历史需 `git filter-repo` + 强制推送，影响所有协作者，**本设计不将其纳入实施范围**。
+
+### 2.4 已泄露凭据登记（本次仅记录，不处置）
+
+| 凭据 | 位置 | 泄露范围 | 状态 |
+|---|---|---|---|
+| 镜像仓库账号口令（`registry.gitee.com`，用户名 `LongHuDaoChang`） | `.workflow/流水线 -202607241741.yml`（`password:` 字段为明文真实值，引入于 `b81330f` / `6174ea3`，2026-07-26） | **公开**：该文件已存在于 `origin/main`（github.com/hulongfu/CompanyRag 公开仓库）与 `gitee` 远端，公开约 2 个月 | 用户裁决：**暂不处理，仅登记** |
+| Redis 口令（§2.3） | `application-dev.yml:60`、`application-test.yml:44` | 公开（同上两个远端） | 本次清空默认值止血；是否轮换待定 |
+
+⚠️ **必须留档的判断**：镜像仓库口令已进公开历史，**轮换是唯一有效处置**；删除文件或改写 yml 均无法撤销已泄露的凭据。用户已知悉该结论并选择暂不处理，故本设计不改动 `.workflow/*.yml`。若后续决定处置，正确顺序是「先轮换 token → 再把 yml 明文改为 `${GITEE_USERNAME}` / `${GITEE_PASSWORD}`（与 `.gitee/workflows/ci.yml:47-48` 现有写法一致）」；`git filter-repo` + 双远端强推在轮换后收益趋近于零，不建议。
 
 ---
 
@@ -280,7 +291,19 @@ COPY agent_skills /app/agent_skills
 
 ⚠️ **风险（数据库/权限，本次最高风险项）**：`init.sql` 内 `GRANT ... TO company_rag_app`（`:75-76,207-209`）依赖该用户**先存在**。改写后必须严格保持「建用户 → 建表 → 授权 → 启用 RLS（`:155-175`）」顺序，顺序错误会**静默漏授权**（应用运行期报 42501）或**静默漏 RLS**（租户隔离失效）。故 §6 验收必须显式包含一次「跨租户查询被数据库拒绝」的实测，不接受仅「应用启动成功」。
 
-### 4.7 本机 5433 PG 的一次性 SQL（用户手动执行）
+### 4.7 回归关卡前置修复：`scripts/run-it.sh` 存在「假绿」
+
+事实二（RLS 回归网）的落地方式是把 `scripts/run-it.sh` 作为本次验收关卡（CI 侧不可行，见 §5）。但核实后发现**该脚本当前不能作为关卡**，两处硬伤：
+
+1. **容器名与实际部署清单不一致** → 关卡会静默不执行。`scripts/run-it.sh:28-29` 默认 `PG_CONTAINER=docker-pgvector-1`、`REDIS_CONTAINER=docker-redis-1`，而 `docker-compose.yml:6,24` 的 `container_name` 是 `company-rag-postgres` / `company-rag-redis`。用本项目的 compose 起库时，`:57-63` 检测不到容器 → 只 warn 后跳过 IT。
+2. **跳过时仍以成功退出** → 跳过被误读为通过。`:57-63` 与 `:65` 检测失败仅 `warn`，`seed_pg` 失败也只 `warn`，脚本末尾无条件打印「核心租户隔离回归已通过 ✅」且退出码为 0。
+
+这与本设计要根治的「账面与现实相反」是同一类问题，且直接顶在 §4.6 这个最高风险改动的验收口上，故必须一并修（改动很小，属关卡可用性的前置条件）：
+
+- 容器名默认值改为与 `docker-compose.yml` 一致（`company-rag-postgres` / `company-rag-redis`），仍保留 `PG_CONTAINER` / `REDIS_CONTAINER` 覆盖入口（当前本机实跑的是 `docker-pgvector-1` / `docker-redis-1`，靠环境变量覆盖即可，不破坏现有用法）。
+- 新增 `--strict` 模式：PG 容器未检测到、或租户 IT 未真实执行时 → 报错并以非零码退出，末尾成功语仅在真实执行通过后打印。§6 第 5 项验收统一使用 `scripts/run-it.sh --strict`。默认（不带参数）行为保持宽松，避免打断现有本地流程。
+
+### 4.8 本机 5433 PG 的一次性 SQL（用户手动执行）
 
 见 §6.1。
 
@@ -290,8 +313,9 @@ COPY agent_skills /app/agent_skills
 
 | 项 | 不做理由 |
 |---|---|
-| 租户隔离/RLS 回归测试进 CI（现 `RlsIsolationTest.java:33`、`AuditLogTenantIsolationIT.java:31`、`MultiRetrieveIntegrationIT.java:29` 均被 `@EnabledIfSystemProperty(named="it.pg", matches="true")` 守卫，CI 中静默 Skipped） | 属工程质量而非部署链，需改 CI 服务容器配置；登记为 §7 后续阶段 |
-| JaCoCo 覆盖率门禁收紧（现 `pom.xml:247` 门槛 0.30，且只在默认关闭的 `quality` profile，CI 不加 `-Pquality`） | 同上 |
+| 租户隔离/RLS 回归测试进 CI（现 `RlsIsolationTest.java:33`、`AuditLogTenantIsolationIT.java:31`、`MultiRetrieveIntegrationIT.java:29` 均被 `@EnabledIfSystemProperty(named="it.pg", matches="true")` 守卫，CI 中静默 Skipped） | CI 平台能力未知（Gitee Go 无 service container 用法证据），且本次唯一威胁 RLS 的改动是 §4.6，由 §4.7 修复后的 `run-it.sh --strict` 承担关卡即可；登记为 §7 P0（含前置调研） |
+| 已泄露凭据的处置（镜像仓库口令轮换、`.workflow/*.yml` 明文改为 `${GITEE_USERNAME}` / `${GITEE_PASSWORD}` 变量引用） | 用户裁决暂不处理，仅按 §2.4 登记。注：该口令已在公开仓库历史约 2 个月，轮换是唯一有效处置，删文件无效 |
+| JaCoCo 覆盖率门禁收紧（现 `pom.xml:247` 门槛 0.30，且只在默认关闭的 `quality` profile，CI 不加 `-Pquality`） | 属工程质量而非部署链；上线前加门禁有被覆盖率卡住的风险。登记为 §7 P1 |
 | k8s 的 HPA / Ingress / NetworkPolicy / PodDisruptionBudget；Prometheus + Alertmanager + Grafana 的 k8s 清单；Grafana dashboard JSON（仓库当前一个都没有） | ROADMAP L3「生产环境高可用部署」，单独立项 |
 | 真实告警发信渠道（换 SMTP 服务商或 webhook） | 需外部账号决策，单独立项 |
 | git 历史敏感信息清除（`git filter-repo` + 强推） | 影响所有协作者，需用户单独批准 |
@@ -307,7 +331,9 @@ COPY agent_skills /app/agent_skills
 | 2 | 指标名自检可用 | ① 修复前对 8080 运行 `scripts/check-alert-metrics.sh` → 退出码 2（401 不可达），证明脚本能区分「抓取失败」与「指标缺失」；② 修复后对 9081 运行 → 退出码 0；③ 临时在 `prometheus-rules.yml` 加一条引用假指标 `rag_nonexistent_total` 的规则再运行 → 退出码 3 并列出该名，随后撤销该临时改动 |
 | 3 | **管理端口行为（§3.2 前提假设）** | `curl -o /dev/null -w %{http_code} localhost:9081/actuator/prometheus` = 200；同法对 8080 = 401。**此项须在其余实现前先行实测** |
 | 4 | compose 一键起 | 干净工作树 `docker compose up --build` → `/actuator/health` 为 UP；Prometheus `up{job="company-rag"}` = 1；`rag_requests_total` 有值；Redis 带密码连接成功（应用日志无 AUTH 错误） |
-| 5 | **RLS 未被削弱** | 以 `company_rag_app` 身份跨租户查询 `rag_document` 返回 0 行（非报错、非全量）；确认 `company_rag_app` 非超管（`SELECT rolsuper FROM pg_roles`） |
+| 5 | **RLS 未被削弱（本次最高风险项的关卡）** | **`PG_CONTAINER=docker-pgvector-1 REDIS_CONTAINER=docker-redis-1 bash scripts/run-it.sh --strict` 全绿**（覆盖 `RlsIsolationTest` 三条断言：设 `app.tenant_id` 仅访问本租户、未设时返 0 行、越权 INSERT 被 `WITH CHECK` 拒绝；及 `AuditLogTenantIsolationIT`）。关卡本身须先做**反向验证**：临时停用某张表的 RLS 后运行，脚本必须非零退出（证明关卡真的会拦，而不是又一次"账面通过"）。附加人工确认：`SELECT rolsuper FROM pg_roles WHERE rolname='company_rag_app'` 为 false |
+
+⚠️ 第 5 项的两个前置条件：① 必须先执行 §6.1（本机 5433 需存在 `company_rag_app`）；② **必须以 `company_rag_app` 身份跑，不得用 `postgres`** —— `run-it.sh:31-32` 的默认值已是 `company_rag_app`，但你本机 `.env` 当前是 `POSTGRES_USER=postgres`；若沿用该值，超级用户会绕过 RLS 策略，测试结论完全无效（这正是本项目反复出现的"账面通过"形态）。
 | 6 | 本机 dev 不被打断 | 执行 §6.1 后 `mvn -pl company-rag-bootstrap spring-boot:run` 起得来，能列文档；改 `.env` 的 `POSTGRES_DB` 能生效（验证 §1.1 根因 B 已修） |
 | 7 | 编译不回归 | `mvn -o -q -pl company-rag-common,company-rag-bootstrap -am -DskipTests compile` |
 
@@ -345,7 +371,7 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO company_rag_app;
 
 ## 7. 后续阶段登记（不在本设计范围）
 
-1. **P0** 租户隔离/RLS 回归网进 CI：CI Job 起 pgvector 容器并传 `-Dit.pg=true`，使 `RlsIsolationTest` / `AuditLogTenantIsolationIT` / `MultiRetrieveIntegrationIT` 真实执行（当前静默 Skipped 易被误读为通过）。
+1. **P0** 租户隔离/RLS 回归网进 CI。**前置调研**：本仓库无 `.github/workflows`，仅 Gitee Go 两份配置（`.gitee/workflows/ci.yml` 新版、`.workflow/流水线 -202607241741.yml` 旧版重复），二者只用 `build@maven` / `build@docker`，**未见 service container 用法**；能否在 Gitee Go 起 pgvector 并灌 `init.sql` + 建租户 schema 未知。调研结论决定「Gitee Go 内实现」或「迁 GitHub Actions（有 `services:` 原生支持）」。在此之前，该回归网由 §4.7 修复后的 `scripts/run-it.sh --strict` 在本地/§4.6 改动时承担。
 2. **P1** 质量门禁进构建主线：`-Pquality` 进 CI，JaCoCo 门槛按实际覆盖率阶梯收紧至 ROADMAP 承诺值。
 3. **P2** 真实告警通知渠道。
 4. **P3** k8s 高可用（HPA/Ingress/NetworkPolicy/PDB）+ 可观测性组件的 k8s 清单 + Grafana dashboard。
