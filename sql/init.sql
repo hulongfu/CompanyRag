@@ -203,11 +203,36 @@ INSERT INTO public.sys_user (tenant_id, username, password, display_name, role)
 VALUES (1, 'admin', '$2a$10$TOcenEkJxTYAwu6fFcnzDuULyUwDKl1nEbY601V9qRiqZ7o0EAbbO', '管理员', 'admin')
 ON CONFLICT (tenant_id, username) DO UPDATE SET password = '$2a$10$TOcenEkJxTYAwu6fFcnzDuULyUwDKl1nEbY601V9qRiqZ7o0EAbbO';
 
+-- ========== 用户-租户关联表（登录链路必需） ==========
+-- AuthController 认证通过后需查 sys_user_tenant_rel 取用户关联租户；该表缺失会导致
+-- 全新库登录报 "relation sys_user_tenant_rel does not exist" 并返回 401。
+-- 表名/列与 company-rag-tenant/src/main/resources/sql/user_tenant_rel_ddl.sql 一致；
+-- 此处保留 sys_user.tenant_id 历史列（audit_log 等仍在用），仅补关联表。
+CREATE TABLE IF NOT EXISTS public.sys_user_tenant_rel (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES public.sys_user(id),
+    tenant_id BIGINT NOT NULL REFERENCES public.sys_tenant(id),
+    UNIQUE (user_id, tenant_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_tenant_rel_user_id ON public.sys_user_tenant_rel(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_tenant_rel_tenant_id ON public.sys_user_tenant_rel(tenant_id);
+
 -- ========== 授予 company_rag_app 对 public schema 系统表的权限 ==========
 -- 注意：这些授权必须在 RLS 策略之前，否则公司应用无法访问系统表
 GRANT SELECT ON public.sys_tenant TO company_rag_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_user TO company_rag_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_user_tenant_rel TO company_rag_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO company_rag_app;
+
+-- admin 关联默认租户（登录时取首个关联租户作为当前租户）
+INSERT INTO public.sys_user_tenant_rel (user_id, tenant_id)
+SELECT u.id, t.id
+FROM public.sys_user u, public.sys_tenant t
+WHERE u.username = 'admin' AND t.tenant_code = 'default'
+  AND NOT EXISTS (
+      SELECT 1 FROM public.sys_user_tenant_rel rel
+      WHERE rel.user_id = u.id AND rel.tenant_id = t.id
+  );
 
 -- ========== RLS 辅助函数（用于所有 Schema） ==========
 CREATE OR REPLACE FUNCTION set_tenant_id(p_tenant_id BIGINT) RETURNS VOID AS $$
