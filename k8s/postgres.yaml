@@ -85,6 +85,10 @@ spec:
               mountPath: /pgarchive
             - name: initdb
               mountPath: /docker-entrypoint-initdb.d
+            # 与 compose 侧 ./sql/init.sql:/opt/rag/init.sql:ro 对齐：模板只读
+            - name: init-template
+              mountPath: /opt/rag
+              readOnly: true
       volumes:
         - name: pgdata
           persistentVolumeClaim:
@@ -95,6 +99,19 @@ spec:
         - name: initdb
           configMap:
             name: company-rag-initdb
+            # 精确投影：只把 00-init.sh 放进 initdb.d（0755，否则 entrypoint 用 ". $f"
+            # 而非执行它，脚本的 set -euo pipefail / exit 会污染并中断主进程）。
+            items:
+              - key: 00-init.sh
+                path: 00-init.sh
+                mode: 0755
+        - name: init-template
+          configMap:
+            name: company-rag-initdb
+            # 模板投影到 initdb.d 之外的 /opt/rag，entrypoint 不可见，仅由 00-init.sh 渲染执行
+            items:
+              - key: init.sql
+                path: init.sql
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
