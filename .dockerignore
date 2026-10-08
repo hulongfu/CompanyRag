@@ -9,8 +9,8 @@
 *.ipr
 *.iws
 
-# Maven
-target/
+# Maven（**/ 覆盖各模块 target/，根级 target/ 按 Docker 规范不匹配子目录）
+**/target/
 *.log
 .mvn/
 mvnw
@@ -40,6 +40,15 @@ test/
 tests/
 *Test.java
 *Tests.java
+
+# 密钥文件（Docker 只读 .dockerignore，不读 .gitignore —— 必须在此显式屏蔽，设计 §4.3 / F15）
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.backup
 
 # 其他
 Dockerfile
