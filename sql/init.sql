@@ -18,7 +18,8 @@ DO $$
 BEGIN
     -- 如果用户不存在则创建
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'company_rag_app') THEN
-        CREATE USER company_rag_app WITH PASSWORD 'company_rag_app123456';
+        -- 口令由 00-init.sh 白名单 envsubst 渲染 ${RAG_DB_PASSWORD}（设计 §4.6），禁止硬编码
+        CREATE USER company_rag_app WITH PASSWORD '${RAG_DB_PASSWORD}';
     END IF;
 END
 $$;
