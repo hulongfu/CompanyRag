@@ -1,4 +1,4 @@
-# 上线就绪加固设计（Production Deploy Hardening）v1.0
+# 上线就绪加固设计（Production Deploy Hardening）v1.3
 
 > 日期：2026-10-07
 > 类型：设计方案（Design Spec）
@@ -32,6 +32,11 @@
 
 初判「`prometheus-rules.yml` 引用的指标名一个都不存在」**不成立**。Micrometer Prometheus 命名约定会把点号转下划线、给 Counter 追加 `_total`，故 `rag.requests.total` → `rag_requests_total`、`rag.cache.hits` → `rag_cache_hits_total` 均为**正确**引用。真实失效项见 §3，范围显著小于初判。
 
+**v1.1 外部评审纠正的两处设计缺陷（已并入正文，此处留痕）**
+
+1. **§3.2 初稿只把 `management.server.port` 当作"给 Prometheus 多开口子"，漏掉二阶影响**：该属性使全部 actuator 端点（含 liveness/readiness 探针）迁至 9081，三处现存健康检查（`k8s/deployment.yaml:78,87`、`docker-compose.yml:47`、`Dockerfile:99`）会同时失效 → k8s Pod 反复重启、compose 容器 unhealthy。已补 §3.2.1。
+2. **§4.6 初稿「挂载整个 `./sql` 到 initdb.d」会导致初始化直接失败**：目录内 `fix_set_tenant_id_function.sql` 与 `hybrid-search-schema-migration.sql` 按字母序先于 `init.sql` 执行、表不存在、entrypoint 以 `ON_ERROR_STOP` 中止。已改为逐个文件挂载（§4.6.1）。
+
 **v1.2 第二轮评审纠正（已并入正文，此处留痕）**
 
 3. **§4.3 引入 `COPY . .` 却断言"`.dockerignore` 保持不变"——自相矛盾**：`.dockerignore` 无任何 `.env` 条目，而 `.gitignore` 对 Docker 构建无效；本机 `.env`（2643 B）与 `company-rag-bootstrap/.env.docker`（1081 B）均含明文口令。真实风险面为构建上下文 + builder 层缓存（多阶段使最终镜像暂不含密钥），但为后续改动留下地雷。已补屏蔽条目与 §6 第 9 项。附带纠正：`.dockerignore:12` 的 `target/` **不匹配**各模块 `target/`（需 `**/target/`），初稿"已核实不会带入产物"为不实断言。
@@ -39,10 +44,12 @@
 5. **`APP_DB_PASSWORD` 与容器内超管 `POSTGRES_PASSWORD` 同 token 两义**，易被误接成"应用口令 = 超管口令"，破坏 §1.3 的最小权限意图。已改名 `RAG_DB_PASSWORD` 脱离 `POSTGRES_*` 命名空间，并写出完整取值链（§4.6）。
 6. **新发现（实测，非评审提出）：裸 `envsubst` 会静默截断 admin 的 bcrypt 哈希**（`$2a$10$…` → `$2a$10`），导致 admin 永久无法登录且无任何报错。已强制白名单形式 `envsubst '${RAG_DB_PASSWORD}'` 并加 §6 第 10 项。
 
-**v1.1 外部评审纠正的两处设计缺陷（已并入正文，此处留痕）**
+**v1.3 第三轮评审纠正（已并入正文，此处留痕）**
 
-1. **§3.2 初稿只把 `management.server.port` 当作"给 Prometheus 多开口子"，漏掉二阶影响**：该属性使全部 actuator 端点（含 liveness/readiness 探针）迁至 9081，三处现存健康检查（`k8s/deployment.yaml:78,87`、`docker-compose.yml:47`、`Dockerfile:99`）会同时失效 → k8s Pod 反复重启、compose 容器 unhealthy。已补 §3.2.1。
-2. **§4.6 初稿「挂载整个 `./sql` 到 initdb.d」会导致初始化直接失败**：目录下 5 个迁移/种子 SQL 按字母序先于 `init.sql` 执行、表不存在、entrypoint 以 `ON_ERROR_STOP` 中止。已改为逐个文件挂载（§4.6.1）。
+7. **§2.2 与 §1.2 的占位符标记集合仍不等价，且分裂落在真实默认值上**：`default_dashscope_api_key` / `default_siliconflow_api_key` 是 `application-prod.yml:22/31/37` 的 yml 内联默认值（用户不填即生效），而 §1.2 的 preflight 标记集缺 `default_` → 预检放行、直到调 LLM 才 401。已把标记集合抽为 `PLACEHOLDER_MARKERS` 唯一定义（§2.2），两边逐字相同，并把规则应用到**全部**凭据变量；§6 第 8 项改为同样本双向断言，样本含 `default_` 哨兵。
+8. **§4.6.1 证据失实**：`init.sql;D` 已被用户删除（原列于目录清单）；`migrate_vector_store_to_uuid.sql` 字母序在 `init.sql` **之后**（`m` > `i`，实测排序），原"三个迁移脚本先执行"及 §0.3 原"5 个迁移/种子 SQL"均失实 —— 实际先于 `init.sql` 的只有 2 个。已按实测排序重写清单（结论"初始化中止"不变）。
+9. **行号订正**：`GRAFANA_ADMIN_PASSWORD` 的 `${VAR:?}` 在 `docker-compose.yml:95`（`:99` 是顶层 `volumes:`）；`.env.docker.example` 的 `POSTGRES_USER=postgres` 在 `:22`（`:20` 是 `POSTGRES_PORT=5432`）。
+10. **§6 第 5 项硬编码旧容器名**，与 §4.7 已对齐的新默认值矛盾，新人照抄会连不上 → 改为默认照抄、仅旧容器场景才覆盖，并说明误加覆盖会被 `--strict` 判失败。
 
 ---
 
@@ -57,7 +64,7 @@
 | `company-rag-bootstrap/src/main/resources/application.yml:36-37` | `company_rag_app` / 口令默认 `company_rag_app123456` | 5433 |
 | `application-prod.yml:3` | — | 5432 |
 | `.env.example:14` | `company_rag_user` | 5433 |
-| `company-rag-bootstrap/.env.docker.example:20` | `postgres` | 5432 |
+| `company-rag-bootstrap/.env.docker.example:22` | `postgres` | 5432（`:20`） |
 | `docker-compose.yml:9` | `company_rag_user`（容器超管语义） | — |
 | `sql/init.sql:21` | 仅创建 `company_rag_app` | — |
 
@@ -85,7 +92,7 @@ url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5433}/${POSTGR
 配套约定：
 
 - `.env.example` 保留拓扑类变量但逐条注明「仅本机开发用；容器/k8s 由部署清单覆盖，勿依赖此值」。
-- `scripts/preflight.sh` **只校验凭据/开关类**必需项非空；必需 key 列表**从 `.env.example` 解析得出**（约定：值不得为空，且不得**包含** `your-` / `your_` / `sk-your-` / `<` 这些占位符标记 —— 用"包含"而非"以…开头"，否则 `.env.example` 与旧校验器里的 `your_dashscope_api_key_here` 这类下划线形式会被放行），脚本内不重复硬编码清单，避免两处漂移。**判定口径以 §2.2 定义的 `isPlaceholder` 为唯一语义源**（两边规则等价，但 shell 与 Java 无法共享代码，故须靠 §6 第 8 项的一致性用例守住，不能靠"反正一样"的断言）。
+- `scripts/preflight.sh` **只校验凭据/开关类**必需项非空；必需 key 列表**从 `.env.example` 解析得出**（约定：值不得为空，且不得命中 §2.2 定义的 `PLACEHOLDER_MARKERS` —— contains `your-` / `your_` / `<` / `default_`，startswith `sk-your-`；用 contains 而非 startswith，否则 `your_dashscope_api_key_here` 这类下划线形式会被放行），脚本内不重复硬编码清单，避免两处漂移。**标记集合以 §2.2 为唯一定义源，两边必须逐字相同**（shell 与 Java 无法共享代码，故靠 §6 第 8 项的同样本双向断言守住，不靠"反正一致"的声明）。
 - k8s Secret/ConfigMap 的 key 名与 `.env` 完全同名（现已部分同名，本次补齐 `REDIS_PASSWORD`、`GRAFANA_ADMIN_PASSWORD`）。
 
 **`.env.example` 的具体改动清单（不可遗漏，否则 §6 第 4 项「一键起」直接失败）**
@@ -139,17 +146,30 @@ POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is
 
 新增 `company-rag-common/src/main/java/com/company/rag/common/config/ProductionConfigValidator.java`（与 `JwtSecurityValidator` 同包），由 `CompanyRagApplication.main()` 在 `SpringApplication.run` **之前**调用（保持现有 fail-fast 时机，可覆盖 `java -jar` 路径），替换现有 `validateProductionEnvironment()` 内联逻辑。
 
-**先定义唯一的占位符判定口径（`isPlaceholder`）** —— 所有凭据变量共用同一函数，不做变量特化：
+**先定义唯一的占位符判定口径（`isPlaceholder`）** —— 所有凭据变量共用同一函数、同一标记集合，不做变量特化：
 
 ```
-占位符 = 值为空
-       或 值包含 "your-" / "your_" / "<"        ← contains，不是 startswith
-       或 值以 "sk-your-" / "default_" 开头      ← 兼容既有哨兵
+占位符标记集合 PLACEHOLDER_MARKERS（两个实现必须逐字相同）
+  contains 类：your-   your_   <   default_
+  startswith 类：sk-your-
+判定：值为空 → 占位符
+      或 值命中上述任一标记 → 占位符
 ```
 
-- 为什么必须含 contains 分支：现有 `CompanyRagApplication.java:96` 的哨兵是 `your_dashscope_api_key_here`（下划线形式，**不以** `sk-your-` 开头），仅用前缀判定会把它放行。
-- 为什么必须含 `<`：`.env.example` 自身的占位写法就是尖括号形式（如 `JWT_SECRET=<your-base64-encoded-jwt-secret-here>`）。若不拦，用户照 example 填的 `.env` 会以**字面量** `<...>` 通过校验、连库/签发 JWT 失败，把"配置没填"伪装成"运行期故障" —— 正是本设计要消灭的形态。
-- 该常量与函数须与 `scripts/preflight.sh` 共用同一份语义（shell 侧无法直接共享 Java 代码，故**约定以本小节为唯一定义源**，`preflight.sh` 内以注释指向此处；§6 第 8 项做交叉一致性验证）。
+四个标记各自堵住一条**真实存在**的漏过路径（全部实测核证，非假设）：
+
+| 标记 | 堵住的真实值 | 该值所在处 |
+|---|---|---|
+| `your_`（contains） | `your_dashscope_api_key_here` | `CompanyRagApplication.java:96` 现有哨兵串（**不以** `sk-your-` 开头，仅前缀判定会放行） |
+| `sk-your-`（startswith） | `sk-your-dashscope-api-key` | `.env.example:5/8` 的示例值 |
+| `default_`（contains） | `default_dashscope_api_key`、`default_siliconflow_api_key` | `application-prod.yml:22/31/37` 的 yml 内联默认值 —— **真实在跑的哨兵**：用户 `.env` 不填该项时，Spring 就用这个值。preflight 若无此标记会放行，直到调 LLM 才 401 |
+| `<`（contains） | `<your-base64-encoded-jwt-secret-here>` 等 | `.env.example` 自身的尖括号占位写法。不拦则以**字面量**通过校验、连库/签发 JWT 失败，把"配置没填"伪装成"运行期故障" |
+
+⚠️ `default_` 用 **contains 而非 startswith**：哨兵值 `default_dashscope_api_key` 本身以 `default_` 开头，两种都行；但 contains 能额外覆盖 `rag_default_xxx` 这类前缀变体，且不增加误报风险（真实密钥不会恰好含 `default_`）。
+
+**两个实现共享同一份定义的机制**：Java 与 shell 无法共享代码，故以**本小节为唯一定义源**；`ProductionConfigValidator` 内以 `private static final` 常量声明，`scripts/preflight.sh` 内以注释 `# 定义源：docs/superpowers/specs/2026-10-07-...-design.md §2.2` 指回此处，且 §6 第 8 项用**同一组样本值双向断言**守住漂移（不靠"反正一致"的声明）。
+
+⚠️ 规则必须**应用到全部凭据变量**（`DASHSCOPE_API_KEY`、`SILICONFLOW_API_KEY`、`JWT_SECRET`、`POSTGRES_PASSWORD`、`REDIS_PASSWORD`），不得只对 API Key 生效 —— 否则 §1.2 的 preflight 与校验器会在 `POSTGRES_PASSWORD` 上口径分裂（preflight 拦得住尖括号占位、validator 放行），用户仍会撞上"过了预检却在运行期失败"。
 
 | 变量 | prod 必需 | 判定规则 |
 |---|---|---|
@@ -157,7 +177,7 @@ POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is
 | `JWT_SECRET` | 是 | `!isPlaceholder(v)`，再沿用 `JwtSecurityValidator` 的 Base64 + 解码后 ≥32 字节 + 黑名单（黑名单补 `changeme`） |
 | `POSTGRES_PASSWORD` | 是 | `!isPlaceholder(v)`，且 ∉ 弱口令黑名单 {`company_rag_app123456`, `changeme`} |
 | `REDIS_PASSWORD` | 是 | `!isPlaceholder(v)`（依据 §4.2 根因 ⑤：Redis 服务端将强制 requirepass） |
-| `GRAFANA_ADMIN_PASSWORD` | 否 | 由 compose `${VAR:?}` 拦截（`docker-compose.yml:99` 已是此形态），不重复 |
+| `GRAFANA_ADMIN_PASSWORD` | 否 | 由 compose `${VAR:?}` 拦截（`docker-compose.yml:95` 已是此形态），不重复 |
 
 ⚠️ 注意 `POSTGRES_PASSWORD` 的旧写法是"仅字面黑名单"，黑名单里塞 `your_strong_database_password_here` 只能命中这一个串，换个占位写法（尖括号、`your_db_pwd` 等）就漏过。改为**先过统一的 `isPlaceholder`，再过弱口令黑名单**，两类判定各管各的语义。
 
@@ -398,19 +418,22 @@ COPY agent_skills /app/agent_skills
 
 #### 4.6.1 挂载方式：必须逐个文件挂载，禁止挂整个 `./sql` 目录
 
-初稿写的是「改为挂载整个 `./sql:/docker-entrypoint-initdb.d`」，**该做法会导致数据库首次初始化直接失败**，现予纠正。`sql/` 目录实际内容（已 `ls` 核实）：
+初稿写的是「改为挂载整个 `./sql:/docker-entrypoint-initdb.d`」，**该做法会导致数据库首次初始化直接失败**，现予纠正。`sql/` 目录实际内容（已 `ls` 并按字母序核实）：
 
 ```
-fix_set_tenant_id_function.sql      hybrid-search-schema-migration.sql
-init.sql                            init.sql;D            ← 某次 shell 重定向误建的垃圾文件
-migrate_vector_store_to_uuid.sql    session-history-tables.sql
-seed-it.sql                         migrations/
+sql/fix_set_tenant_id_function.sql        ← 排在 init.sql 之前
+sql/hybrid-search-schema-migration.sql    ← 排在 init.sql 之前
+sql/init.sql
+sql/migrate_vector_store_to_uuid.sql
+sql/seed-it.sql                           ← IT 测试种子数据
+sql/session-history-tables.sql
+sql/migrations/                           ← 子目录，initdb 不递归
 ```
 
 `docker-entrypoint-initdb.d` 会按**字母序自动执行**目录内所有 `.sql` / `.sh`。挂整个目录的后果：
 
-1. `fix_...` / `hybrid-...` / `migrate_...` 字母序排在 `init.sql` **之前**执行，此时表还不存在 → 官方 entrypoint 以 `ON_ERROR_STOP=1` 运行，**初始化直接中止，容器起不来**（比"生产库被灌入测试数据"更靠前失败）。
-2. 即便侥幸不报错，`seed-it.sql`（IT 测试种子数据，`scripts/run-it.sh:70` 显式引用）也会被灌进生产库。
+1. `fix_set_tenant_id_function.sql` 与 `hybrid-search-schema-migration.sql` 两个迁移脚本字母序排在 `init.sql` **之前**执行，此时表还不存在 → 官方 entrypoint 以 `ON_ERROR_STOP=1` 运行，**初始化直接中止，容器起不来**（比"生产库被灌入测试数据"更靠前失败）。
+2. 即便侥幸不报错，`seed-it.sql`（IT 测试种子数据，`scripts/run-it.sh:70` 显式引用）与三个迁移脚本也会被灌进生产库。
 
 正确做法 —— 沿用现有单文件挂载风格，只加一个文件，且把模板挂到 initdb 目录**之外**避免被自动执行：
 
@@ -476,10 +499,10 @@ seed-it.sql                         migrations/
 | 2 | 指标名自检可用 | ① 修复前对 8080 运行 `scripts/check-alert-metrics.sh` → 退出码 2（端点不可达：401 或 404 均归此类），证明脚本能区分「抓取失败」与「指标缺失」；② 修复后对 9081 运行 → 退出码 0（**此项同时验证 §3.4 的归一化规则正确：若误剥 `_seconds`，此处必失败**）；③ 临时在 `prometheus-rules.yml` 加一条引用假指标 `rag_nonexistent_total` 的规则再运行 → 退出码 3 并列出该名，随后撤销该临时改动 |
 | 3 | **管理端口行为（§3.2 前提假设；须在其余实现前先行实测）** | 实测并**记录** 4 个状态码，不预设具体值：`curl -o /dev/null -w %{http_code}` 分别访问 `localhost:9081/actuator/prometheus`、`localhost:9081/actuator/health/liveness`、`localhost:8080/actuator/prometheus`、`localhost:8080/actuator/health/liveness`。判据：**9081 的两个必须 200**（否则 management 上下文自带安全配置拦截，需按 §3.2 处置或退回方案 A）；**8080 的 prometheus 必须非 200**（401 与 404 均满足"不对外暴露"，取决于 Security 链与 handler 的匹配顺序，不作为判据） |
 | 4 | compose 一键起 | 干净工作树 `docker compose up --build` → `localhost:8080/api/...` 任一业务接口可用；**`docker inspect company-rag-app` 的 Health = healthy**（验证 §3.2.1 的 compose `:47` 与 `Dockerfile:99` 已迁 9081）；Prometheus `up{job="company-rag"}` = 1；`rag_requests_total` 有值；Redis 带密码连接成功（应用日志无 AUTH 错误）；**`docker compose logs postgres` 无 initdb 报错**（验证 §4.6.1 未误挂整个 `sql/` 目录） |
-| 5 | **RLS 未被削弱（本次最高风险项的关卡）** | **`PG_CONTAINER=docker-pgvector-1 REDIS_CONTAINER=docker-redis-1 bash scripts/run-it.sh --strict` 全绿**（覆盖 `RlsIsolationTest` 三条断言：设 `app.tenant_id` 仅访问本租户、未设时返 0 行、越权 INSERT 被 `WITH CHECK` 拒绝；及 `AuditLogTenantIsolationIT`）。关卡本身须先做**反向验证**：临时停用某张表的 RLS 后运行，脚本必须非零退出（证明关卡真的会拦，而不是又一次"账面通过"）。附加人工确认：`SELECT rolsuper FROM pg_roles WHERE rolname='company_rag_app'` 为 false |
+| 5 | **RLS 未被削弱（本次最高风险项的关卡）** | **`bash scripts/run-it.sh --strict` 全绿**，覆盖 `RlsIsolationTest` 三条断言（设 `app.tenant_id` 仅访问本租户、未设时返 0 行、越权 INSERT 被 `WITH CHECK` 拒绝）及 `AuditLogTenantIsolationIT`。§4.7 已把脚本默认容器名对齐 compose 的 `company-rag-postgres` / `company-rag-redis`，**照抄即可，不必设环境变量**；只有本机仍跑旧容器（当前实跑为 `docker-pgvector-1` / `docker-redis-1`）时才需前缀覆盖 `PG_CONTAINER=… REDIS_CONTAINER=… bash scripts/run-it.sh --strict`。**用新 compose 起容器时不要加该覆盖** —— 指向不存在的容器会被 `--strict` 判为失败。关卡本身须先做**反向验证**：临时停用某张表的 RLS 后运行，脚本必须非零退出（证明关卡真的会拦，而不是又一次"账面通过"）。附加人工确认：`SELECT rolsuper FROM pg_roles WHERE rolname='company_rag_app'` 为 false |
 | 6 | 本机 dev 不被打断 | 执行 §6.1 后 `mvn -pl company-rag-bootstrap spring-boot:run` 起得来，能列文档；改 `.env` 的 `POSTGRES_DB` 能生效（验证 §1.1 根因 B 已修） |
 | 7 | 编译不回归 | `mvn -o -q -pl company-rag-common,company-rag-bootstrap -am -DskipTests compile` |
-| 8 | 占位符判定口径不漂移（§2.2 / §1.2） | `ProductionConfigValidatorTest` 补两条：① prod + `POSTGRES_PASSWORD=<your_strong_database_password_here>`（尖括号原样）→ 抛 `IllegalStateException`；② prod + `POSTGRES_PASSWORD=your_strong_database_password_here`（无尖括号旧哨兵）→ 抛。再对 `scripts/preflight.sh` 用同一组样本值跑一遍，断言两者**判定结果一致**（同一值不得一边放行一边拦截） |
+| 8 | 占位符判定口径不漂移（§2.2 / §1.2） | 用**同一组样本值**分别喂 `ProductionConfigValidatorTest` 与 `scripts/preflight.sh`，断言两者判定结果逐条一致（同一值不得一边放行一边拦截）。样本须覆盖全部四个标记：① `your_dashscope_api_key_here`；② `sk-your-dashscope-api-key`；③ **`default_dashscope_api_key`**（`application-prod.yml:22` 的真实 yml 默认值，最易漏）；④ `<your_strong_database_password_here>`；⑤ 一个真实格式的强口令 → 仅 ⑤ 放行。①–④ 须被**两个实现同时**判为占位符 |
 | 9 | 镜像不含密钥文件（§4.3） | `docker build` 后 `docker run --rm <image> sh -c "ls -a /app /build 2>/dev/null"` 无 `.env*`；并在 builder 阶段内 `ls /build/.env` 必须报不存在（证明 `.dockerignore` 生效）。同时 `docker history <image>` 输出中不含 `COPY . .` 之后的密钥文件条目 |
 | 10 | 初始化未破坏种子数据（§4.6 的 `envsubst` 白名单） | 空卷 `docker compose up postgres` 后：`SELECT count(*) FROM sys_user WHERE username='admin'` 为 1，且 `SELECT password FROM sys_user WHERE username='admin'` 的值**长度 > 10 且以 `$2a$10$` 开头后接完整 53 字符**（若被 `envsubst` 截断则只剩 `$2a$10`）；随后用 admin/admin123 实际登录一次接口验证 |
 
