@@ -32,6 +32,13 @@
 
 初判「`prometheus-rules.yml` 引用的指标名一个都不存在」**不成立**。Micrometer Prometheus 命名约定会把点号转下划线、给 Counter 追加 `_total`，故 `rag.requests.total` → `rag_requests_total`、`rag.cache.hits` → `rag_cache_hits_total` 均为**正确**引用。真实失效项见 §3，范围显著小于初判。
 
+**v1.2 第二轮评审纠正（已并入正文，此处留痕）**
+
+3. **§4.3 引入 `COPY . .` 却断言"`.dockerignore` 保持不变"——自相矛盾**：`.dockerignore` 无任何 `.env` 条目，而 `.gitignore` 对 Docker 构建无效；本机 `.env`（2643 B）与 `company-rag-bootstrap/.env.docker`（1081 B）均含明文口令。真实风险面为构建上下文 + builder 层缓存（多阶段使最终镜像暂不含密钥），但为后续改动留下地雷。已补屏蔽条目与 §6 第 9 项。附带纠正：`.dockerignore:12` 的 `target/` **不匹配**各模块 `target/`（需 `**/target/`），初稿"已核实不会带入产物"为不实断言。
+4. **§1.2 声称与 §2.2"判定口径完全一致"为伪**：两处规则实际不等价（`<` 只在 shell 侧；`POSTGRES_PASSWORD` 只有字面黑名单）。已抽出唯一 `isPlaceholder` 定义（§2.2），删除该断言，并加 §6 第 8 项交叉一致性验证。
+5. **`APP_DB_PASSWORD` 与容器内超管 `POSTGRES_PASSWORD` 同 token 两义**，易被误接成"应用口令 = 超管口令"，破坏 §1.3 的最小权限意图。已改名 `RAG_DB_PASSWORD` 脱离 `POSTGRES_*` 命名空间，并写出完整取值链（§4.6）。
+6. **新发现（实测，非评审提出）：裸 `envsubst` 会静默截断 admin 的 bcrypt 哈希**（`$2a$10$…` → `$2a$10`），导致 admin 永久无法登录且无任何报错。已强制白名单形式 `envsubst '${RAG_DB_PASSWORD}'` 并加 §6 第 10 项。
+
 **v1.1 外部评审纠正的两处设计缺陷（已并入正文，此处留痕）**
 
 1. **§3.2 初稿只把 `management.server.port` 当作"给 Prometheus 多开口子"，漏掉二阶影响**：该属性使全部 actuator 端点（含 liveness/readiness 探针）迁至 9081，三处现存健康检查（`k8s/deployment.yaml:78,87`、`docker-compose.yml:47`、`Dockerfile:99`）会同时失效 → k8s Pod 反复重启、compose 容器 unhealthy。已补 §3.2.1。
@@ -78,7 +85,7 @@ url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5433}/${POSTGR
 配套约定：
 
 - `.env.example` 保留拓扑类变量但逐条注明「仅本机开发用；容器/k8s 由部署清单覆盖，勿依赖此值」。
-- `scripts/preflight.sh` **只校验凭据/开关类**必需项非空；必需 key 列表**从 `.env.example` 解析得出**（约定：值不得为空，且不得**包含** `your-` / `your_` / `sk-your-` / `<` 这些占位符标记 —— 用"包含"而非"以…开头"，否则 `.env.example` 与旧校验器里的 `your_dashscope_api_key_here` 这类下划线形式会被放行），脚本内不重复硬编码清单，避免两处漂移。判定口径与 §2.2 的校验器完全一致。
+- `scripts/preflight.sh` **只校验凭据/开关类**必需项非空；必需 key 列表**从 `.env.example` 解析得出**（约定：值不得为空，且不得**包含** `your-` / `your_` / `sk-your-` / `<` 这些占位符标记 —— 用"包含"而非"以…开头"，否则 `.env.example` 与旧校验器里的 `your_dashscope_api_key_here` 这类下划线形式会被放行），脚本内不重复硬编码清单，避免两处漂移。**判定口径以 §2.2 定义的 `isPlaceholder` 为唯一语义源**（两边规则等价，但 shell 与 Java 无法共享代码，故须靠 §6 第 8 项的一致性用例守住，不能靠"反正一样"的断言）。
 - k8s Secret/ConfigMap 的 key 名与 `.env` 完全同名（现已部分同名，本次补齐 `REDIS_PASSWORD`、`GRAFANA_ADMIN_PASSWORD`）。
 
 **`.env.example` 的具体改动清单（不可遗漏，否则 §6 第 4 项「一键起」直接失败）**
@@ -132,13 +139,27 @@ POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is
 
 新增 `company-rag-common/src/main/java/com/company/rag/common/config/ProductionConfigValidator.java`（与 `JwtSecurityValidator` 同包），由 `CompanyRagApplication.main()` 在 `SpringApplication.run` **之前**调用（保持现有 fail-fast 时机，可覆盖 `java -jar` 路径），替换现有 `validateProductionEnvironment()` 内联逻辑。
 
+**先定义唯一的占位符判定口径（`isPlaceholder`）** —— 所有凭据变量共用同一函数，不做变量特化：
+
+```
+占位符 = 值为空
+       或 值包含 "your-" / "your_" / "<"        ← contains，不是 startswith
+       或 值以 "sk-your-" / "default_" 开头      ← 兼容既有哨兵
+```
+
+- 为什么必须含 contains 分支：现有 `CompanyRagApplication.java:96` 的哨兵是 `your_dashscope_api_key_here`（下划线形式，**不以** `sk-your-` 开头），仅用前缀判定会把它放行。
+- 为什么必须含 `<`：`.env.example` 自身的占位写法就是尖括号形式（如 `JWT_SECRET=<your-base64-encoded-jwt-secret-here>`）。若不拦，用户照 example 填的 `.env` 会以**字面量** `<...>` 通过校验、连库/签发 JWT 失败，把"配置没填"伪装成"运行期故障" —— 正是本设计要消灭的形态。
+- 该常量与函数须与 `scripts/preflight.sh` 共用同一份语义（shell 侧无法直接共享 Java 代码，故**约定以本小节为唯一定义源**，`preflight.sh` 内以注释指向此处；§6 第 8 项做交叉一致性验证）。
+
 | 变量 | prod 必需 | 判定规则 |
 |---|---|---|
-| `DASHSCOPE_API_KEY` / `SILICONFLOW_API_KEY` | 是 | 非空；且不属于占位符 —— 判定为「以 `sk-your-` / `default_` 开头，**或包含 `your-` / `your_`**」。必须含"包含"这条：现有 `CompanyRagApplication.java:96` 的哨兵是 `your_dashscope_api_key_here`（下划线形式，不以 `sk-your-` 开头），仅用前缀判定会把它放行 |
-| `JWT_SECRET` | 是 | 沿用 `JwtSecurityValidator` 的 Base64 + 解码后 ≥32 字节 + 黑名单（黑名单补 `changeme`） |
-| `POSTGRES_PASSWORD` | 是 | 非空，且 ∉ {`company_rag_app123456`, `changeme`, `your_strong_database_password_here`} |
-| `REDIS_PASSWORD` | 是 | 非空（依据 §4.2 根因 ⑤：Redis 服务端将强制 requirepass） |
+| `DASHSCOPE_API_KEY` / `SILICONFLOW_API_KEY` | 是 | `!isPlaceholder(v)` |
+| `JWT_SECRET` | 是 | `!isPlaceholder(v)`，再沿用 `JwtSecurityValidator` 的 Base64 + 解码后 ≥32 字节 + 黑名单（黑名单补 `changeme`） |
+| `POSTGRES_PASSWORD` | 是 | `!isPlaceholder(v)`，且 ∉ 弱口令黑名单 {`company_rag_app123456`, `changeme`} |
+| `REDIS_PASSWORD` | 是 | `!isPlaceholder(v)`（依据 §4.2 根因 ⑤：Redis 服务端将强制 requirepass） |
 | `GRAFANA_ADMIN_PASSWORD` | 否 | 由 compose `${VAR:?}` 拦截（`docker-compose.yml:99` 已是此形态），不重复 |
+
+⚠️ 注意 `POSTGRES_PASSWORD` 的旧写法是"仅字面黑名单"，黑名单里塞 `your_strong_database_password_here` 只能命中这一个串，换个占位写法（尖括号、`your_db_pwd` 等）就漏过。改为**先过统一的 `isPlaceholder`，再过弱口令黑名单**，两类判定各管各的语义。
 
 判定口径：
 
@@ -294,7 +315,24 @@ COPY agent_skills /app/agent_skills
 
 配套要点：
 
-- `.dockerignore` 已含 `target/`（已核实），无需改动；`COPY . .` 因此不会把宿主机构建产物带入镜像层。但 `.dockerignore` 现忽略 `docs/`、`*.md`、`*.sh`、`Dockerfile`、`docker-compose.yml`，对构建无影响，保持不变。
+- ⚠️ **`.dockerignore` 必须先补密钥屏蔽条目，再引入 `COPY . .`（顺序不可颠倒）**。现 `.dockerignore` **一个 `.env` 相关条目都没有**（全文只有 `*.log`/`*.bak`/`*.tmp`/`*.swp` 等），而 `.gitignore:24-27` 忽略的 `.env` / `.env.docker` / `.env.local` **对 Docker 构建完全无效** —— Docker 只读 `.dockerignore`。本机实测两个文件都真实存在且含明文口令：根目录 `.env`（2643 B，含 DASHSCOPE / SILICONFLOW / JWT / POSTGRES / REDIS）、`company-rag-bootstrap/.env.docker`（1081 B）。`COPY . .` 会把它们送进**构建上下文与 builder 中间层**。
+  - 精确界定风险（勿夸大，也勿轻视）：因 §4.3 是**多阶段**构建，runtime 阶段只 `COPY --from=builder` jar 与 `agent_skills`，**最终运行镜像层不含 `.env`**。真实暴露面是：① 明文密钥进入构建上下文并驻留本地/CI 的 BuildKit 层缓存，有 daemon 权限者可提取；② 这是**未来的地雷** —— 任何人把多阶段简化回单阶段，或误写 `COPY --from=builder /build /app`，密钥立即进入分发镜像。本设计主题为"凭据泄露止血"（§2.3/§2.4），不在这里留缺口。
+  - 必须追加的条目（同时把 `target/` 的缺陷一并修掉，见下条）：
+
+    ```
+    # 密钥文件（Docker 不读 .gitignore，必须在此显式屏蔽）
+    .env
+    .env.*
+    !.env.example
+    **/.env
+    **/.env.*
+    !**/.env.example
+    *.backup
+    ```
+
+    `.env.example` 是纯占位符、无泄密风险，保留在上下文中不影响构建；用 `!` 反向排除只是为了让"屏蔽是刻意选择"在文件里自解释。
+- ⚠️ **`.dockerignore:12` 的 `target/` 只匹配上下文根级目录**，`company-rag-common/target/` 等**各模块产物并未被排除**（Docker 的 `.dockerignore` 遵循自身模式语法，跨层级需显式 `**/`）。故初稿"已含 `target/`、无需改动、不会把宿主机构建产物带入镜像层"**不成立**，应改为 `**/target/`。功能上因 builder 内 `mvn clean package` 会重新生成，脏产物不会进入 jar，但会无谓扩大上下文与 `COPY . .` 层的失效面。
+- `.dockerignore` 现忽略 `docs/`、`*.md`（`!README.md` 除外）、`*.sh`、`Dockerfile`、`docker-compose.yml`，对构建无影响，保持不变。注意 `*.sh` 只影响镜像构建上下文，**不影响** §4.6.1 的 `sql/initdb/00-init.sh` —— 后者由 compose 以 volume 挂载进 postgres 容器，不经镜像。
 - 采用 `dependency:go-offline` + 镜像层缓存这条更稳的路，**不引入 `RUN --mount=type=cache`**，以保持构建行为可预测（Docker 28.5.1 已就绪，BuildKit 默认开启，但 cache mount 会掩盖 `go-offline` 未收全依赖的问题）。
 - 保留 `ENV SPRING_PROFILES_ACTIVE=prod`（现 `Dockerfile:89`）与 `ENV PYTHON_EXEC_PATH` / `SKILLS_PATH`（`:83,86`）；凭据全部由 compose `env_file` / k8s Secret 注入。
 - 已知代价（用户接受）：首次构建需在容器内下载全部依赖，明显变慢。
@@ -332,15 +370,31 @@ COPY agent_skills /app/agent_skills
 | `k8s/deployment.yaml` | 补 `REDIS_PASSWORD` 注入；补 `containerPort: 9081`（不建 Service）；**`livenessProbe`（`:78`）与 `readinessProbe`（`:87`）的 `port` 由 8080 改为 9081（§3.2.1，漏改则 Pod 反复重启 / 永不就绪）** |
 | `k8s/redis.yaml` | 加 `--requirepass`（§4.2） |
 | `k8s/initdb-configmap.yaml` | 与 §4.6 的 init.sql 改造同步（其注释已声明「密码由 postgres 主进程 env 覆盖」）。同样受 §4.6.2 约束：initdb 仅在空 PVC 时执行，存量集群需走手动 SQL |
-| `k8s/postgres.yaml` | `:42-43` 的 `POSTGRES_PASSWORD` 来自 Secret（超管语义），需另加容器内变量 `APP_DB_PASSWORD` 指向 Secret 中的应用口令 key，供 §4.6 的 `00-init.sh` 读取 |
+| `k8s/postgres.yaml` | `:42-43` 的 `POSTGRES_PASSWORD` 来自 Secret（超管语义），需另加容器内变量 `RAG_DB_PASSWORD` 指向 Secret 中的**应用口令 key**，供 §4.6 的 `00-init.sh` 读取。k8s 无 compose 插值，靠 Secret key 显式区分两种语义，命名须与 §4.6 一致（`RAG_DB_PASSWORD`） |
 
 ### 4.6 `sql/init.sql` 的应用用户口令改为环境变量注入
 
 `sql/init.sql:19-22` 现为 `CREATE USER company_rag_app WITH PASSWORD 'company_rag_app123456';`（硬编码）。改为由环境变量提供：
 
-- `sql/init.sql` 的口令处（`:21`）替换为占位符 `${APP_DB_PASSWORD}`。**文件路径保持 `sql/init.sql` 不变**（README 与 `.gientech/wiki/` 多篇文档按该路径引用，改名会大面积断链），"模板"只是它此时多了一个待替换占位符。
+- `sql/init.sql` 的口令处（`:21`）替换为占位符 `${RAG_DB_PASSWORD}`。**文件路径保持 `sql/init.sql` 不变**（README 与 `.gientech/wiki/` 多篇文档按该路径引用，改名会大面积断链），"模板"只是它此时多了一个待替换占位符。
 - 新增 `sql/initdb/00-init.sh`：`docker-entrypoint-initdb.d` 内的 `.sh` 会被官方镜像以超管执行；脚本用 `envsubst` 把 `/opt/rag/init.sql` 渲染到临时文件后 `psql -f` 执行。
-- **为何不直接复用 `POSTGRES_PASSWORD`**：postgres 官方镜像容器内的 `POSTGRES_PASSWORD` 已被占用为**超管口令**语义（compose `:10` 即将注入 `POSTGRES_SUPERUSER_PASSWORD` 的值），复用会自相矛盾。故 postgres 服务额外注入一个**容器内变量** `APP_DB_PASSWORD: ${POSTGRES_PASSWORD:?...}`。注意：`APP_DB_PASSWORD` 只是 postgres 容器内的中转名，**不进入 `.env` 契约**（`.env` 侧仍是唯一的 `POSTGRES_PASSWORD`），与 §1.2「单一契约源」不冲突。
+- ⚠️ **`envsubst` 必须使用白名单形式 `envsubst '${RAG_DB_PASSWORD}'`，禁止裸 `envsubst`**（本条为**实测结论**，不是推测）。`init.sql` 内含大量 `$` 文本，裸 `envsubst` 会**静默破坏数据**：
+  - `init.sql:202-203` 的 admin 口令 bcrypt 哈希 `$2a$10$TOcenEkJxTYAwu6fFcnzDuULyUwDKl1nEbY601V9qRiqZ7o0EAbbO` → 实测被渲染成 **`$2a$10`**（`$10`、`$TOcenEkJxTYAwu6fFcnzDu…` 被当作未定义变量替换为空）。后果：admin 账号**永久无法登录**，且 SQL 执行无报错、初始化"成功"。
+  - `init.sql:17,24,212-222` 的 `DO $$` / `AS $$ ... $$ LANGUAGE plpgsql` 实测虽侥幸保留（`$$` 不被识别为变量），但属未定义行为，不可依赖。
+  - 白名单形式实测完整保留哈希与 `$$`。脚本内另需 `test -n "$RAG_DB_PASSWORD"` 前置断言，避免口令为空时静默建出**空口令**用户。
+- **为何不直接复用 `POSTGRES_PASSWORD`**：postgres 官方镜像容器内的 `POSTGRES_PASSWORD` 已被占用为**超管口令**语义（compose `:10` 即将注入 `POSTGRES_SUPERUSER_PASSWORD` 的值），复用会自相矛盾。故 postgres 服务额外注入一个**容器内变量** `RAG_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}`。
+- ⚠️ **容器内中转名必须叫 `RAG_DB_PASSWORD`，不得叫 `APP_DB_PASSWORD` 之类仍含 `POSTGRES_` 前缀的名字**，且必须理解下面这条取值链，否则会造出"应用用户口令 = 超管口令"的事故：
+
+  ```
+  根 .env 的 POSTGRES_PASSWORD（= 应用口令，company_rag_app 用）
+        ↓  compose 在【宿主机插值期】求值 ${POSTGRES_PASSWORD}
+  postgres 服务 environment: RAG_DB_PASSWORD: <应用口令>
+        ↓  00-init.sh 在容器内读 $RAG_DB_PASSWORD
+  CREATE USER company_rag_app PASSWORD '<应用口令>'
+  ```
+
+  关键点：`${POSTGRES_PASSWORD}` 由 **compose 在宿主机侧解析**，读的是**根 `.env`**；它**不是**容器内那个表示超管口令的 `POSTGRES_PASSWORD` env。同一个 token 在两处含义完全不同（宿主机侧 = 应用口令 / 容器内 = 超管口令），这是本设计里最容易踩的坑。中转名改用 `RAG_` 前缀彻底脱离 `POSTGRES_*` 命名空间，使误读在字面上不可能发生。
+- `RAG_DB_PASSWORD` 只是 postgres 容器内的中转名，**不进入 `.env` 契约**（`.env` 侧仍是唯一的 `POSTGRES_PASSWORD`），与 §1.2「单一契约源」不冲突。
 
 #### 4.6.1 挂载方式：必须逐个文件挂载，禁止挂整个 `./sql` 目录
 
@@ -380,7 +434,7 @@ seed-it.sql                         migrations/
 
 ⚠️ **风险（数据库/权限，本次最高风险项）**：`init.sql` 内 `GRANT ... TO company_rag_app`（`:75-76,207-209`）依赖该用户**先存在**。改写后必须严格保持「建用户 → 建表 → 授权 → 启用 RLS（`:155-175`）」顺序，顺序错误会**静默漏授权**（应用运行期报 42501）或**静默漏 RLS**（租户隔离失效）。故 §6 验收必须显式包含一次「跨租户查询被数据库拒绝」的实测，不接受仅「应用启动成功」。
 
-⚠️ 手工执行 `sql/init.sql` 的场景（如 §6.1 之外的手动建库）需先自行替换 `${APP_DB_PASSWORD}`，否则会把字面量当口令建用户。§6.1 的一次性 SQL 用字面占位提示，不受此影响。
+⚠️ 手工执行 `sql/init.sql` 的场景（如 §6.1 之外的手动建库）需先自行替换 `${RAG_DB_PASSWORD}`，否则会把字面量当口令建用户。§6.1 的一次性 SQL 用字面占位提示，不受此影响。
 
 ### 4.7 回归关卡前置修复：`scripts/run-it.sh` 存在「假绿」
 
@@ -425,6 +479,9 @@ seed-it.sql                         migrations/
 | 5 | **RLS 未被削弱（本次最高风险项的关卡）** | **`PG_CONTAINER=docker-pgvector-1 REDIS_CONTAINER=docker-redis-1 bash scripts/run-it.sh --strict` 全绿**（覆盖 `RlsIsolationTest` 三条断言：设 `app.tenant_id` 仅访问本租户、未设时返 0 行、越权 INSERT 被 `WITH CHECK` 拒绝；及 `AuditLogTenantIsolationIT`）。关卡本身须先做**反向验证**：临时停用某张表的 RLS 后运行，脚本必须非零退出（证明关卡真的会拦，而不是又一次"账面通过"）。附加人工确认：`SELECT rolsuper FROM pg_roles WHERE rolname='company_rag_app'` 为 false |
 | 6 | 本机 dev 不被打断 | 执行 §6.1 后 `mvn -pl company-rag-bootstrap spring-boot:run` 起得来，能列文档；改 `.env` 的 `POSTGRES_DB` 能生效（验证 §1.1 根因 B 已修） |
 | 7 | 编译不回归 | `mvn -o -q -pl company-rag-common,company-rag-bootstrap -am -DskipTests compile` |
+| 8 | 占位符判定口径不漂移（§2.2 / §1.2） | `ProductionConfigValidatorTest` 补两条：① prod + `POSTGRES_PASSWORD=<your_strong_database_password_here>`（尖括号原样）→ 抛 `IllegalStateException`；② prod + `POSTGRES_PASSWORD=your_strong_database_password_here`（无尖括号旧哨兵）→ 抛。再对 `scripts/preflight.sh` 用同一组样本值跑一遍，断言两者**判定结果一致**（同一值不得一边放行一边拦截） |
+| 9 | 镜像不含密钥文件（§4.3） | `docker build` 后 `docker run --rm <image> sh -c "ls -a /app /build 2>/dev/null"` 无 `.env*`；并在 builder 阶段内 `ls /build/.env` 必须报不存在（证明 `.dockerignore` 生效）。同时 `docker history <image>` 输出中不含 `COPY . .` 之后的密钥文件条目 |
+| 10 | 初始化未破坏种子数据（§4.6 的 `envsubst` 白名单） | 空卷 `docker compose up postgres` 后：`SELECT count(*) FROM sys_user WHERE username='admin'` 为 1，且 `SELECT password FROM sys_user WHERE username='admin'` 的值**长度 > 10 且以 `$2a$10$` 开头后接完整 53 字符**（若被 `envsubst` 截断则只剩 `$2a$10`）；随后用 admin/admin123 实际登录一次接口验证 |
 
 ⚠️ **第 5 项的两个前置条件**：① 必须先执行 §6.1（本机 5433 需存在 `company_rag_app`）；② **必须以 `company_rag_app` 身份跑，不得用 `postgres`** —— `run-it.sh:31-32` 的默认值已是 `company_rag_app`，但你本机 `.env` 当前是 `POSTGRES_USER=postgres`；若沿用该值，超级用户会绕过 RLS 策略，测试结论完全无效（这正是本项目反复出现的"账面通过"形态）。
 
