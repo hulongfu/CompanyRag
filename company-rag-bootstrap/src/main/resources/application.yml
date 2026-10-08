@@ -206,6 +206,10 @@ resilience4j:
 
 # Actuator / Prometheus
 management:
+  # 独立管理端口：所有 actuator 端点（含 liveness/readiness 探针）迁至 9081，
+  # 只经 compose expose / k8s containerPort 对内，不对宿主机发布（设计 §3.2/§3.2.1）
+  server:
+    port: 9081
   # 启用 Micrometer Tracing，将 traceId/spanId 自动写入日志 MDC
   tracing:
     enabled: true
@@ -228,9 +232,13 @@ management:
   metrics:
     tags:
       application: ${spring.application.name}
-  # 安全配置：敏感端点需要认证
-  security:
-    enabled: true
+    # 为 P95 告警所需 Timer 开启百分位直方图，使 *_bucket 序列真实存在（设计 §3.3 根因 1）
+    distribution:
+      percentiles-histogram:
+        rag.llm.duration: true
+        rag.request.total: true
+  # ⚠️ 原 management.security.enabled 为 Spring Boot 2.x 遗留死配置，
+  #   3.4 下不绑定任何 @ConfigurationProperties，属"账面配置" —— 已删除（设计 §3.2.2）
 
 # Agent 配置
 agent:
