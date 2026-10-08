@@ -17,7 +17,8 @@ set -uo pipefail
 
 BASE_URL="${1:-http://localhost:9081/actuator/prometheus}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RULES="$ROOT_DIR/prometheus-rules.yml"
+# 规则文件可用 RULES_FILE 覆盖（供自检/测试注入虚构指标，验证 exit 3 路径）
+RULES="${RULES_FILE:-$ROOT_DIR/prometheus-rules.yml}"
 
 command -v curl >/dev/null 2>&1 || { echo "缺少 curl" >&2; exit 2; }
 
@@ -36,7 +37,10 @@ grep -E '^# TYPE ' /tmp/rag-metrics.txt | awk '{print $3}' | sort -u > /tmp/rag-
 # 剥离 _bucket / _count / _sum / _max 后缀（设计 §3.4 名称归一化规则）
 # ⚠️ _total 不可剥离：Counter 在端点上暴露的家族名本身以 _total 结尾
 extract_referenced() {
-  grep -oE 'rag_[a-zA-Z0-9_]+' "$RULES" \
+  # 先剔除注释（整行 # 与行内 #），否则规则文件头部注释里列举的指标名会被当成规则引用，
+  # 产生"指标缺失"假阳性（实测 prometheus-rules.yml:5 的注释导致 exit 3）。
+  sed -E 's/\s#.*$//; /^\s*#/d' "$RULES" \
+    | grep -oE 'rag_[a-zA-Z0-9_]+' \
     | sed -E 's/_bucket$//; s/_count$//; s/_sum$//; s/_max$//' \
     | sort -u
 }
