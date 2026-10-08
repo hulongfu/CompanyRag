@@ -12,6 +12,7 @@
 #   scripts/run-it.sh            # 仅跑租户 IT（推荐，稳定）
 #   scripts/run-it.sh --seed      # 先灌种子数据再跑
 #   scripts/run-it.sh --all       # 灌种子 + 租户 IT + MultiRetrieve（需外网 key）
+#   scripts/run-it.sh --strict    # 租户 IT 未实际执行（PG 未运行）时以非零码失败，供关卡强制校验
 #
 # 可覆盖的环境变量：
 #   POSTGRES_HOST / POSTGRES_PORT / POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD
@@ -23,8 +24,10 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-PG_CONTAINER="${PG_CONTAINER:-docker-pgvector-1}"
-REDIS_CONTAINER="${REDIS_CONTAINER:-docker-redis-1}"
+# 默认容器名对齐 docker-compose.yml 的 container_name（设计 §4.7）。
+# 本机旧容器（docker-pgvector-1 / docker-redis-1）场景用环境变量覆盖。
+PG_CONTAINER="${PG_CONTAINER:-company-rag-postgres}"
+REDIS_CONTAINER="${REDIS_CONTAINER:-company-rag-redis}"
 PG_PORT="${POSTGRES_PORT:-5433}"
 REDIS_PORT="${REDIS_PORT:-6379}"
 PG_DB="${POSTGRES_DB:-company_rag}"
@@ -33,10 +36,12 @@ PG_PASS="${POSTGRES_PASSWORD:-company_rag_app123456}"
 
 DO_SEED=false
 DO_ALL=false
+DO_STRICT=false
 for arg in "$@"; do
   case "$arg" in
-    --seed) DO_SEED=true ;;
-    --all)  DO_ALL=true; DO_SEED=true ;;
+    --seed)   DO_SEED=true ;;
+    --all)    DO_ALL=true; DO_SEED=true ;;
+    --strict) DO_STRICT=true ;;
     *) echo "未知参数: $arg(忽略)" ;;
   esac
 done
@@ -55,7 +60,10 @@ if docker ps --format '{{.Names}}' | grep -qx "$PG_CONTAINER"; then PG_RUNNING=t
 if docker ps --format '{{.Names}}' | grep -qx "$REDIS_CONTAINER"; then REDIS_RUNNING=true; fi
 
 if [ "$PG_RUNNING" = false ]; then
-  warn "未检测到 PG 容器($PG_CONTAINER)，租户 IT 将被跳过。可先 docker compose up -d 启动 docker-pgvector-1"
+  if [ "$DO_STRICT" = true ]; then
+    fail "strict 模式：未检测到 PG 容器($PG_CONTAINER)，租户 IT 无法执行。请先 docker compose up -d postgres"
+  fi
+  warn "未检测到 PG 容器($PG_CONTAINER)，租户 IT 将被跳过。可先 docker compose up -d postgres"
 fi
 if [ "$REDIS_RUNNING" = false ]; then
   warn "未检测到 Redis 容器($REDIS_CONTAINER)；RAG 检索链路的缓存相关测试可能不可用"
@@ -76,7 +84,9 @@ if [ "$DO_SEED" = true ]; then
 fi
 
 # ---- 3) 运行真实库租户 IT ----
+RUN_TENANT_IT=false
 if [ "$PG_RUNNING" = true ]; then
+  RUN_TENANT_IT=true
   info "运行租户隔离 IT (-Dit.pg=true)..."
   mvn -q -pl company-rag-tenant -am test \
       -Dit.pg=true \
@@ -87,8 +97,6 @@ if [ "$PG_RUNNING" = true ]; then
     fail "租户隔离 IT 未通过(exit=$RC)。查看 target/surefire-reports 获取详情"
   fi
   info "租户隔离 IT 全部通过 ✅"
-else
-  warn "跳过租户 IT（无 PG）"
 fi
 
 # ---- 4) 可选：MultiRetrieve 全链路（强依赖外网 embedding，默认跳过）----
@@ -122,4 +130,11 @@ else
   info "未指定 --all，跳过 MultiRetrieve 可选验证（如需运行请 --all 并提供外网 key）"
 fi
 
-info "完成。核心租户隔离回归已通过 ✅"
+if [ "$RUN_TENANT_IT" = true ]; then
+  info "完成。核心租户隔离回归已通过 ✅"
+else
+  if [ "$DO_STRICT" = true ]; then
+    fail "strict 模式：租户 IT 未执行，无法判定回归通过"
+  fi
+  warn "完成。未执行租户隔离回归（PG 未运行）；如属关卡请用 --strict 强制校验"
+fi
