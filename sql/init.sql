@@ -196,7 +196,10 @@ INSERT INTO public.sys_tenant (tenant_code, tenant_name, status)
 VALUES ('default', '默认租户', 1)
 ON CONFLICT (tenant_code) DO NOTHING;
 
-UPDATE public.sys_tenant SET schema_name = 'tenant_default' WHERE tenant_code = 'default';
+-- 不在此预设 schema_name：应用启动时 tenantSchemaInitializer 仅对 schema_name 为空的租户
+-- 执行 createTenantSchema（建 schema + 业务表 + RLS + 回写 schema_name）。
+-- 若此处提前写入 schema_name，初始化器会判定"已初始化"而跳过建表，
+-- 导致全新库上 tenant_default schema 与业务表全部缺失（IT 与文档链路均不可用）。
 
 -- 默认密码：admin123 (BCrypt 加密)
 INSERT INTO public.sys_user (tenant_id, username, password, display_name, role)
@@ -219,10 +222,17 @@ CREATE INDEX IF NOT EXISTS idx_user_tenant_rel_tenant_id ON public.sys_user_tena
 
 -- ========== 授予 company_rag_app 对 public schema 系统表的权限 ==========
 -- 注意：这些授权必须在 RLS 策略之前，否则公司应用无法访问系统表
-GRANT SELECT ON public.sys_tenant TO company_rag_app;
+-- sys_tenant 需写权限：启动初始化器 createTenantSchema 回写 schema_name（updateById），
+-- 且 admin 通过 TenantController 支持租户增删改。仅 SELECT 会导致回写报
+-- "permission denied for table sys_tenant"，租户 schema 初始化整体失败。
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_tenant TO company_rag_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_user TO company_rag_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_user_tenant_rel TO company_rag_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO company_rag_app;
+-- 库级 CREATE：应用启动时 TenantServiceImpl.createTenantSchema 需 CREATE SCHEMA tenant_{code}。
+-- 最小权限用户 company_rag_app 若无该权限，全新库上租户 schema/业务表全部建不起来
+-- （历史 dev 用超管连库掩盖了此缺口）。范围仅限本库，不授予任何 SUPERUSER/角色权限。
+GRANT CREATE, CONNECT ON DATABASE company_rag TO company_rag_app;
 
 -- admin 关联默认租户（登录时取首个关联租户作为当前租户）
 INSERT INTO public.sys_user_tenant_rel (user_id, tenant_id)
