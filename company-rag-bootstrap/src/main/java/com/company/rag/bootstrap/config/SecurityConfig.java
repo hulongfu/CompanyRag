@@ -57,6 +57,18 @@ public class SecurityConfig {
     private boolean permitSwagger;
 
     /**
+     * 独立管理端口（未配置时为 -1，表示与业务端口共用）。
+     */
+    @Value("${management.server.port:-1}")
+    private int managementPort;
+
+    /**
+     * 业务端口。与管理端口比对，用于判断两者是否真正分离。
+     */
+    @Value("${server.port:8080}")
+    private int serverPort;
+
+    /**
      * 配置安全过滤链
      */
     @Bean
@@ -111,6 +123,16 @@ public class SecurityConfig {
                 // 放行健康检查端点及其探针子路径（/actuator/health、/liveness、/readiness），供 K8s/Docker 健康检查
                 auth.requestMatchers(new AntPathRequestMatcher("/actuator/health/**")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/health")).permitAll();
+
+                // 管理端口（management.server.port）的 Prometheus 抓取端点免鉴权：
+                // prometheus.yml 无凭据，鉴权会导致每次抓取 401、自定义指标全缺、告警失真（设计 §3.1 根因 0）。
+                // 安全前提是管理端口绝不对宿主机发布（compose 用 expose、k8s 仅 containerPort，设计 §3.2）；
+                // 业务端口侧仍走下方 authenticated()，指标不会经 8080 对外暴露。
+                if (managementPort > 0 && managementPort != serverPort) {
+                    auth.requestMatchers(request ->
+                            request.getLocalPort() == managementPort
+                                    && "/actuator/prometheus".equals(request.getRequestURI())).permitAll();
+                }
 
                 // 信息端点和 Prometheus 指标需要认证（避免敏感信息泄露）
                 auth.requestMatchers(new AntPathRequestMatcher("/actuator/info")).authenticated();
