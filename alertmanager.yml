@@ -1,9 +1,9 @@
 # CompanyRag Alertmanager 配置
 #
-# 渠道：SMTP 邮件（163 邮箱）— ⚠️ 文档化占位，不实际发送
+# 渠道：当前【无有效通知渠道】——使用显式 blackhole 空接收器
 #
 # ⚠️ 重要说明：
-#   本文件为 SMTP 邮件配置的完整示例/文档，当前【不实际发送告警邮件】。
+#   当前不实际发送任何告警通知，告警仅在 Alertmanager UI 可见。
 #   原因：163 SMTP 仅支持 PLAIN 认证，而 Alertmanager 底层 Go net/smtp 只支持
 #   LOGIN/CRAM-MD5，二者不兼容（实测 AUTH LOGIN 返回 502）。如要启用真实发信，
 #   需改用支持 LOGIN 的 SMTP 服务商（如 QQ 邮箱 smtp.qq.com）或改用 webhook 渠道。
@@ -17,6 +17,7 @@ global:
   # 告警解除后的确认延迟（推荐 3m~10m）
   resolve_timeout: 5m
   # 163 SMTP 配置（25 端口 STARTTLS）
+  # ⚠️ 当前无有效渠道，以下 SMTP 段仅作历史登记（设计 §2.4 / §5），不实际使用
   # 注意：本网络环境 587/465 被 163 侧限制无法连接，仅 25 端口可用，故使用 smtp.163.com:25
   smtp_smarthost: 'smtp.163.com:25'
   smtp_from: '${SMTP_FROM}'
@@ -33,11 +34,10 @@ route:
   group_interval: 5m
   # 同一告警重复通知的冷却时间（避免告警风暴）
   repeat_interval: 4h
-  receiver: 'default'
+  receiver: 'blackhole'
 
 receivers:
-  # 默认接收器：发送告警邮件到收件人邮箱（告警触发 + 告警解除时各发一封）
-  - name: 'default'
-    email_configs:
-      - to: '${SMTP_TO}'
-        send_resolved: true
+  # 显式空接收器：当前无有效通知渠道（163 SMTP 仅 PLAIN，Alertmanager 底层 Go net/smtp
+  # 只支持 LOGIN/CRAM-MD5，实测 AUTH LOGIN 502）。告警目前仅在 Alertmanager UI 可见。
+  # 真实发信（换支持 LOGIN 的 SMTP 或接 webhook）单独立项（设计 §5）。
+  - name: 'blackhole'
