@@ -44,6 +44,12 @@ spec:
                 secretKeyRef:
                   name: company-rag-secret
                   key: POSTGRES_SUPERUSER_PASSWORD
+            # 应用连接口令，供 00-init.sh 白名单 envsubst 渲染 CREATE USER（设计 §4.5/postgres 行）
+            - name: RAG_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: company-rag-secret
+                  key: POSTGRES_PASSWORD
           # 就绪/存活：pg_isready 判断数据库可用
           readinessProbe:
             exec:

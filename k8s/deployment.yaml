@@ -31,6 +31,7 @@ spec:
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
+            - containerPort: 9081      # 管理端口，仅供 k8s 内网/探针抓取，不对外（设计 §3.2.1）
           env:
             - name: SPRING_PROFILES_ACTIVE
               value: "prod"
@@ -70,12 +71,17 @@ spec:
                 secretKeyRef:
                   name: company-rag-secret
                   key: POSTGRES_PASSWORD
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: company-rag-secret
+                  key: REDIS_PASSWORD
           # 存活探针：应用假死/死锁时重启容器
           # 路径依赖 application.yml 的 probes.enabled=true，SecurityConfig 已放行 /actuator/health/**
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
-              port: 8080
+              port: 9081
             initialDelaySeconds: 30
             periodSeconds: 15
             timeoutSeconds: 3
@@ -84,7 +90,7 @@ spec:
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
-              port: 8080
+              port: 9081
             initialDelaySeconds: 30
             periodSeconds: 15
             timeoutSeconds: 3
