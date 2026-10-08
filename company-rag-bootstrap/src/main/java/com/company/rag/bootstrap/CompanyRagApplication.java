@@ -38,9 +38,11 @@ import java.util.List;
 public class CompanyRagApplication {
 
     public static void main(String[] args) {
-        // 加载 .env 文件到系统环境变量，使 Spring Boot 可以通过 ${VAR} 语法读取
-        Dotenv dotenv = Dotenv.load();
-        dotenv.entries().forEach(entry -> 
+        // 加载 .env 文件到系统属性，使 Spring Boot 可以通过 ${VAR} 语法读取（本机 dev 便利路径）。
+        // 容器/产线按设计 §4.4 不含 .env，凭据由 compose env_file / k8s Secret 注入 OS 环境变量，
+        // 因此必须 ignoreIfMissing：缺失时不抛异常，交由 Spring 原生 relaxed binding 读取 OS 环境变量。
+        Dotenv dotenv = Dotenv.configure().ignoreIfMissing().ignoreIfMalformed().load();
+        dotenv.entries().forEach(entry ->
             System.setProperty(entry.getKey(), entry.getValue())
         );
         log.info(".env 文件加载完成，共加载 {} 个环境变量", dotenv.entries().size());
@@ -57,8 +59,22 @@ public class CompanyRagApplication {
      */
     private static void validateProductionEnvironment() {
         log.info("开始生产环境安全检查...");
-        ProductionConfigValidator.validate(resolveActiveProfile(), System::getProperty);
+        ProductionConfigValidator.validate(resolveActiveProfile(), CompanyRagApplication::resolveConfigValue);
         log.info("生产环境安全检查完成");
+    }
+
+    /**
+     * 配置取值：JVM 系统属性优先（含 .env 经 Dotenv 写入的属性），回退 OS 环境变量。
+     * <p>
+     * 容器/产线凭据由 compose env_file、k8s Secret 注入为 OS 环境变量，
+     * 仅用 System::getProperty 会读不到而误判为"未配置"（实测 prod 容器启动被误拦）。
+     */
+    private static String resolveConfigValue(String name) {
+        String value = System.getProperty(name);
+        if (value == null || value.trim().isEmpty()) {
+            value = System.getenv(name);
+        }
+        return value;
     }
 
     /**
@@ -69,10 +85,11 @@ public class CompanyRagApplication {
      * .env 已通过 Dotenv 加载为 System properties，故此处直接用 getProperty 即可覆盖两种来源。
      */
     private static String resolveActiveProfile() {
-        // 优先读 JVM 参数 -Dspring.profiles.active；否则回退 .env/环境变量注入的 SPRING_PROFILES_ACTIVE
-        String profile = System.getProperty("spring.profiles.active");
+        // 优先读 JVM 参数 -Dspring.profiles.active；否则回退 SPRING_PROFILES_ACTIVE
+        // （容器场景该变量由 compose environment / k8s env 注入为 OS 环境变量，须回退 getenv）
+        String profile = resolveConfigValue("spring.profiles.active");
         if (profile == null || profile.trim().isEmpty()) {
-            profile = System.getProperty("SPRING_PROFILES_ACTIVE");
+            profile = resolveConfigValue("SPRING_PROFILES_ACTIVE");
         }
         return profile;
     }
