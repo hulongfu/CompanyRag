@@ -70,10 +70,15 @@ public class JwtSecurityValidator {
         log.info("JWT 安全配置验证通过");
     }
 
+    /** 弱/示例密钥判定（抽为 public static，供 ProductionConfigValidator 共享，消除两处重复）。 */
+    public static boolean isWeakOrExampleKeyPublic(String secret) {
+        return isWeakOrExampleKey(secret);
+    }
+
     /**
      * 检查是否是弱密钥或示例密钥
      */
-    private boolean isWeakOrExampleKey(String secret) {
+    private static boolean isWeakOrExampleKey(String secret) {
         // 常见弱密钥模式
         String[] weakPatterns = {
             "your_jwt_secret",
@@ -84,7 +89,8 @@ public class JwtSecurityValidator {
             "example",
             "test",
             "demo",
-            "default"
+            "default",
+            "changeme"
         };
 
         String lowerSecret = secret.toLowerCase();
