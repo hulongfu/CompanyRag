@@ -6,15 +6,20 @@ services:
     container_name: company-rag-postgres
     environment:
       POSTGRES_DB: company_rag
-      POSTGRES_USER: ${POSTGRES_USER:-company_rag_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      # 超管语义（设计 §1.3）：仅 postgres 容器初始化消费，应用不读
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is required}
+      # 应用用户口令中转名（脱离 POSTGRES_* 命名空间，供 00-init.sh 读取；取值链见设计 §4.6）
+      RAG_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+      # 模板挂到 initdb 目录之外，避免被字母序自动执行（设计 §4.6.1）
+      - ./sql/init.sql:/opt/rag/init.sql:ro
+      - ./sql/initdb/00-init.sh:/docker-entrypoint-initdb.d/00-init.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_SUPERUSER:-postgres}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -26,8 +31,9 @@ services:
       - "6379:6379"
     volumes:
       - redisdata:/data
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$REDIS_PASSWORD\" ping | grep PONG"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -35,16 +41,23 @@ services:
   app:
     build: .
     container_name: company-rag-app
+    # 凭据/开关类：唯一契约源（设计 §1.2）
+    env_file: .env
+    # 拓扑类：容器内网固定值，服务级 environment 优先级高于 env_file，写死覆盖（设计 §4.4）
     environment:
       SPRING_PROFILES_ACTIVE: prod
-      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY}
-      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY}
-      JWT_SECRET: ${JWT_SECRET}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
     ports:
       - "8080:8080"
+    # 9081 仅供 prometheus 内部抓取，不对外发布（设计 §3.2 / §3.2.1）
+    expose:
+      - "9081"
     healthcheck:
-      # 探针路径需与 application.yml 的 probes.enabled=true 与 SecurityConfig 放行保持一致
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health/liveness >/dev/null 2>&1 || exit 1"]
+      # 探针路径已随 management.server.port=9081 迁到 9081（设计 §3.2.1）
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9081/actuator/health/liveness >/dev/null 2>&1 || exit 1"]
       interval: 15s
       timeout: 3s
       start_period: 30s
