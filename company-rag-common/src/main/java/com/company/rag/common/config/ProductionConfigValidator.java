@@ -16,15 +16,19 @@ import java.util.function.Function;
  * 因此不注册为 Spring Bean（容器尚不存在）。
  * 仅当激活 Profile 含 "prod" 时执行 fail-fast 校验；dev / test / 无 profile 全部跳过。
  *
- * 占位符判定口径的唯一语义源（两个实现必须逐字相同）：
- *   Java 侧见本类 constants；shell 侧见 scripts/preflight.sh（注释引用本处）。
- *   一致性由验收第 8 项用同一组样本值双向断言守住。
+ * 占位符判定口径的唯一定义源在本类（Java 侧）：
+ *   常量 CONTAINS_MARKERS / STARTSWITH_MARKERS 即全部判定规则，shell 侧不共享代码。
+ *   若后续新增 shell 校验脚本，其标记集合必须与本类常量逐字保持一致，
+ *   并由验收第 8 项用同一组样本值双向断言守住漂移。
  */
 public final class ProductionConfigValidator {
 
     private static final Logger log = LoggerFactory.getLogger(ProductionConfigValidator.class);
 
-    /** 占位符标记集合（contains 类）。见设计 §2.2 —— 唯一定义源。 */
+    /**
+     * 占位符标记集合（contains 类）。见设计 §2.2 —— 唯一定义源。
+     * 其中 "&lt;" 为宽泛标记：真实口令不应包含尖括号，此为设计 §2.2 既定取舍。
+     */
     private static final Set<String> CONTAINS_MARKERS = new HashSet<>(List.of(
             "your-", "your_", "<", "default_"
     ));
@@ -46,7 +50,7 @@ public final class ProductionConfigValidator {
     /** NOTES: GRAFANA 由 compose ${VAR:?} 拦截，产线无需在此校验。 */
 
     /** 数据库弱口令黑名单（真实生产值不得命中）。 */
-    static final List<String> DB_WEAK_PASSWORDS = List.of(
+    private static final List<String> DB_WEAK_PASSWORDS = List.of(
             "company_rag_app123456", "changeme"
     );
 
@@ -60,7 +64,7 @@ public final class ProductionConfigValidator {
     }
 
     /**
-     * 占位符判定 —— 唯一定义源，各处（含 preflight.sh）须与此逐字一致。
+     * 占位符判定 —— 唯一定义源，本类常量即全部规则；shell 侧若新增校验脚本须与此逐字一致。
      * 空值 → 占位符；值命中任一标记 → 占位符。
      */
     public static boolean isPlaceholder(String value) {
@@ -83,7 +87,7 @@ public final class ProductionConfigValidator {
 
     /**
      * 校验入口。任一失败立即抛 IllegalStateException（fail-fast）。
-     * 消息只允许含掩码，禁止打印原始口令/密钥（违反铁律 R5 / R9）。
+     * 消息只允许含变量名与处置建议，禁止打印原始口令/密钥（违反铁律 R5 / R9）。
      *
      * @param activeProfile 当前激活 profile（可空）
      * @param envLookup     环境变量取值函数（main() 传 System::getProperty）
@@ -128,16 +132,17 @@ public final class ProductionConfigValidator {
         log.info("生产配置强校验全部通过");
     }
 
-    /** JWT 强度校验（Base64 + 解码后 ≥32 字节）。与 JwtSecurityValidator 保持一致。 */
+    /** JWT 强度校验（Base64 + 解码后 ≥ {@link JwtSecurityValidator#MIN_KEY_LENGTH_BYTES} 字节）。阈值与该类共享。 */
     private static void validateJwtStrength(String secret) {
         String trim = secret.trim();
-        if (JwtSecurityValidator.isWeakOrExampleKeyPublic(trim)) {
+        if (JwtSecurityValidator.isWeakOrExampleKey(trim)) {
             throw fail(JWT_SECRET_VAR, "使用了弱密钥或示例密钥", "openssl rand -base64 32");
         }
         try {
             byte[] decoded = Base64.getDecoder().decode(trim);
-            if (decoded.length < 32) {
-                throw fail(JWT_SECRET_VAR, "Base64 解码后长度不足 32 字节",
+            if (decoded.length < JwtSecurityValidator.MIN_KEY_LENGTH_BYTES) {
+                throw fail(JWT_SECRET_VAR,
+                        "Base64 解码后长度不足 " + JwtSecurityValidator.MIN_KEY_LENGTH_BYTES + " 字节",
                         "openssl rand -base64 32 | tr -d '\\n'");
             }
         } catch (IllegalArgumentException e) {
@@ -149,12 +154,7 @@ public final class ProductionConfigValidator {
     private static IllegalStateException fail(String var, String reason, String hint) {
         return new IllegalStateException(
                 "【安全警告】" + var + " " + reason + "。\n"
-                        + "当前值（掩码）：" + mask(var) + "。\n"
+                        + "出于安全考虑，不输出变量实际值。\n"
                         + "处理：" + hint);
-    }
-
-    /** 脱敏：此处不持有原始值，仅用变量名提示。掩码统一输出变量名后的掩码占位。 */
-    private static String mask(String var) {
-        return var + "=***（已脱敏）";
     }
 }

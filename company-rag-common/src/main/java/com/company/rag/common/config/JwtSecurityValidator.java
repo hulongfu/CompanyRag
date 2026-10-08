@@ -21,8 +21,10 @@ public class JwtSecurityValidator {
 
     /**
      * 最小密钥长度（字节）- Base64 解码后
+     * <p>
+     * 对外公开供 {@link ProductionConfigValidator} 共享，避免两处各自硬编码 32 造成阈值漂移。
      */
-    private static final int MIN_KEY_LENGTH_BYTES = 32;
+    public static final int MIN_KEY_LENGTH_BYTES = 32;
 
     @PostConstruct
     public void validate() {
@@ -70,15 +72,12 @@ public class JwtSecurityValidator {
         log.info("JWT 安全配置验证通过");
     }
 
-    /** 弱/示例密钥判定（抽为 public static，供 ProductionConfigValidator 共享，消除两处重复）。 */
-    public static boolean isWeakOrExampleKeyPublic(String secret) {
-        return isWeakOrExampleKey(secret);
-    }
-
     /**
      * 检查是否是弱密钥或示例密钥
+     * <p>
+     * 声明为 public static 供 {@link ProductionConfigValidator} 共享同一份弱密钥黑名单，避免两处重复定义。
      */
-    private static boolean isWeakOrExampleKey(String secret) {
+    public static boolean isWeakOrExampleKey(String secret) {
         // 常见弱密钥模式
         String[] weakPatterns = {
             "your_jwt_secret",

@@ -98,7 +98,29 @@ public class ProductionConfigValidatorTest {
         );
         IllegalStateException ex = assertThrows(IllegalStateException.class,
                 () -> ProductionConfigValidator.validate("prod", lookup()));
+        // 同时断言"弱口令"，锁定命中的是 DB_WEAK_PASSWORDS 黑名单分支而非占位符分支
         assertTrue(ex.getMessage().contains("POSTGRES_PASSWORD"));
+        assertTrue(ex.getMessage().contains("弱口令"));
+    }
+
+    @Test
+    public void prodMissingRedisPassword_throws() {
+        putAll(
+            "DASHSCOPE_API_KEY", STRONG_KEY,
+            "SILICONFLOW_API_KEY", STRONG_KEY,
+            "POSTGRES_PASSWORD", STRONG_DB_PWD,
+            "JWT_SECRET", STRONG_JWT
+        );
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> ProductionConfigValidator.validate("prod", lookup()));
+        assertTrue(ex.getMessage().contains("REDIS_PASSWORD"));
+    }
+
+    @Test
+    public void weakKeyBlacklist_coversChangeme() {
+        // 直接锁定黑名单本身，防止 changeme 条目被误删后仍被长度校验掩盖
+        assertTrue(JwtSecurityValidator.isWeakOrExampleKey("changeme"));
+        assertTrue(JwtSecurityValidator.isWeakOrExampleKey("ChangeMe"));
     }
 
     @Test
@@ -108,10 +130,14 @@ public class ProductionConfigValidatorTest {
             "SILICONFLOW_API_KEY", STRONG_KEY,
             "REDIS_PASSWORD", STRONG_REDIS,
             "POSTGRES_PASSWORD", STRONG_DB_PWD,
-            "JWT_SECRET", "Y2hhbmdlbWU=" // base64("changeme")
+            // 合法 Base64（解码后 36 字节 ≥ 32）、原文与解码结果均含 "changeme" 的串：
+            // 长度校验放行，只能由 JwtSecurityValidator 的弱密钥黑名单拦下
+            "JWT_SECRET", "changemeABCDEFGHJKLMNPQRSTUVWXYZ0123456789ABCDEF"
         );
-        assertThrows(IllegalStateException.class,
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
                 () -> ProductionConfigValidator.validate("prod", lookup()));
+        // 断言"弱密钥"，锁定命中的是黑名单分支而非 Base64 长度分支
+        assertTrue(ex.getMessage().contains("弱密钥"));
     }
 
     @Test
