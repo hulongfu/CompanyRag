@@ -70,11 +70,11 @@ RUN if [ -s /app/agent_skills/requirements.txt ]; then \
         echo "No requirements.txt found or file is empty, skipping Python dependency installation"; \
     fi
 
-# 创建日志目录并设置属主
-RUN mkdir -p /app/logs && \
-    chown appuser:appgroup app.jar && \
-    chown -R appuser:appgroup /app/agent_skills && \
-    chown -R appuser:appgroup /app/logs
+# 预创建运行期目录并把 /app 整体交给非 root 用户：
+# 容器以 appuser 运行，若 /app 属 root，则应用启动时创建任何子目录
+# （下载目录、上传临时目录、挂载卷初始化）都会抛 AccessDeniedException 导致启动失败。
+RUN mkdir -p /app/logs /app/data/uploads /app/downloads /app/uploads && \
+    chown -R appuser:appgroup /app
 
 # 环境变量（凭据全部由 compose env_file / k8s Secret 注入，不在镜像内写死）
 ENV PYTHON_EXEC_PATH=/usr/bin/python
