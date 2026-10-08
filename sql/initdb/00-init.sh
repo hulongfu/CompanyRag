@@ -5,10 +5,15 @@
 # 官方镜像以超级用户执行本目录内 .sh，本脚本负责把 /opt/rag/init.sql 模板
 # 中的 ${RAG_DB_PASSWORD} 占位符渲染成真实口令后执行。
 #
-# ⚠️ 必须使用白名单形式 envsubst '${RAG_DB_PASSWORD}'，禁止裸 envsubst：
-#   init.sql 内含大量 $ 文本（admin 的 bcrypt 哈希 $2a$10$...、DO $$ ... $$ 块），
-#   裸 envsubst 会把它们静默替换为空（实测：哈希被截成 $2a$10），导致 admin
-#   永久无法登录且 SQL 无任何报错 —— 这是最常见的"账面成功"形态（设计 §4.6）。
+# ⚠️ 只做"白名单"替换：仅替换 ${RAG_DB_PASSWORD} 这一个占位符，其余 $ 文本
+#   （admin 的 bcrypt 哈希 $2a$10$...、DO $$ ... $$ 块）必须原样保留。
+#   裸 envsubst 会把这些 $ 文本静默替换为空（实测哈希被截成 $2a$10），导致
+#   admin 永久无法登录且 SQL 无报错 —— 这是最常见的"账面成功"形态（设计 §4.6）。
+#
+# 为何用 bash 字面替换而非 envsubst：pgvector/pgvector:pg16 镜像未安装
+#   gettext-base，容器内没有 envsubst 命令（实测 command not found）。
+#   bash 的 ${line//"$PLACEHOLDER"/...} 为字面替换，语义等价白名单 envsubst，
+#   且不引入额外系统依赖。
 # ================================================
 set -euo pipefail
 
@@ -20,10 +25,16 @@ test -n "${RAG_DB_PASSWORD:-}" || {
 
 SRC=/opt/rag/init.sql
 TMP=/tmp/rag-init.sql
+PLACEHOLDER='${RAG_DB_PASSWORD}'
 
-echo "[00-init] 渲染 ${SRC} -> ${TMP}（白名单 envsubst，仅替换 RAG_DB_PASSWORD）..."
-envsubst '${RAG_DB_PASSWORD}' < "${SRC}" > "${TMP}" || {
-  echo "[00-init] 错误：envsubst 渲染失败" >&2
+echo "[00-init] 渲染 ${SRC} -> ${TMP}（白名单替换，仅替换 RAG_DB_PASSWORD）..."
+# 逐行读取并对占位符做字面替换，其余内容（含 $ 文本）原样输出。
+# "|| [ -n "$line" ]" 兼容文件末尾无换行的最后一行，避免丢行。
+: > "${TMP}"
+while IFS= read -r line || [ -n "$line" ]; do
+  printf '%s\n' "${line//"$PLACEHOLDER"/$RAG_DB_PASSWORD}" >> "${TMP}"
+done < "${SRC}" || {
+  echo "[00-init] 错误：渲染失败" >&2
   exit 1
 }
 
