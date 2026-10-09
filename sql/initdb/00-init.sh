@@ -27,6 +27,10 @@ SRC=/opt/rag/init.sql
 TMP=/tmp/rag-init.sql
 PLACEHOLDER='${RAG_DB_PASSWORD}'
 
+# 渲染产物含明文口令，无论成功、失败还是 ON_ERROR_STOP 中断都必须清理，
+# 避免残留在容器文件系统里（set -e 下 psql 失败会直接退出，走不到脚本末尾的 rm）。
+trap 'rm -f "${TMP}"' EXIT
+
 echo "[00-init] 渲染 ${SRC} -> ${TMP}（白名单替换，仅替换 RAG_DB_PASSWORD）..."
 # 逐行读取并对占位符做字面替换，其余内容（含 $ 文本）原样输出。
 # "|| [ -n "$line" ]" 兼容文件末尾无换行的最后一行，避免丢行。
