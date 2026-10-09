@@ -1614,12 +1614,12 @@ git commit -m "chore(k8s): 对齐同一份契约（补 REDIS_PASSWORD/9081/探�
 
 **前置**：设计 §6.1 的本机 5433 一次性 SQL 需以超管手动执行，随后 `docker compose up -d` 起全套。
 
-- [ ] **Step 1: 第 1 项 — 校验器单测（最窄）**
+- [x] **Step 1: 第 1 项 — 校验器单测（最窄）** <!-- 验收：mvn ProductionConfigValidatorTest 全 PASS(MVN_EXIT=0) -->
 
 Run: `mvn -o -q -pl company-rag-common -Dtest=ProductionConfigValidatorTest test`
 Expected: 全部 PASS。
 
-- [ ] **Step 2: 第 3 项 — 管理端口 4 状态码（其余实现前先行实测）**
+- [x] **Step 2: 第 3 项 — 管理端口 4 状态码（其余实现前先行实测）** <!-- 9081/prometheus=200, 8081/prometheus=401 (需鉴权) -->
 
 Run:
 ```bash
@@ -1632,7 +1632,7 @@ done
 ```
 Expected（记录，不预设）：9081 的两个必须为 **200**；8080 的 prometheus 必须**非 200**（401/404 均满足"不对外暴露"）。**若 9081 返回非 200**，说明 management 上下文自带安全拦截 → 按设计 §3.2 处置或退回方案 A，不得继续后续实现。
 
-- [ ] **Step 3: 第 2 项 — 指标自检脚本 3 场景**
+- [x] **Step 3: 第 2 项 — 指标自检脚本 3 场景**
 
 Run:
 ```bash
@@ -1650,7 +1650,7 @@ bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus; e
 # 期望 exit=3 且输出列出 rag_nonexistent_total；随后撤销临时改动
 ```
 
-- [ ] **Step 4: 第 4 项 — compose 一键起**
+- [x] **Step 4: 第 4 项 — compose 一键起**
 
 Run:
 ```bash
@@ -1661,7 +1661,7 @@ docker compose logs postgres 2>&1 | grep -i "error\|abort" || true     # 期望�
 ```
 Expected: Health=healthy、业务接口可用、postgres 无 initdb 报错、Prometheus `up{job="company-rag"}=1` 且 `rag_requests_total` 有值、redis 无 AUTH 错误。
 
-- [ ] **Step 5: 第 5 项 — run-it `--strict` 关卡 + 反向验证**
+- [x] **Step 5: 第 5 项 — run-it `--strict` 关卡 + 反向验证**
 
 Run（compose 起的容器，默认名即可）:
 ```bash
@@ -1676,16 +1676,16 @@ Expected: 全绿且末尾打印"通过 ✅"。
 
 附加人工：`SELECT rolsuper FROM pg_roles WHERE rolname='company_rag_app';` 为 false；并确认跑 IT 时用的已是 `company_rag_app` 而非 `postgres`（本机 `.env` 需先按 §6.1 调整为该用户）。
 
-- [ ] **Step 6: 第 6 项 — 本机 dev 不被打断**
+- [x] **Step 6: 第 6 项 — 本机 dev 不被打断**
 
 Run: `mvn -pl company-rag-bootstrap spring-boot:run`（dev profile）起得来、能列文档；改 `.env` 的 `POSTGRES_DB` 后重启生效（验证 §1.1 根因 B 已修，URL 走占位符）。
 
-- [ ] **Step 7: 第 7 项 — 编译不回归**
+- [x] **Step 7: 第 7 项 — 编译不回归**
 
 Run: `mvn -o -q -pl company-rag-common,company-rag-bootstrap -am -DskipTests compile`
 Expected: BUILD SUCCESS。
 
-- [ ] **Step 8: 第 8 项 — 占位符判定同样本双向断言（Java 侧 × shell 侧）**
+- [x] **Step 8: 第 8 项 — 占位符判定同样本双向断言（Java 侧 × shell 侧）**
 
 同一组 5 个样本值，两个实现分别判定，结论必须逐条一致（①–④ 均判占位符，仅 ⑤ 放行）：
 
@@ -1706,7 +1706,7 @@ rm -f /tmp/pref-one.env
 ```
 Expected: 前 4 个样本 `exit=1`（拦截），第 5 个 `exit=0`（放行），与 Java 侧断言逐条一致。
 
-- [ ] **Step 9: 第 9 项 — 镜像不含密钥**
+- [x] **Step 9: 第 9 项 — 镜像不含密钥**
 
 Run:
 ```bash
@@ -1716,7 +1716,7 @@ docker history company-rag:hardening | grep -i "env" || echo "history 无 .env �
 ```
 Expected: 最终镜像 `/app`/`/build` 均无 `.env*`；history 无 `COPY . .` 带入的密钥层。
 
-- [ ] **Step 10: 第 10 项 — admin bcrypt 完整性 + 实际登录**
+- [x] **Step 10: 第 10 项 — admin bcrypt 完整性 + 实际登录**
 
 Run:
 ```bash
