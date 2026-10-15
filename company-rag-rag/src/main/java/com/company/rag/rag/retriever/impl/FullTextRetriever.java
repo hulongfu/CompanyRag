@@ -80,7 +80,7 @@ public class FullTextRetriever {
         String sql = "SELECT id, content, metadata, " + scoreExpr + " AS score "
                 + "FROM " + table + " "
                 + "WHERE (" + whereExpr + ") "
-                + "ORDER BY score DESC "
+                + "ORDER BY score DESC, id "
                 + "LIMIT ?";
 
         // 参数顺序须与 ? 出现顺序严格一致：先 SELECT 打分组，再 WHERE 过滤组，最后 topK

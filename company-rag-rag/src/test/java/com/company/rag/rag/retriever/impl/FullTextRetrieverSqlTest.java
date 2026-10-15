@@ -38,8 +38,17 @@ class FullTextRetrieverSqlTest {
         assertTrue(bound.sql().contains("ILIKE"), "中文 query 应走 ILIKE 分支");
         assertFalse(bound.sql().contains("to_tsquery"), "中文 query 不应再走 tsquery 分支");
         assertTrue(bound.sql().contains("FROM " + TABLE), "表名须带租户 schema 限定");
+        // 打分必须是「命中词数累加」：整数相加，而非 OR 逻辑
+        assertTrue(bound.sql().contains("(content ILIKE ?)::int + (content ILIKE ?)::int"),
+                "打分表达式应为 ILIKE 命中数相加");
+        // WHERE 必须是 OR 扩大召回，不能退化为 AND
+        assertTrue(bound.sql().contains("content ILIKE ? OR content ILIKE ?"),
+                "WHERE 应为 OR 召回");
+        // 同分离散打分需确定性排序，避免下游排名抖动
+        assertTrue(bound.sql().contains("ORDER BY score DESC, id"), "同分应有确定性 tie-breaker");
         // 每个 term 在 SELECT 打分与 WHERE 过滤各出现一次，末尾再跟一个 topK
-        assertEquals(2 * bound.terms().size() + 1, bound.params().size());
+        // "注释规约" 抽词为 3 个 2-gram：3(SELECT 打分) + 3(WHERE 过滤) + 1(topK)
+        assertEquals(7, bound.params().size(), "参数数量应等于占位符数量");
         assertEquals(50, bound.params().get(bound.params().size() - 1));
         assertTrue(bound.params().contains("%注释%"), "参数应为已包裹的 ILIKE 模式");
     }
