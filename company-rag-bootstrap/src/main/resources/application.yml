@@ -150,6 +150,15 @@ rag:
   memory:
     window-size: 50
 
+  # 中文关键词召回（全文路 ILIKE 子串 + 模糊路 word_similarity）
+  # 关闭后两路检索器回退到修复前行为：全文路仅 to_tsquery、模糊路仅整串 similarity
+  keyword:
+    enabled: true
+    # 参与召回的关键词上限，限制 ILIKE 的 OR 分支数以兜住顺序扫描成本
+    max-terms: 8
+    # 模糊路 word_similarity 下限；实测 term 化后 0.3 为有效区分带
+    fuzzy-threshold: 0.3
+
   # 回答评估配置（spec §3.4；enabled 为端点装配总开关，基段必须有，prod/test 忽略未书写键则 /api/eval/** 全 404）
   eval:
     enabled: ${RAG_EVAL_ENABLED:true}
