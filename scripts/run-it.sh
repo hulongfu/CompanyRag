@@ -107,21 +107,23 @@ if [ "$DO_ALL" = true ]; then
     #   - 需 Redis 运行：REDIS_PASSWORD 从 .env 读取（否则 Redisson 连接失败）
     #   - 需 JWT_SECRET：application-dev.yml 默认空串，JwtSecurityValidator 启动即校验
     #   - 本机 JDK17 旧版 Mockito self-attach 受限，注入 allowAttachSelf 规避
+    #   - 必须带 -am：KeywordRetrievalWiringIT 引用 rag 模块新增类，
+    #     单模块构建会解析 ~/.m2 里的旧 rag jar 而编译失败
     REDIS_PSWD="${REDIS_PASSWORD:-difyai123456}"
     [ -f "$ROOT_DIR/company-rag-bootstrap/.env" ] \
       && REDIS_PSWD="$(grep -E '^REDIS_PASSWORD=' "$ROOT_DIR/company-rag-bootstrap/.env" | head -1 | cut -d= -f2-)"
     JWT_SECRET="${JWT_SECRET:-$(openssl rand -base64 32)}"
-    mvn -q -pl company-rag-bootstrap test \
+    mvn -q -pl company-rag-bootstrap -am test \
         -Dit.pg=true \
-        -Dtest='MultiRetrieveIntegrationIT' \
+        -Dtest='MultiRetrieveIntegrationIT,KeywordRetrievalWiringIT' \
         -Dsurefire.failIfNoSpecifiedTests=false \
         -DargLine="-Djdk.attach.allowAttachSelf=true" \
         -DREDIS_PASSWORD="$REDIS_PSWD" -DJWT_SECRET="$JWT_SECRET"
     RC=$?
     if [ $RC -ne 0 ]; then
-      warn "MultiRetrieve 集成测试未通过(exit=$RC)。该测试强依赖真实向量数据与外网 embedding，仅供参考"
+      warn "bootstrap 集成测试未通过(exit=$RC)。MultiRetrieve 强依赖真实向量数据与外网 embedding，仅供参考；KeywordRetrievalWiringIT 失败则说明关键词召回的容器装配或真库召回回归"
     else
-      info "MultiRetrieveIntegrationIT 全部通过 ✅"
+      info "bootstrap 集成测试全部通过 ✅"
     fi
   else
     warn "未提供 DASHSCOPE_API_KEY / SILICONFLOW_API_KEY，跳过 MultiRetrieve 可选验证"
