@@ -146,14 +146,52 @@ ALTER TABLE <schema>.vector_store DISABLE ROW LEVEL SECURITY;
    故 runner 补齐，使 `pg_class` 两项标志统一归零。
 3. **`TenantServiceImpl` 采用显式 DISABLE 而非仅补注释**：注释无法阻止外部脚本误启，
    显式语句才能让新租户模板自证意图。
-4. **应用用户凭据不落盘**：§2.4 只要求「用 `company_rag_app` 身份验证」，未指定凭据来源；
-   实测 `.env` 仅有 postgres 口令、仓库内无应用用户口令，故 IT 改为纯环境变量注入
-   `RAG_APP_DB_USER`/`RAG_APP_DB_PASSWORD`，未提供时 `Assumptions` 跳过。
-   首轮误用 postgres 口令时以 `password authentication failed` 明确报错，未产生静默跳过。
+4. **应用用户凭据不落盘**：§2.4 只要求「用 `company_rag_app` 身份验证」，未指定凭据来源。
+   IT 采用纯环境变量注入 `RAG_APP_DB_USER`/`RAG_APP_DB_PASSWORD`，未提供时 `Assumptions` 跳过，
+   避免把口令写进测试代码（铁律 5）。凭据由操作者从部署环境提供，首轮误用 postgres 口令时以
+   `password authentication failed` 明确报错，未产生静默跳过。
 
-### 5.5 遗留风险（保留 §3 判断）
+### 5.5 生产身份复测（2026-10-16 补测，§3/§5.5 风险由推测转为实证）
 
-- **[中] 生产 DDL 权限**：生产连接用户若非表属主，runner 会 per-schema 记 error 且不中断启动，
-  此时需 DBA 手工执行等价 SQL。建议在部署清单加一条 `pg_class` 复查。
+用 `company_rag_app`（非 superuser、`rolsuper=f`、`rolbypassrls=f`）作为
+`spring.datasource` 主连接用户跑完整 bootstrap 上下文：
+
+- `Tests run: 12, Failures: 0, Errors: 0` / `BUILD SUCCESS`
+  （`KeywordRetrievalWiringIT` 8 条 + `MultiRetrieveIntegrationIT` 4 条）
+- `pg_class` 复查：8 个 schema 的 `vector_store` 全部 `relrowsecurity=f` + `relforcerowsecurity=f`。
+
+**[已证实] runner 在生产身份下必然失败**：直接以 `company_rag_app` 执行修复 DDL 得到
+
+```
+ERROR:  must be owner of table vector_store
+```
+
+`vector_store` 的属主是 `postgres`（`pg_get_userbyid(relowner)` 全部为 `postgres`），
+故 §3 的「[中] 存量脚本执行需 superuser」不是理论风险而是**必然发生**：
+生产用 `company_rag_app` 启动时，runner 会对每个 schema 记 `log.error` 后继续，
+**启动成功 ≠ 修复生效**。本次 IT 全绿是因为 RLS 状态已由 superuser 连接提前修好并持久化在库中。
+
+**结论与处置建议**（未实施，待裁决）：
+1. 存量修复必须由 superuser/DBA 执行一次（等价 SQL 见 §2.1），不能依赖应用启动自愈；
+2. 部署清单应加入只读复查：
+   `SELECT n.nspname, c.relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relname='vector_store' AND c.relrowsecurity;`
+   返回 0 行才算通过；
+3. 若要 runner 自愈可用，需给应用用户授予对 `vector_store` 的属主/DDL 权限——这会扩大生产权限面，
+   与最小权限原则冲突，不建议。
+
+### 5.6 本地验证环境注意事项
+
+- 容器内 `pg_hba.conf` 对 `local`/`127.0.0.1` 配的是 **`trust`**，仅对非本地网段用
+  `scram-sha-256`。因此**在容器内用 `psql -h localhost` 验证密码是无效的**（密码被忽略，
+  任意密码都能连），必须走宿主机映射端口（`-p 5433`）才命中真实认证路径。
+- 根目录 `.env` 存在两处会使自动化踩坑的写法：
+  1. 用 `;` 作注释前缀（如 `; POSTGRES_USER=postgres`）。bash `source` 与多数 dotenv
+     解析器只认 `#`，会直接语法报错；
+  2. 生效行 `POSTGRES_USER=postgres` 与 `POSTGRES_PASSWORD=company_rag_app123456` 不匹配
+     （实测 `postgres` 仍是旧密码，`company_rag_app` 才是新密码），需二者对齐。
+- 本次复测未修改 `.env`，改用命令行环境变量注入 `POSTGRES_USER=company_rag_app`。
+
+### 5.7 其他遗留
+
 - **[低] 本次未回归 `AuditLogTableStructTest`**：该用例在基线（`git stash` 后）同样失败，
   断言 `@TableName` 应为 `public.audit_log` 而实际为 `audit_log`，与本任务无关，另案处理。
