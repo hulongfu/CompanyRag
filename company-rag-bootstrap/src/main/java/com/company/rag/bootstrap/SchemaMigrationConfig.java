@@ -374,6 +374,42 @@ public class SchemaMigrationConfig {
     }
 
     /**
+     * 关闭所有租户 schema 中 vector_store 的 RLS，修复非属主角色检索恒空。
+     *
+     * <p>vector_store 的既定隔离机制是 Schema 隔离，不使用 RLS（见 V1 迁移与
+     * TenantServiceImpl.createTenantSchema 的注释）。但历史操作把这批表置于
+     * 「ENABLE ROW LEVEL SECURITY + 零策略」状态：V1 只 DROP POLICY 未 disable RLS，
+     * 而 PostgreSQL 下「RLS 启用 + 无策略」会让非特权角色看不到任何行。
+     * 本地/CI 用 superuser 连接可绕过 RLS，故缺陷被掩盖；生产应用用户
+     * company_rag_app（非 superuser、无 bypassrls）的检索会静默返回空。</p>
+     *
+     * <p>跨租户隔离由 Schema 隔离 + TenantSqlHelper 表名白名单 + V2 的 schema USAGE
+     * 授权承担，不依赖此处 RLS，故关闭它不降低隔离强度。</p>
+     */
+    @Bean
+    public ApplicationRunner migrateVectorStoreDisableRls() {
+        return args -> {
+            log.info("开始执行 vector_store 关闭 RLS 迁移...");
+            int[] processed = {0};
+            forAllTenantSchemas(schemaName -> {
+                try {
+                    // 两条语句对已置位的表都是 no-op，可重复执行；
+                    // NO FORCE 与 V1 迁移保持一致，消除残留 force 标志的状态歧义
+                    jdbcTemplate.execute("ALTER TABLE " + schemaName
+                            + ".vector_store DISABLE ROW LEVEL SECURITY");
+                    jdbcTemplate.execute("ALTER TABLE " + schemaName
+                            + ".vector_store NO FORCE ROW LEVEL SECURITY");
+                    processed[0]++;
+                } catch (Exception e) {
+                    // 继续处理下一个 schema，不中断整体迁移
+                    log.error("Schema [{}] 的 vector_store 关闭 RLS 失败：{}", schemaName, e.getMessage());
+                }
+            });
+            log.info("vector_store 关闭 RLS 迁移完成：处理 {} 个 schema", processed[0]);
+        };
+    }
+
+    /**
      * 遍历所有租户 schema，对每个合法 schema 执行指定操作。
      *
      * <p>统一收敛「查询 tenant_% schema + 正则白名单校验收 + per-schema 防御」样板，

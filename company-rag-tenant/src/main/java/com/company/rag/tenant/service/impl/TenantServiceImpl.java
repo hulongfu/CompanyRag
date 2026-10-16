@@ -117,7 +117,8 @@ public class TenantServiceImpl implements TenantService {
             ALTER TABLE %1$s.rag_document FORCE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.doc_chunk ENABLE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.doc_chunk FORCE ROW LEVEL SECURITY;
-            -- vector_store 不使用 RLS，仅通过 Schema 隔离
+            -- vector_store 不使用 RLS，仅通过 Schema 隔离；显式关闭以防被历史/外部脚本误启
+            ALTER TABLE %1$s.vector_store DISABLE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.rag_session ENABLE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.rag_session FORCE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.rag_session_meta ENABLE ROW LEVEL SECURITY;

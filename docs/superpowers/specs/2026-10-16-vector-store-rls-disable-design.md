@@ -2,7 +2,7 @@
 
 > 日期：2026-10-16
 > 类型：设计方案（Design Spec）
-> 状态：待批准
+> 状态：已实施（见 §5 执行结果）
 > 范围：修复 `vector_store` 表被误置于「RLS 已启用 + 零策略」状态，导致非属主角色（生产应用用户 `company_rag_app`）检索恒返回 0 行的缺陷。仅调整该表的 RLS 开关，不改检索器、不改策略语义、不改 schema 隔离机制。
 > 发现来源：`2026-10-15-chinese-keyword-retrieval-fix` 集成验证轮（`KeywordRetrievalWiringIT`）附带暴露。
 
@@ -101,3 +101,59 @@ ALTER TABLE <schema>.vector_store DISABLE ROW LEVEL SECURITY;
 - 不改 `FullTextRetriever`/`FuzzyRetriever`/向量路代码。
 - 不启用 Flyway。
 - 不动 `rag_document`/`doc_chunk`/`rag_session` 等业务表的 RLS（它们策略齐全、工作正常）。
+
+---
+
+## 5. 执行结果（2026-10-16 实施回填）
+
+### 5.1 落地的三处改动
+
+| 位置 | 改动 | 作用 |
+|---|---|---|
+| `SchemaMigrationConfig.migrateVectorStoreDisableRls()` | 新增 `ApplicationRunner`，复用 `forAllTenantSchemas` 遍历 `tenant_%`，对 `vector_store` 执行 `DISABLE ROW LEVEL SECURITY` + `NO FORCE ROW LEVEL SECURITY` | 修复存量 schema（当前唯一的迁移通道） |
+| `V1__fix_tenant_isolation_security.sql`（`sql/migrations` 与 `db/migration` 两份同步，md5 一致） | 原 `DROP POLICY` 后补 `DISABLE` + `NO FORCE` | 未来启用 Flyway 时不再重犯「只删策略不关 RLS」 |
+| `TenantServiceImpl.createTenantSchema` | 建 schema 的 RLS 段由注释改为显式 `ALTER TABLE %1$s.vector_store DISABLE ROW LEVEL SECURITY` | 新租户模板自证意图，防后续脚本误启 |
+
+三处均为幂等操作（对已关闭的表是 no-op），runner 沿用现有「per-schema catch + log.error，不中断启动」语义。
+
+### 5.2 红灯证据（修复前）
+
+`KeywordRetrievalWiringIT` 新增 2 条用例，均在修复前精确转红：
+
+- `vectorStoreTablesDoNotHaveRlsEnabled`：列出 7 个启用 RLS 的 schema
+  （`tenant_concurrent_test_1/2/3`、`tenant_default`、`tenant_hufu_tenant`、
+  `tenant_test_api_tenant`、`tenant_test_company`），仅 `tenant_hufuinsky` 幸免。
+- `applicationDatabaseUserCanReadVectorStoreRows`：以 `company_rag_app`（非 superuser、
+  无 bypassrls）实读 `tenant_hufu_tenant.vector_store` → `实际=0`。
+  凭据走 `RAG_APP_DB_USER`/`RAG_APP_DB_PASSWORD` 环境变量，未提供时 `Assumptions` 跳过，
+  不硬编码口令。
+
+### 5.3 绿灯证据（修复后）
+
+- `KeywordRetrievalWiringIT`：`Tests run: 8, Failures: 0, Errors: 0` / `BUILD SUCCESS`
+- 合并 `MultiRetrieveIntegrationIT`：`Tests run: 12, Failures: 0, Errors: 0` / `BUILD SUCCESS`
+- `pg_class` 复查：8 个 schema 的 `vector_store` 全部 `relrowsecurity=f` + `relforcerowsecurity=f`
+- 应用用户实读行数（修复前恒为 0）：
+  `tenant_default=216`、`tenant_hufu_tenant=425`、`tenant_test_company=889`、`tenant_hufuinsky=574`
+- `TenantServiceImplSchemaTest`：`Tests run: 15, Failures: 0` / `BUILD SUCCESS`
+
+### 5.4 执行期偏差
+
+1. **§2.4 的窄单测未单独新增**：runner 的 SQL 是内联拼接、无纯函数出口，为其抽方法属于为测而改；
+   改由真机 IT 的两条断言覆盖（元数据不变量 + 应用用户实读），验证强度更高。
+2. **`NO FORCE ROW LEVEL SECURITY` 由「可选」升级为「必做」**：首轮只加 `DISABLE` 后
+   `relforcerowsecurity` 仍残留 `t`（正是 §3 列为低风险的项），与 V1 的目标状态不一致，
+   故 runner 补齐，使 `pg_class` 两项标志统一归零。
+3. **`TenantServiceImpl` 采用显式 DISABLE 而非仅补注释**：注释无法阻止外部脚本误启，
+   显式语句才能让新租户模板自证意图。
+4. **应用用户凭据不落盘**：§2.4 只要求「用 `company_rag_app` 身份验证」，未指定凭据来源；
+   实测 `.env` 仅有 postgres 口令、仓库内无应用用户口令，故 IT 改为纯环境变量注入
+   `RAG_APP_DB_USER`/`RAG_APP_DB_PASSWORD`，未提供时 `Assumptions` 跳过。
+   首轮误用 postgres 口令时以 `password authentication failed` 明确报错，未产生静默跳过。
+
+### 5.5 遗留风险（保留 §3 判断）
+
+- **[中] 生产 DDL 权限**：生产连接用户若非表属主，runner 会 per-schema 记 error 且不中断启动，
+  此时需 DBA 手工执行等价 SQL。建议在部署清单加一条 `pg_class` 复查。
+- **[低] 本次未回归 `AuditLogTableStructTest`**：该用例在基线（`git stash` 后）同样失败，
+  断言 `@TableName` 应为 `public.audit_log` 而实际为 `audit_log`，与本任务无关，另案处理。

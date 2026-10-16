@@ -126,8 +126,13 @@ BEGIN
         
         -- 清理 vector_store 表的旧 RLS 策略和 tenant_id 列（如果存在）
         -- 这是为了修复之前错误添加的 RLS 回归
+        -- 必须同时 DISABLE ROW LEVEL SECURITY：只 DROP POLICY 会让表停留在
+        -- 「RLS 启用 + 零策略」状态，PostgreSQL 下非特权角色（生产应用用户
+        -- company_rag_app）将看不到任何行，检索静默返回空
         EXECUTE format('
             DROP POLICY IF EXISTS tenant_isolation_vector ON %1$I.vector_store;
+            ALTER TABLE %1$I.vector_store DISABLE ROW LEVEL SECURITY;
+            ALTER TABLE %1$I.vector_store NO FORCE ROW LEVEL SECURITY;
             ALTER TABLE %1$I.vector_store DROP COLUMN IF EXISTS tenant_id;
         ', schema_record.schema_name);
         

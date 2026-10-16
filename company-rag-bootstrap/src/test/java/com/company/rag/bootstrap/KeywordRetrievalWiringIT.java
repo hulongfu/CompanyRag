@@ -7,12 +7,21 @@ import com.company.rag.rag.retriever.impl.FullTextRetriever;
 import com.company.rag.rag.retriever.impl.FuzzyRetriever;
 import com.company.rag.tenant.context.TenantContext;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
+import org.springframework.core.env.Environment;
+import org.springframework.jdbc.core.JdbcTemplate;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -48,6 +57,9 @@ public class KeywordRetrievalWiringIT {
 
     @Autowired
     private KeywordSearchProperties keywordProperties;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
 
     @AfterEach
     void clearTenantContext() {
@@ -136,6 +148,68 @@ public class KeywordRetrievalWiringIT {
         assertTrue(results.get(0).getKeywordScore() < 1.0,
                 "英文路径打分应是 ts_rank（<1），说明未误入 ILIKE 分支，实际="
                         + results.get(0).getKeywordScore());
+    }
+
+    /**
+     * vector_store 的既定隔离机制是 Schema 隔离，不使用 RLS（见 V1 迁移与
+     * TenantServiceImpl.createTenantSchema 的注释）。历史上这批表被误置于
+     * 「ENABLE ROW LEVEL SECURITY + 零策略」状态：PostgreSQL 下非特权角色看不到任何行，
+     * 生产应用用户 company_rag_app 的检索因此静默返回空。
+     *
+     * <p>本用例锁定该不变量，不依赖额外凭据，可在任何有 PG 的环境复现。</p>
+     */
+    @Test
+    void vectorStoreTablesDoNotHaveRlsEnabled() {
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT n.nspname, c.relrowsecurity "
+                        + "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        + "WHERE c.relname = 'vector_store' AND n.nspname LIKE 'tenant_%' "
+                        + "ORDER BY n.nspname");
+
+        assertFalse(rows.isEmpty(), "应能查到租户 schema 的 vector_store 元数据");
+        List<String> rlsEnabled = rows.stream()
+                .filter(r -> Boolean.TRUE.equals(r.get("relrowsecurity")))
+                .map(r -> String.valueOf(r.get("nspname")))
+                .toList();
+        assertTrue(rlsEnabled.isEmpty(),
+                "vector_store 只靠 Schema 隔离，不应启用 RLS；以下 schema 启用了 RLS 且无策略，"
+                        + "会让非属主角色查到 0 行：" + rlsEnabled);
+    }
+
+    /**
+     * 用生产应用用户身份（非 superuser、无 bypassrls）实读 vector_store，
+     * 证明真实部署身份下检索链路可见数据。
+     *
+     * <p>需要显式提供凭据，未提供则跳过（不硬编码口令）。本地可用
+     * {@code RAG_APP_DB_USER=company_rag_app RAG_APP_DB_PASSWORD=*** .env 的同名口令）运行。</p>
+     */
+    @Test
+    void applicationDatabaseUserCanReadVectorStoreRows() throws SQLException {
+        String appUser = System.getenv("RAG_APP_DB_USER");
+        String appPassword = System.getenv("RAG_APP_DB_PASSWORD");
+        Assumptions.assumeTrue(appUser != null && !appUser.isBlank()
+                        && appPassword != null && !appPassword.isBlank(),
+                "未提供 RAG_APP_DB_USER / RAG_APP_DB_PASSWORD，跳过应用用户身份实读");
+
+        Environment env = applicationContext.getEnvironment();
+        String url = env.getProperty("spring.datasource.url");
+        assertNotNull(url, "应能取到 spring.datasource.url 以复用同一数据库");
+
+        Integer count;
+        try (Connection connection = DriverManager.getConnection(url, appUser, appPassword);
+             Statement statement = connection.createStatement()) {
+            // 表名来自固定常量 + 白名单校验后的 schema，无注入面
+            assertTrue(SCHEMA.matches("^[a-zA-Z_][a-zA-Z0-9_]*$"), "测试内 schema 名应合法");
+            try (ResultSet rs = statement.executeQuery(
+                    "SELECT count(*) FROM " + SCHEMA + ".vector_store")) {
+                rs.next();
+                count = rs.getInt(1);
+            }
+        }
+
+        assertTrue(count > 0,
+                "应用用户 " + appUser + " 读 " + SCHEMA + ".vector_store 应能看见数据，实际=" + count
+                        + "（为 0 说明 RLS 仍在拦截非特权角色）");
     }
 
     /** 反射读取检索器内的 final 字段，确认注入来源是容器单例而非新建实例。 */
