@@ -18,6 +18,9 @@
 #   POSTGRES_HOST / POSTGRES_PORT / POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD
 #   REDIS_HOST / REDIS_PORT
 #   DASHSCOPE_API_KEY / SILICONFLOW_API_KEY
+#   RAG_APP_DB_USER / RAG_APP_DB_PASSWORD
+#       可选。提供后 KeywordRetrievalWiringIT 会额外以该非特权身份实读 vector_store，
+#       复现「RLS 误启导致生产角色检索恒空」这类 superuser 掩盖的缺陷；不提供则跳过该用例。
 # ================================================
 set -uo pipefail
 
