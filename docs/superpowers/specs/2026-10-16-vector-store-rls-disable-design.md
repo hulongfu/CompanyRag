@@ -184,12 +184,18 @@ ERROR:  must be owner of table vector_store
 - 容器内 `pg_hba.conf` 对 `local`/`127.0.0.1` 配的是 **`trust`**，仅对非本地网段用
   `scram-sha-256`。因此**在容器内用 `psql -h localhost` 验证密码是无效的**（密码被忽略，
   任意密码都能连），必须走宿主机映射端口（`-p 5433`）才命中真实认证路径。
-- 根目录 `.env` 存在两处会使自动化踩坑的写法：
-  1. 用 `;` 作注释前缀（如 `; POSTGRES_USER=postgres`）。bash `source` 与多数 dotenv
-     解析器只认 `#`，会直接语法报错；
-  2. 生效行 `POSTGRES_USER=postgres` 与 `POSTGRES_PASSWORD=company_rag_app123456` 不匹配
-     （实测 `postgres` 仍是旧密码，`company_rag_app` 才是新密码），需二者对齐。
-- 本次复测未修改 `.env`，改用命令行环境变量注入 `POSTGRES_USER=company_rag_app`。
+- 根目录 `.env` 原先存在两处会使自动化踩坑的写法，**已于 2026-10-16 修复**：
+  1. 用 `;` 作注释前缀（`; POSTGRES_USER=postgres`）。bash `source` 与多数 dotenv 解析器
+     只认 `#`，会直接语法报错 → 已改为 `#` 注释并保留历史值备查；
+  2. 生效行用户与口令不匹配（`postgres` 仍是旧密码，`company_rag_app` 才是新密码）
+     → 已切到 `POSTGRES_USER=company_rag_app`，口令沿用 `.env` 中原有的应用用户口令
+     （与 `k8s/configmap.yaml` 的生产身份一致，本文件不重复记录明文）。`postgres` 口令
+     保留在 `.env` 注释中，仅供需要表属主权限的 DDL 运维（见 §5.5）使用。
+- 修复后实测：`set -a && . ./.env` 通过；走宿主机 5433 端口以 `.env` 凭据连接得到
+  `company_rag_app|f|f`（非 superuser、无 bypassrls）；完全依赖 `.env` 不额外注入变量，
+  `Tests run: 12, Failures: 0, Errors: 0` / `BUILD SUCCESS`。
+- `.env` 在 `.gitignore` 内、未被 git 跟踪，故本次改动不进入版本库；`.env.example`
+  原本就是正确写法（`#` 注释 + `company_rag_app`），无需同步。
 
 ### 5.7 其他遗留
 
