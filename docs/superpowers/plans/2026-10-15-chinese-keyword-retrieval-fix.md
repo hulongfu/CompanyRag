@@ -34,7 +34,7 @@
 
 **职责**：唯一职责是"把 query 拆成检索关键词"。不做 SQL、不碰数据库、不抛异常。与两个检索器同包且包级可见 —— 只有一个使用方集合，不建 interface、不加 `@Component`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 创建 `company-rag-rag/src/test/java/com/company/rag/rag/retriever/impl/KeywordExtractorTest.java`：
 
@@ -111,12 +111,12 @@ class KeywordExtractorTest {
 }
 ```
 
-- [ ] **Step 2: 跑测试，确认失败**
+- [x] **Step 2: 跑测试，确认失败**
 
 Run: `mvn -pl company-rag-rag test -Dtest='KeywordExtractorTest' -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: 编译失败，`cannot find symbol: class KeywordExtractor`（红灯即预期）
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 创建 `company-rag-rag/src/main/java/com/company/rag/rag/retriever/impl/KeywordExtractor.java`：
 
@@ -213,12 +213,12 @@ final class KeywordExtractor {
 }
 ```
 
-- [ ] **Step 4: 跑测试，确认通过**
+- [x] **Step 4: 跑测试，确认通过**
 
 Run: `mvn -pl company-rag-rag test -Dtest='KeywordExtractorTest' -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: `Tests run: 8, Failures: 0, Errors: 0` → BUILD SUCCESS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add company-rag-rag/src/main/java/com/company/rag/rag/retriever/impl/KeywordExtractor.java \
@@ -236,7 +236,7 @@ git commit -m "feat(rag): 新增中文 2-gram + ASCII 检索关键词抽取器"
 
 **说明**：沿用项目既有 `EvalProperties` 范式（`@Data + @Component + @ConfigurationProperties`，缺省值写在字段初始值上）。不加 `@PostConstruct` 校验 —— 三个键都有合法缺省，无"缺键即坏"的场景。
 
-- [ ] **Step 1: 写配置类**
+- [x] **Step 1: 写配置类**
 
 创建 `company-rag-rag/src/main/java/com/company/rag/rag/config/KeywordSearchProperties.java`：
 
@@ -272,7 +272,7 @@ public class KeywordSearchProperties {
 }
 ```
 
-- [ ] **Step 2: 写配置键到基段**
+- [x] **Step 2: 写配置键到基段**
 
 在 `company-rag-bootstrap/src/main/resources/application.yml` 中找到：
 
@@ -295,12 +295,12 @@ public class KeywordSearchProperties {
     fuzzy-threshold: 0.3
 ```
 
-- [ ] **Step 3: 编译验证**
+- [x] **Step 3: 编译验证**
 
 Run: `mvn -pl company-rag-rag -DskipTests compile`
 Expected: BUILD SUCCESS
 
-- [ ] **Step 4: 提交**
+- [x] **Step 4: 提交**
 
 ```bash
 git add company-rag-rag/src/main/java/com/company/rag/rag/config/KeywordSearchProperties.java \
@@ -321,7 +321,7 @@ git commit -m "feat(rag): 新增 rag.keyword.* 关键词召回配置"
 
 **分支条件（消歧，勿改）**：判据是抽词结果是否含中文词。中英混合 query 时 ASCII 词与中文 2-gram **一起**进 ILIKE，不再同时走 tsquery；仅当完全不含中文词时才走 tsquery。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 创建 `company-rag-rag/src/test/java/com/company/rag/rag/retriever/impl/FullTextRetrieverSqlTest.java`：
 
@@ -420,12 +420,12 @@ class FullTextRetrieverSqlTest {
 
 > **关于 Step 5 的转义断言**：当前抽词器只会产出 `[a-zA-Z0-9]+` 与中文 2-gram，`%`/`_`/`\` 实际不可能进入 term，因此该转义今天不可达。保留它是为守住"进入 ILIKE 的 token 必为字面量"这一不变式 —— 一旦日后放宽抽词正则，缺失转义会静默变成通配符滥用（全表匹配 + 顺序扫描放大），而非可观测报错。测试直接打在 `toLikePattern` 上，不绕 `retrieve()`。
 
-- [ ] **Step 2: 跑测试，确认失败**
+- [x] **Step 2: 跑测试，确认失败**
 
 Run: `mvn -pl company-rag-rag test -Dtest='FullTextRetrieverSqlTest' -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: 编译失败（`BoundSql` / `buildSearchSql` / 双参构造不存在）
 
-- [ ] **Step 3: 改实现 —— 字段与 retrieve**
+- [x] **Step 3: 改实现 —— 字段与 retrieve**
 
 在 `FullTextRetriever.java` 中，把 import 段补上配置类与 Collectors：
 
@@ -569,7 +569,7 @@ import java.util.stream.Collectors;
 
 > **签名一致性约定**：`buildSearchSql(String table, String query, int topK)` 的表名走形参而非在方法内取 `TenantSqlHelper.requireSchema()`，因此三个 SQL 组装方法均可在单测中直接调用、无需准备租户上下文。只有 `retrieve()` 负责取 schema。
 
-- [ ] **Step 4: 修正既有测试的构造调用**
+- [x] **Step 4: 修正既有测试的构造调用**
 
 `FullTextRetrieverBuildTsQueryTest.java:24` 原代码：
 
@@ -587,12 +587,12 @@ import java.util.stream.Collectors;
 
 > `RetrieveNodeTest`（`mock(FullTextRetriever.class)`）与 `HybridRetrievalWorkflowTest`（同样用 `mock(...)`）不执行真实构造函数，**无需改动**。
 
-- [ ] **Step 5: 跑测试，确认通过（含英文回归保护）**
+- [x] **Step 5: 跑测试，确认通过（含英文回归保护）**
 
 Run: `mvn -pl company-rag-rag test -Dtest='FullTextRetrieverSqlTest,FullTextRetrieverBuildTsQueryTest' -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: 两个测试类全绿，`Failures: 0, Errors: 0`
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 git add company-rag-rag/src/main/java/com/company/rag/rag/retriever/impl/FullTextRetriever.java \
@@ -613,7 +613,7 @@ git commit -m "fix(rag): 全文路中文走 ILIKE 子串召回，修复 to_tsque
 
 **与 spec §2.3 验收项 3 的关系**：该验收项的"英文行为逐字不变"只约束**全文路**（走 tsquery 回退分支）。模糊路对英文同样改喂 term 是 spec §3.4 的明确要求，且实测英文 term 的 `word_similarity>0.3` 命中 26 条而原 `similarity>0.3` 命中 0 条 —— 英文侧同样是改善。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 创建 `company-rag-rag/src/test/java/com/company/rag/rag/retriever/impl/FuzzyRetrieverSqlTest.java`：
 
@@ -718,12 +718,12 @@ class FuzzyRetrieverSqlTest {
 }
 ```
 
-- [ ] **Step 2: 跑测试，确认失败**
+- [x] **Step 2: 跑测试，确认失败**
 
 Run: `mvn -pl company-rag-rag test -Dtest='FuzzyRetrieverSqlTest' -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: 编译失败（`BoundSql` / `buildSearchSql` / `buildLegacySearchSql` / 双参构造不存在）
 
-- [ ] **Step 3: 改实现**
+- [x] **Step 3: 改实现**
 
 在 `FuzzyRetriever.java` 中补充 import：
 
@@ -843,12 +843,12 @@ import java.util.stream.Collectors;
 
 > 需补充 `import java.util.ArrayList;`（该文件原 import 段已有 `java.util.ArrayList`，确认后不重复添加）。
 
-- [ ] **Step 4: 跑测试，确认通过**
+- [x] **Step 4: 跑测试，确认通过**
 
 Run: `mvn -pl company-rag-rag test -Dtest='FuzzyRetrieverSqlTest' -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: `Tests run: 4, Failures: 0, Errors: 0`
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add company-rag-rag/src/main/java/com/company/rag/rag/retriever/impl/FuzzyRetriever.java \
@@ -862,7 +862,7 @@ git commit -m "fix(rag): 模糊路由整串 similarity 改为 term 化 word_simi
 
 **Files:** 无新增（仅验证）
 
-- [ ] **Step 1: 跑本改动涉及的全部单测（窄命令，不跑全量 reactor）**
+- [x] **Step 1: 跑本改动涉及的全部单测（窄命令，不跑全量 reactor）**
 
 Run:
 ```bash
@@ -870,7 +870,7 @@ mvn -pl company-rag-rag test -Dtest='KeywordExtractorTest,FullTextRetrieverSqlTe
 ```
 Expected: 四个测试类全绿，`Failures: 0, Errors: 0`，BUILD SUCCESS
 
-- [ ] **Step 2: 确认编排层未被破坏（这三个类覆盖三路节点与融合编排）**
+- [x] **Step 2: 确认编排层未被破坏（这三个类覆盖三路节点与融合编排）**
 
 Run:
 ```bash
@@ -878,7 +878,7 @@ mvn -pl company-rag-rag test -Dtest='RetrieveNodeTest,HybridRetrievalWorkflowTes
 ```
 Expected: 全绿。若 `RetrieveNodeTest` / `HybridRetrievalWorkflowTest` 出现编译错误，说明其中存在 `new FullTextRetriever(...)` 真实构造（核查结论为均为 `mock(...)`），按同样方式补第二个构造参数。
 
-- [ ] **Step 3: 真机只读验收 —— 全文路子串召回（对照修复前 to_tsquery 整句 = 0）**
+- [x] **Step 3: 真机只读验收 —— 全文路子串召回（对照修复前 to_tsquery 整句 = 0）**
 
 Run:
 ```bash
@@ -891,7 +891,7 @@ docker exec docker-pgvector-1 psql -U postgres -d company_rag -c "SELECT count(*
 ```
 Expected: `0` —— 二者差值即本次修复的召回增量。
 
-- [ ] **Step 4: 真机只读验收 —— 模糊路 term 化 word_similarity**
+- [x] **Step 4: 真机只读验收 —— 模糊路 term 化 word_similarity**
 
 Run:
 ```bash
@@ -905,7 +905,7 @@ Expected: `0`
 
 > 第 3、4 步均为纯 `SELECT`，不写任何数据；若本地 pgvector 容器未运行（`docker ps` 无 `docker-pgvector-1`），如实记录"真机验收未执行（容器未启动）"，不得声称已验证。
 
-- [ ] **Step 5: 提交验证结论（若前序步骤产生过临时记录文件则跳过本步）**
+- [x] **Step 5: 提交验证结论（若前序步骤产生过临时记录文件则跳过本步）**
 
 ```bash
 git status --short
@@ -929,3 +929,32 @@ Expected: 无未提交的源码改动（本任务不产生代码变更，通常�
 1. `pg_jieba`/`zhparser` 真分词（需自建镜像 + 重建 8 个存量租户 schema 的 `content_tsv` 与触发器）。
 2. Query 理解层（`2026-09-28` spec 的 M1–M3）。
 3. CI 明文口令泄漏（`.workflow/流水线 -202607241741.yml:33`）与核心正确性 IT 在 CI 零覆盖 —— 用户已裁决另开一轮。
+
+---
+
+## 执行结果（2026-10-16 回填）
+
+提交链（`feat/deploy-hardening`）：`fd1c9c9` → `f1b50bb` → `502a873` → `a32ef07` → `8bd9757`。
+
+### 验收实测值
+
+| 项 | 修复后谓词 | 修复前谓词 |
+|---|---|---|
+| 中文全文路 | ILIKE 分支返回 3 行，首行 `score=2` | `to_tsquery('pg_catalog.simple','如何编写注释规约')` = 0 |
+| 中文模糊路 | `GREATEST(word_similarity('注释',content), word_similarity('规约',content)) > 0.3` = 105 条 | `similarity(content,'如何编写注释规约') > 0.1` = 0 条 |
+| 窄命令 | `Tests run: 26, Failures: 0, Errors: 0` | — |
+| 编排层 | `RetrieveNodeTest,HybridRetrievalWorkflowTest,MultiRetrieveComponentsTest` = 12/0/0 | — |
+
+### 与计划的偏差（均为执行期裁决，已核实）
+
+1. **Task 3 Step 4 之外多改一行**：`FullTextRetrieverBuildTsQueryTest.testNullQuery` 的 `invoke(obj, null)` 改为 `invoke(obj, (Object) null)`。理由：裸 null 被 JDK 当作 null 的 `Object[]` 传给 varargs，抛 `IllegalArgumentException`，该用例在 `f1b50bb` 基线上即为红（jshell 复现确认），与本计划改动无因果关系。断言三行未改。
+2. **Task 3 追加 `a32ef07`**：ILIKE 分支补 `ORDER BY score DESC, id`，并对打分表达式（`+` 连接）与 WHERE（`OR` 连接）加结构断言、消除自反断言。理由：离散整数打分同分基数大，无 tie-breaker 会让下游排名归一化抖动；原测试改坏 joining 分隔符仍全绿。
+3. **Task 4 Step 1 测试输入纠正**：`noTermsReturnsNullSql` 原文用 `"Java"`，但抽词器会抽出 ASCII 词 `Java`（非空），断言必假；改用纯符号 `"!?@#"`。同时 Step 4 期望值应为 `Tests run: 5`（原文写 4）。
+4. **驳回一条评审建议**：不给 ILIKE 加 `ESCAPE '\'`。term 经 JDBC 绑定参数传入，不经过 SQL 字面量解析，`standard_conforming_strings` 对其无影响；显式 `ESCAPE '\'` 字面量反在 `scs=off` 会话下非法。
+
+### 已知遗留
+
+- `content ILIKE ?` 与 `word_similarity(?, content)` 均不走索引（顺序扫描），靠 `rag.keyword.max-terms`（默认 8）限制分支数；数据量到万级需重评表达式索引或 `pg_jieba`/`zhparser`。
+- 模糊路 `ORDER BY score DESC` 未加 tie-breaker，与全文路 `FullTextRetriever` 不一致（执行期按计划保持，后续可统一）。
+- 中文单字 query 抽出 0 个 term：全文路回落 tsquery 恒 0 命中、模糊路返回空列表，召回集与修复前一致，非回归。
+- `@SpringBootTest` 集成测试未在窄命令范围内执行，容器注入 `KeywordSearchProperties` 未实测。
