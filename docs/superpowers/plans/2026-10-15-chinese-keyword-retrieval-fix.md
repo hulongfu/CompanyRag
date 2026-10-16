@@ -952,9 +952,35 @@ Expected: 无未提交的源码改动（本任务不产生代码变更，通常�
 3. **Task 4 Step 1 测试输入纠正**：`noTermsReturnsNullSql` 原文用 `"Java"`，但抽词器会抽出 ASCII 词 `Java`（非空），断言必假；改用纯符号 `"!?@#"`。同时 Step 4 期望值应为 `Tests run: 5`（原文写 4）。
 4. **驳回一条评审建议**：不给 ILIKE 加 `ESCAPE '\'`。term 经 JDBC 绑定参数传入，不经过 SQL 字面量解析，`standard_conforming_strings` 对其无影响；显式 `ESCAPE '\'` 字面量反在 `scs=off` 会话下非法。
 
+### 集成层补证（2026-10-16 追加）
+
+新增 `company-rag-bootstrap/src/test/java/com/company/rag/bootstrap/KeywordRetrievalWiringIT.java`（`@IntegrationTest` + `-Dit.pg=true` 守卫，已纳入 `scripts/run-it.sh --all`），加载完整 bootstrap 上下文，6 项全绿：
+
+| 用例 | 证明的事实 |
+|---|---|
+| `retrieversAndPropertiesAreRegistered` | 两个检索器与 `KeywordSearchProperties` 均由 `@ComponentScan("com.company.rag")` 注册，且配置 bean 唯一 |
+| `keywordPropertiesBoundFromYaml` | 配置源里确实存在 `rag.keyword.enabled/max-terms/fuzzy-threshold` 三个键，且绑定值一致（仅断言绑定值无法区分「绑定成功」与「静默回落缺省」，故先断言键存在） |
+| `bothRetrieversShareTheSamePropertiesBean` | 反射取字段，确认两个检索器注入的是容器同一单例（否则开关切换会出现两路行为分裂） |
+| `chineseQueryRecallsRowsFromRealDatabase` | 真库中文全文路有命中，首行 `keywordScore >= 1`（ILIKE 分支打分是整数命中数） |
+| `chineseQueryRecallsRowsFromFuzzyRetriever` | 真库中文模糊路有命中，首行得分 > 0.3 |
+| `englishQueryStillUsesTsQueryPath` | 英文仍走 tsquery，首行 `keywordScore < 1`（ts_rank 是 real，可据此区分未误入 ILIKE 分支） |
+
+变异验证（系统属性覆盖 `-Drag.keyword.enabled=false`，不改文件）：恰好 3 条转红 —— 配置绑定断言 + 中文两路召回断言；装配存在性与英文路径保持绿。还原后 `KeywordRetrievalWiringIT` + `MultiRetrieveIntegrationIT` = 10/0/0。
+
+### 集成验证暴露的独立缺陷（不属本计划范围，待裁决）
+
+用 `company_rag_app`（非 superuser、无 bypassrls）身份连真库时，中文与英文召回**全部为 0 行**；换 `postgres` 身份同一 SQL 返回 24 行。定位：
+
+- `pg_tables` 显示 8 个租户 schema 的 `vector_store` 中 **7 个 `rowsecurity = t`**，唯独 `tenant_hufuinsky` 为 `f`。
+- `pg_policies` 对 `vector_store` **零策略**；全仓 SQL 既无 `CREATE POLICY ... vector_store`，也无 `DISABLE ROW LEVEL SECURITY`。
+- V1 迁移注释明确「vector_store 仅依赖 Schema 隔离，不使用 RLS」并只 `DROP POLICY`，**未** disable RLS。
+- 表属主是 `postgres`（superuser 绕过 RLS），故本地用 `POSTGRES_USER=postgres` 跑一切正常；`k8s/configmap.yaml` 的生产值是 `company_rag_app` → 这 7 个 schema 的检索会**静默返回空**，无报错。
+
+即：RLS 处于「已启用 + 无策略」状态，非属主角色看不到任何行。属仓库外的历史漂移，与本次检索改动无因果关系（本次改动前后同一身份都是 0 行）。
+
 ### 已知遗留
 
 - `content ILIKE ?` 与 `word_similarity(?, content)` 均不走索引（顺序扫描），靠 `rag.keyword.max-terms`（默认 8）限制分支数；数据量到万级需重评表达式索引或 `pg_jieba`/`zhparser`。
 - 模糊路 `ORDER BY score DESC` 未加 tie-breaker，与全文路 `FullTextRetriever` 不一致（执行期按计划保持，后续可统一）。
 - 中文单字 query 抽出 0 个 term：全文路回落 tsquery 恒 0 命中、模糊路返回空列表，召回集与修复前一致，非回归。
-- `@SpringBootTest` 集成测试未在窄命令范围内执行，容器注入 `KeywordSearchProperties` 未实测。
+- ~~`@SpringBootTest` 集成测试未在窄命令范围内执行，容器注入 `KeywordSearchProperties` 未实测~~ —— 已由 `KeywordRetrievalWiringIT` 补证（见上节）。
