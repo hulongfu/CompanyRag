@@ -84,7 +84,13 @@ public class SchemaMigrationConfig {
                         jdbcTemplate.execute(createIndexSql);
 
                     } catch (Exception e) {
-                        log.error("Schema [{}] 的 feedback 列迁移失败：{}", schemaName, e.getMessage());
+                        if (isOwnerPrivilegeError(e)) {
+                            // CREATE INDEX 无属主权限属预期噪音（索引已存在时重放），降级为 warn
+                            log.warn("Schema [{}] 的 feedback 列迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}",
+                                    schemaName, e.getMessage());
+                        } else {
+                            log.error("Schema [{}] 的 feedback 列迁移失败：{}", schemaName, e.getMessage());
+                        }
                         // 继续处理下一个 schema，不中断整体迁移
                     }
                 }
@@ -154,7 +160,13 @@ public class SchemaMigrationConfig {
                         migratedCount++;
 
                     } catch (Exception e) {
-                        log.error("Schema [{}] 的 user_id NOT NULL 迁移失败：{}", schemaName, e.getMessage());
+                        if (isOwnerPrivilegeError(e)) {
+                            // 无表属主权限时 ALTER 必然失败，属预期噪音（列已由 superuser 建好），降级为 warn
+                            log.warn("Schema [{}] 的 user_id NOT NULL 迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}",
+                                    schemaName, e.getMessage());
+                        } else {
+                            log.error("Schema [{}] 的 user_id NOT NULL 迁移失败：{}", schemaName, e.getMessage());
+                        }
                         // 继续处理下一个 schema，不中断整体迁移
                     }
                 }
@@ -223,7 +235,11 @@ public class SchemaMigrationConfig {
                 log.info("answer_eval_result 表迁移完成：处理 {} 个 schema", migratedCount);
             } catch (Exception e) {
                 // 不抛出异常，避免启动失败
-                log.error("answer_eval_result 表迁移失败：{}", e.getMessage(), e);
+                if (isOwnerPrivilegeError(e)) {
+                    log.warn("answer_eval_result 表迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}", e.getMessage());
+                } else {
+                    log.error("answer_eval_result 表迁移失败：{}", e.getMessage(), e);
+                }
             }
         };
     }
@@ -282,7 +298,11 @@ public class SchemaMigrationConfig {
                 log.info("tool_approval_request 表迁移完成：处理 {} 个 schema", migratedCount);
             } catch (Exception e) {
                 // 不抛出异常，避免启动失败
-                log.error("tool_approval_request 表迁移失败：{}", e.getMessage(), e);
+                if (isOwnerPrivilegeError(e)) {
+                    log.warn("tool_approval_request 表迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}", e.getMessage());
+                } else {
+                    log.error("tool_approval_request 表迁移失败：{}", e.getMessage(), e);
+                }
             }
         };
     }
@@ -344,7 +364,11 @@ public class SchemaMigrationConfig {
                 log.info("document_pipeline_state 表迁移完成：处理 {} 个 schema", migratedCount);
             } catch (Exception e) {
                 // 不抛出异常，避免启动失败
-                log.error("document_pipeline_state 表迁移失败：{}", e.getMessage(), e);
+                if (isOwnerPrivilegeError(e)) {
+                    log.warn("document_pipeline_state 表迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}", e.getMessage());
+                } else {
+                    log.error("document_pipeline_state 表迁移失败：{}", e.getMessage(), e);
+                }
             }
         };
     }
@@ -365,8 +389,14 @@ public class SchemaMigrationConfig {
                     jdbcTemplate.execute(EvalRegressionReportDdl.build(schemaName));
                     processed[0]++;
                 } catch (Exception e) {
-                    // 继续处理下一个 schema，不中断整体迁移
-                    log.error("Schema [{}] 的 eval_regression_report 表迁移失败：{}", schemaName, e.getMessage());
+                    // 权限缺失（表已由 superuser 建好、应用身份无权重放 DDL）为预期噪音，降级为 warn
+                    if (isOwnerPrivilegeError(e)) {
+                        log.warn("Schema [{}] 的 eval_regression_report 表迁移跳过（无表属主 DDL 权限，结构已由迁移/部署方建好）：{}",
+                                schemaName, e.getMessage());
+                    } else {
+                        // 真正建表失败的可见性需保留，继续处理下一个 schema，不中断整体迁移
+                        log.error("Schema [{}] 的 eval_regression_report 表迁移失败：{}", schemaName, e.getMessage());
+                    }
                 }
             });
             log.info("eval_regression_report 表迁移完成：处理 {} 个 schema", processed[0]);
@@ -401,12 +431,45 @@ public class SchemaMigrationConfig {
                             + ".vector_store NO FORCE ROW LEVEL SECURITY");
                     processed[0]++;
                 } catch (Exception e) {
-                    // 继续处理下一个 schema，不中断整体迁移
-                    log.error("Schema [{}] 的 vector_store 关闭 RLS 失败：{}", schemaName, e.getMessage());
+                    if (isOwnerPrivilegeError(e)) {
+                        // 无表属主权限时 ALTER ... RLS 必然失败，属预期噪音，降级为 warn
+                        log.warn("Schema [{}] 的 vector_store 关闭 RLS 跳过（无表属主权限，RLS 状态已由迁移/部署方处理）：{}",
+                                schemaName, e.getMessage());
+                    } else {
+                        // 继续处理下一个 schema，不中断整体迁移
+                        log.error("Schema [{}] 的 vector_store 关闭 RLS 失败：{}", schemaName, e.getMessage());
+                    }
                 }
             });
             log.info("vector_store 关闭 RLS 迁移完成：处理 {} 个 schema", processed[0]);
         };
+    }
+
+    /**
+     * 判断 DDL 失败是否因「当前角色无表属主权限」所致。
+     *
+     * <p>在 production 以 company_rag_app（非 superuser、非属主）身份启动时，这些启动期
+     * 兜底建表 runner 会对已由迁移/部署方用 superuser 建好的表重复执行 ALTER/CREATE POLICY/
+     * GRANT 等 DDL，必然因 must be owner 失败。此时报错是「预期噪音」而非故障：表已就绪、
+     * GRANT 与 RLS 策略齐全，应用读写不受影响。将其降为 warn 可避免每次启动刷 8+条误导性 error，
+     * 同时保留对真正建表失败（非权限类）的 error 可见性。
+     */
+    private boolean isOwnerPrivilegeError(Exception e) {
+        if (e == null) {
+            return false;
+        }
+        // 逐层剥离 Spring 包装（UncategorizedSQLException → 原 PostgreSQLException 链）
+        Throwable cause = e;
+        while (cause != null) {
+            String msg = cause.getMessage();
+            if (msg != null && (msg.contains("must be owner of table")
+                    || msg.contains("must be owner of schema")
+                    || msg.contains("permission denied"))) {
+                return true;
+            }
+            cause = cause.getCause();
+        }
+        return false;
     }
 
     /**
