@@ -1,0 +1,103 @@
+# vector_store 误启 RLS 导致非属主角色检索恒空 修复设计 v1.0
+
+> 日期：2026-10-16
+> 类型：设计方案（Design Spec）
+> 状态：待批准
+> 范围：修复 `vector_store` 表被误置于「RLS 已启用 + 零策略」状态，导致非属主角色（生产应用用户 `company_rag_app`）检索恒返回 0 行的缺陷。仅调整该表的 RLS 开关，不改检索器、不改策略语义、不改 schema 隔离机制。
+> 发现来源：`2026-10-15-chinese-keyword-retrieval-fix` 集成验证轮（`KeywordRetrievalWiringIT`）附带暴露。
+
+---
+
+## 1. 问题与根因
+
+### 1.1 现象
+
+用生产应用用户 `company_rag_app`（非 superuser、无 `bypassrls`）连真库，对 `vector_store` 的任意 `SELECT` 恒返回 0 行，且不报错；换表属主 `postgres`（superuser，绕过 RLS）执行同一条 SQL 正常返回数据。
+
+即：混合检索的全文路与向量路在真实部署身份下**静默返回空结果集**，无任何异常日志。
+
+### 1.2 真机实测证据（2026-10-16，只读探针 + 事务内回滚，未改任何业务表）
+
+| # | 探针 | 结果 | 结论 |
+|---|---|---|---|
+| P1 | `pg_tables.rowsecurity`（8 个租户 schema 的 `vector_store`） | 7 个为 `t`，仅 `tenant_hufuinsky` 为 `f` | RLS 处于启用态，且各 schema 状态不一致 |
+| P2 | `pg_class.relforcerowsecurity` | 上述 7 个全为 `t` | 连属主也会被 RLS 过滤（`FORCE`） |
+| P3 | `pg_policies WHERE tablename='vector_store'` | **0 条策略** | 「RLS 开 + 无策略」= 对非特权角色拒绝所有行 |
+| P4 | `pg_roles` | `postgres`=superuser+bypassrls；`company_rag_app`=均无 | 本地用 postgres 跑一切正常，掩盖了缺陷 |
+| P5 | `company_rag_app` 身份 `count(*) FROM <7个schema>.vector_store` | 全为 `0`；`tenant_hufuinsky`（rls=f）返回 574 | 唯一 rls=f 的 schema 正常，其余全空 |
+| P6 | `company_rag_app` 身份同一条 ILIKE：`tenant_hufuinsky`=2 行、`tenant_hufu_tenant`=0 行 | 同库同角色同授权，只差 RLS 开关 | 排除授权/数据因素，锁定 RLS |
+| P7 | 临时 schema `rls_probe` 复刻「ENABLE+FORCE+零策略」→ disable → drop | disable 前 `count=0`，`DISABLE ROW LEVEL SECURITY` 后 `count=1` | 正向证明 disable 恢复可见性；探针 schema 已清理 |
+| P8 | 事务内对 `tenant_default.vector_store` 试 `DISABLE` 后 `ROLLBACK` | 回滚后 `relrowsecurity` 仍为 `t` | 修复动作可回滚、无持久副作用 |
+
+### 1.3 根因
+
+`vector_store` 的设计隔离机制是 **Schema 隔离，不使用 RLS**。两处代码注释明确记录：
+
+- `V1__fix_tenant_isolation_security.sql` L121：「vector_store 表仅依赖 Schema 隔离，不使用 RLS」——原因是 `PgVectorStore` 经 `TenantAwareJdbcTemplate` 直连 JDBC，不经过 MyBatis 拦截器设置 `app.tenant_id`，若强加 `tenant_id = current_tenant_id()` 策略会因 `current_tenant_id()=0` 造成跨租户泄露 + 旧数据不可见。
+- `TenantServiceImpl.createTenantSchema` L115 同样注明「vector_store 不使用 RLS」。
+
+但 V1 迁移只做了 `DROP POLICY IF EXISTS tenant_isolation_vector`，**从未 `DISABLE ROW LEVEL SECURITY`**。历史某次操作（早于 V1、仓库内无对应脚本）对这 7 张表执行过 `ENABLE/FORCE ROW LEVEL SECURITY`，V1 删掉了策略却留下了 RLS 开关。删策略后表落入「RLS 启用 + 无策略」状态——PostgreSQL 语义下，非特权角色看不到任何行。
+
+因本地/CI 用 superuser 连接，缺陷被长期掩盖；`k8s/configmap.yaml` 的生产值是 `company_rag_app`，故真实部署会命中。
+
+### 1.4 影响面
+
+- **正确性**：生产身份下向量检索 + 全文检索整体失效（三路召回只剩不查 `vector_store` 的？否——向量路同样查 `vector_store`，故三路全空）。
+- **安全**：这不是"多了一层保护"。删策略后 RLS 不提供任何跨租户隔离（跨租户隔离由 schema 隔离 + 应用层 `TenantSqlHelper` 白名单 + V2 的 schema USAGE 授权承担），它只是把表对应用用户彻底封死。
+- **一致性**：`tenant_hufuinsky` 与其他 7 个状态不一致，说明该漂移是环境级、非代码级。
+
+---
+
+## 2. 方案
+
+### 2.1 核心决策：`DISABLE ROW LEVEL SECURITY`（对齐既定设计意图）
+
+对每个租户 schema 的 `vector_store` 执行：
+
+```sql
+ALTER TABLE <schema>.vector_store DISABLE ROW LEVEL SECURITY;
+-- relforcerowsecurity 是独立标志，disable RLS 后它仍残留为 t（见 P8 实测：disable 后 force=t）
+-- 但 RLS 主开关关闭时 force 不生效；为消除状态歧义，可选一并 NO FORCE（同样可回滚）
+```
+
+**为什么不改为「补一条正确的 RLS 策略」**：`PgVectorStore` 走 `TenantAwareJdbcTemplate`，只设 `search_path` 不设 `app.tenant_id` GUC，`current_tenant_id()` 恒为 0；且 `vector_store.tenant_id` 列已被 V1 主动 DROP。补策略需要先在向量写入/查询链路设置 GUC 并恢复 tenant_id 列——牵动 PgVectorStore 与 ETL，属大改，且与既定「schema 隔离」架构相悖。列为**范围外**。
+
+### 2.2 落地位置（三处，全部幂等）
+
+| 位置 | 作用 | 机制 |
+|---|---|---|
+| `SchemaMigrationConfig` 新增 `ApplicationRunner` | 修复**存量** 7 个 schema | 复用 `forAllTenantSchemas`，per-schema try/catch，对齐现有 5 个 runner 范式 |
+| `TenantServiceImpl.createTenantSchema` RLS 段 | 保证**新建** schema 不再复发 | 在该表 DDL 后补 `DISABLE ROW LEVEL SECURITY` |
+| `V1__fix_tenant_isolation_security.sql`（存档副本，两份目录同步） | 未来真正启用 Flyway 时自愈 | 在 `DROP POLICY ... vector_store` 后补 `DISABLE ROW LEVEL SECURITY` |
+
+> 说明：Flyway 当前被 `exclude` 不生效（见 `db/migration/README.md`），故存量修复必须靠 `ApplicationRunner`，V1 补写只是防未来启用后再次遗漏。
+
+### 2.3 幂等与可回滚
+
+- `ALTER TABLE ... DISABLE ROW LEVEL SECURITY` 对已 disable 的表是 no-op，可重复执行。
+- 全部动作在单条 DDL 内、可被事务回滚（P8 已证）。
+- runner 采用「失败不中断、不抛出」，与现有迁移一致，避免启动失败。
+
+### 2.4 验证策略
+
+1. **窄单测**：`SchemaMigrationConfig` 新增 runner 的 SQL 文本断言（若抽为可测方法）；`TenantServiceImpl` 建 schema SQL 断言含 `vector_store ... DISABLE ROW LEVEL SECURITY`。
+2. **真机 IT（决定性）**：扩展 `KeywordRetrievalWiringIT`——用 `company_rag_app` 身份（或断言当前连接非 superuser 时）验证中文全文路召回 > 0。当前该 IT 用 postgres 身份跑会掩盖缺陷，需专门用应用用户跑一次。
+3. **手工真机验收**（psql，只读计数）：disable 前后对 7 个 schema 各跑 `count(*)`，预期从 0 变为非 0。
+
+---
+
+## 3. 风险点（数据库 / 权限 / 安全）
+
+- **[高] 这是放宽权限的操作**：disable 后 `company_rag_app` 能 `SELECT` 所有已授权 schema 的 `vector_store`。但须澄清：跨租户防护**从来不是靠这层 RLS**（删策略后它已不提供任何过滤，只是全封）。真正的跨租户防护是：① schema 隔离 + 全限定表名；② `TenantSqlHelper`/`TenantSqlParser` 的 schema 白名单；③ `DatabaseQueryTool` 在租户连接上执行。disable 只是让"本租户正常读自己的表"重新可用。**必须在评审中确认这三层仍完好**再放行。
+- **[中] 存量脚本执行需 superuser**：`ALTER TABLE` 需表属主或 superuser；启动 runner 用的连接用户须有权限。本地是 postgres 可跑；生产若应用用户无 DDL 权限，runner 会 per-schema 失败并记 error（不中断启动），此时需 DBA 手工执行等价 SQL。
+- **[中] 状态不一致**：`tenant_hufuinsky` 已是 rls=f，runner 对其为 no-op，安全。但要防止误判"它不需要处理"。
+- **[低] `relforcerowsecurity` 残留**：disable 主开关后 force 不生效，但残留标志可能让后续运维误读状态；可选补 `NO FORCE ROW LEVEL SECURITY` 彻底归零。
+
+---
+
+## 4. 不做的事（范围外）
+
+- 不给 `vector_store` 补 RLS 策略（见 §2.1）。
+- 不改 `FullTextRetriever`/`FuzzyRetriever`/向量路代码。
+- 不启用 Flyway。
+- 不动 `rag_document`/`doc_chunk`/`rag_session` 等业务表的 RLS（它们策略齐全、工作正常）。
