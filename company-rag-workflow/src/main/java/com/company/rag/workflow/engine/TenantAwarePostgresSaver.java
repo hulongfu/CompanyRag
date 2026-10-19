@@ -1,0 +1,84 @@
+package com.company.rag.workflow.engine;
+
+import com.alibaba.cloud.ai.graph.checkpoint.savers.postgresql.PostgresSaver;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * 继承原生 PostgresSaver，仅覆写 getConnection() 注入租户路由（R1 修复）。
+ * 内部 PGSimpleDataSource 字段因覆写而惰性无效。
+ *
+ * <p>构造约束（R1·惰性构造）：PostgresSaver(Builder) 无条件调 initTable -> getConnection，
+ * 故本类构造只能在“已有 TenantContext”的线程进行（首个 start 时，见 WorkflowGraphRegistry）。
+ * 构造器直接使用受保护的 {@code super(builder)}（不调 {@code builder.build()}，后者会现造
+ * PGSimpleDataSource 并忽略外部 DataSource）。</p>
+ *
+ * <p>构造期桥接：Java 要求 {@code super(b)} 必须是构造器首语句，无法在其前赋值实例字段；而父类构造会
+ * 立即调用 {@code getConnection()}（经覆写）。为保证构造期内 {@code getConnection()} 能取到
+ * TenantAwareDataSource，通过静态工厂 {@link #create} 在 new 之前把 TenantAwareDataSource 放入线程局部，
+ * 构造结束后改用实例字段 tenantDs。</p>
+ */
+public class TenantAwarePostgresSaver extends PostgresSaver {
+
+    /** 构造期间临时持有 TenantAwareDataSource，避免 super() 先于字段赋值导致 NPE */
+    private static final ThreadLocal<TenantAwareDataSource> CONSTRUCTING_DS = new ThreadLocal<>();
+
+    private final TenantAwareDataSource tenantDs;
+
+    /** 已为哪些租户建过 checkpoint 表（去重，避免每请求建表）；按 graphId 单例隔离 */
+    private final ConcurrentHashMap.KeySetView<Long, Boolean> ensuredTenants =
+            ConcurrentHashMap.newKeySet();
+
+    /**
+     * 静态工厂：在构造前把 TenantAwareDataSource 放入线程局部，供父类构造调用 getConnection() 时取用。
+     */
+    public static TenantAwarePostgresSaver create(PostgresSaver.Builder b, TenantAwareDataSource tenantDs)
+            throws SQLException {
+        CONSTRUCTING_DS.set(tenantDs);
+        try {
+            return new TenantAwarePostgresSaver(b, tenantDs);
+        } finally {
+            CONSTRUCTING_DS.remove();
+        }
+    }
+
+    private TenantAwarePostgresSaver(PostgresSaver.Builder b, TenantAwareDataSource tenantDs) throws SQLException {
+        super(b);
+        this.tenantDs = tenantDs;
+    }
+
+    @Override
+    protected Connection getConnection() throws SQLException {
+        TenantAwareDataSource ds = this.tenantDs != null ? this.tenantDs : CONSTRUCTING_DS.get();
+        if (ds == null) {
+            throw new IllegalStateException("TenantAwareDataSource 未就绪（TenantAwarePostgresSaver）");
+        }
+        return ds.getConnection();   // 全部 DB I/O 经此 -> 落当前租户 schema
+    }
+
+    /**
+     * 在当前租户 schema 内建 checkpoint 表（initTable 为 protected，经覆写的 getConnection 落点正确）。
+     * 多实例并发 CREATE TABLE 已在框架 DDL（IF NOT EXISTS）幂等基础上，由调用方 try/catch
+     * SQLState=42P07 容错。按租户去重，重复调用直接跳过。
+     */
+    public void ensureTablesForCurrentTenant(boolean dropFirst) throws Exception {
+        Long tid = com.company.rag.tenant.context.TenantContext.getTenantId();
+        if (tid != null && ensuredTenants.add(tid)) {
+            try {
+                initTable(true, dropFirst);
+            } catch (SQLException e) {
+                // 多实例并发 CREATE TABLE：已存在即忽略（SQLState 42P07）
+                if (!"42P07".equals(e.getSQLState()) && !containsAlreadyExists(e.getMessage())) {
+                    ensuredTenants.remove(tid); // 允许重试
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private static boolean containsAlreadyExists(String msg) {
+        return msg != null && (msg.contains("already exists") || msg.contains("已存在"));
+    }
+}
