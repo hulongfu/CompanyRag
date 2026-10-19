@@ -1,8 +1,8 @@
 # CompanyRag 通用工作流基础设施设计（Workflow Infra）
 
-- **版本**：v1.3.0（v1.2.0 经用户三次评审后修订）
-- **日期**：2026-10-19（v1.3.0 修订于同次评审）
-- **状态**：DESIGN_REVISED（已采纳 PostgresSaver 路线 + 解决 S1' + 关闭 Q4/Q6 + **修复 R1 datasource 注入证伪**）
+- **版本**：v1.4.0（v1.3.0 经用户确认后补充实现级细节）
+- **日期**：2026-10-19（v1.4.0 补充于同次评审）
+- **状态**：DESIGN_REVISED（已采纳 PostgresSaver 路线 + 解决 S1' + 关闭 Q4/Q6 + **修复 R1** + 补充建表并发容错与事务边界验证项）
 - **作者**：WorkBuddy（基于实码探查 + 用户决策 + jar 反编译实证）
 - **关联文档**：
   - `2026-09-14-human-in-the-loop-design.md`（既有 HITL 设计，本 spec 的审批门与之互补）
@@ -22,6 +22,8 @@
 | D5 | 框架能力来源 | **全部复用原生 graph-core 能力**，不自研 checkpoint saver / 不引用本仓库外代码（评审 S2 结论） |
 | D6 | 租户隔离实现 | **`TenantAwarePostgresSaver` 继承原生 `PostgresSaver` 并覆写 `getConnection()`** 返回 `TenantAwareDataSource`（CR Hikari + 按 `TenantContext` 设 `search_path`+`app.tenant_id`）；因 `PostgresSaver` 走原生 JDBC、**不经过 MyBatis `TenantSchemaInterceptor`**，且 Builder **无 `datasource` setter**（R1），隔离只能由子类覆写连接获取实现（见 V3/R1） |
 
+> v1.3.0 → v1.4.0：用户确认 R1 修复正确（构造绕过 `Builder.build()`、`createTables(false)`、建表统一走 `ensureTablesForCurrentTenant` 已覆盖）；补充两处非阻塞实现级细节——① §4.3.2/§13 Q7 多实例并发建表 `SQLException` 已存在即忽略容错；② §13 Q9 将 `approve→resume` 的事务边界一致性列为 writing-plans 显式验证项（resume 半写入态靠 checkpoint 幂等重写覆盖）。
+>
 > v1.2.0 修订依据：用户推荐切原生 `PostgresSaver`（消解 TTL 兜底/EXPIRED/手工恢复复杂度，与 §7 同构）；要求补“跨租户 checkpoint 互不可见”安全红线集成测试；补 S1'（start/resume 须用同一 saver）；关闭 Q4（Redis 前缀反编译不再必要）。v1.3.0 修订依据：用户证伪 v1.2.0 的“经 Builder.datasource() 注入代理”假设（R1，实码确认两个版本均无 setter、build() 自建 PGSimpleDataSource），改为**子类覆写 getConnection()** 注入租户路由。详见 §14 实证附录与各处 `【修订】` 标注。
 
 ---
@@ -219,7 +221,8 @@ public class TenantAwarePostgresSaver extends PostgresSaver {
 - **构造方式**：`PostgresSaver.Builder b = (PostgresSaver.Builder) PostgresSaver.builder().stateSerializer(ser).createTables(false);` → `new TenantAwarePostgresSaver(b, tenantDs)`。**不直接调 `b.build()`**（其返回父类实例且会造 `PGSimpleDataSource`）。
 - **隔离保证**：覆写的 `getConnection()` 按 `TenantContext` 设 `search_path`+`app.tenant_id` → `PostgresSaver` 的表与行天然落在当前租户 schema，与 CR 既有 RLS 模型**完全同构**；与 `workflow_instance`/`workflow_approval_task` 业务表共用同一隔离机制。
 - **【V3/R1·红线】** `TenantContext.getTenantId()` 为空时 `getConnection()` **fail-fast**，杜绝漏带租户导致跨 schema 串写。
-- **【容错 fallback】** 若实现期集成测试发现某受保护方法**直接读 `this.datasource`**（而非 `getConnection()`）导致 NPE，则降级为**完全自研 `BaseCheckpointSaver`**（按 `GraphThread`/`GraphCheckpoint` 语义自建表与 `get/put/list/release`，仍经 `TenantAwareDataSource`）—— 该降级路径仍以 §9 红线测试为唯一验收门槛，预计 B' 成立（框架 DB 访问统一走 `getConnection()`），二选一以测试通过为准。
+  - **【容错 fallback】** 若实现期集成测试发现某受保护方法**直接读 `this.datasource`**（而非 `getConnection()`）导致 NPE，则降级为**完全自研 `BaseCheckpointSaver`**（按 `GraphThread`/`GraphCheckpoint` 语义自建表与 `get/put/list/release`，仍经 `TenantAwareDataSource`）—— 该降级路径仍以 §9 红线测试为唯一验收门槛，预计 B' 成立（框架 DB 访问统一走 `getConnection()`），二选一以测试通过为准。
+  - **【容错·建表并发】** 多实例部署时，多个进程可能同时调用 `ensureTablesForCurrentTenant` 并发执行 `CREATE TABLE`。框架 DDL 为 `CREATE TABLE IF NOT EXISTS`（表名见 §5.2 / Q7，以 graph-core 源码为准），本身幂等；但建议在 `ensureTablesForCurrentTenant` 内对 `SQLException` 做一次“**已存在即忽略**”的容错（捕获 `SQLState=42P07` 或 message 含 `already exists`），避免启动抖动。详见 §13 Q7。
 - **移除** v1.0.0 对 `RedisCheckpointSaver.java:27` 与 `ConditionNode` 的全部引用（仓库外代码，不可实证）。
 
 ### 4.4 中断与人工门 ——【修订·W1】
@@ -464,8 +467,9 @@ CREATE INDEX idx_wf_inst_status       ON workflow_instance (tenant_id, status);
 - **Q4【已关闭·V1】**：原生 `RedisSaver` 底层 Redisson 结构前缀常量反编译——**切 PG 后不再必要，关闭**。
 - **Q5【W1】**：`InterruptionMetadata` 中 gate 节点的具体访问器（如 `metadata("nodeId")` 或 builder 首参）需在实现期对照 graph-core 源码确认，本 spec 仅约定“以 `InterruptionMetadata` 返回值为中断权威来源”。
 - **Q6【已采纳·V2】**：是否在 M5 评估将 D3 从 Redis 切换为原生 `PostgresSaver`——**v1.2.0 已采纳，关闭**。
-- **Q7【impl】**：`PostgresSaver.initTable(boolean, boolean)`（受保护，经 `TenantAwarePostgresSaver.ensureTablesForCurrentTenant` 调用）的参数语义（`createIfNotExists` / `dropFirst` 顺序）与自建 checkpoint 表的具体表名（`GraphThread`/`GraphCheckpoint` 之类，以 graph-core 源码为准），需在实现期核对；本 spec 以 `initTable(true, false)` 示意在当前租户 schema 建表（R1 修复后，`getConnection()` 已指向租户 schema，建表落点正确）。
+- **Q7【impl】**：`PostgresSaver.initTable(boolean, boolean)`（受保护，经 `TenantAwarePostgresSaver.ensureTablesForCurrentTenant` 调用）的参数语义（`createIfNotExists` / `dropFirst` 顺序）与自建 checkpoint 表的具体表名（`GraphThread`/`GraphCheckpoint` 之类，以 graph-core 源码为准），需在实现期核对；本 spec 以 `initTable(true, false)` 示意在当前租户 schema 建表（R1 修复后，`getConnection()` 已指向租户 schema，建表落点正确）；**另含建表并发容错**（多实例并发 `CREATE TABLE` 的 `SQLException` 已存在即忽略，见 §4.3.2 容错·建表并发）。
 - **Q8【V3/R1】**：每租户 schema 的 checkpoint 表建表时机——建议在“租户首次启动工作流”时惰性 `ensureTablesForCurrentTenant(false)`（经覆写的 `getConnection()` 落正确 schema），或在租户开通时统一初始化；需与 CR 既有租户开通流程对齐。R1 修复后本条可落地。
+- **Q9【plan·显式验证项·事务边界一致性】**：`approve → resume` 两段式中，`resume` 内部会写 PG checkpoint 行（走覆写的 `getConnection()`，可能为框架内部独立事务/连接），而 `task` 状态回滚（`atomicRollbackToPending`，`WHERE status='APPROVED'`）是另一条业务 SQL（在 `approve` 的 `@Transactional` 内）。二者事务边界需明确：**resume 失败后 checkpoint 可能处于半写入态**；补偿回滚只回滚业务 `task` 状态（不回滚 checkpoint）；后续重试 `approve` 时 `resume` 应**幂等重写 checkpoint 覆盖半写入态**（graph-core 的 `put` 以 `threadId` 为键覆盖写）。writing-plans 须将此列为明确的集成验证项，含用例“resume 中途抛错后检查 checkpoint 行状态 + 重试 `approve` 续跑成功、终态正确”。
 
 ---
 
@@ -504,6 +508,7 @@ com/alibaba/cloud/ai/graph/RunnableConfig.class                               �
 
 - **v1.0.0 → v1.1.0**：S1（两段式+补偿）、S2（弃自研 Saver/删仓库外引用）、W1（原生 interrupt）、A1–A3、W2/W3、V1（Redis 无 TTL）、V2（发现原生 PostgresSaver）。
 - **v1.1.0 → v1.2.0**：采纳 V2 → D3 切原生 `PostgresSaver`；新增 D6/V3（`TenantAwareDataSource` 代理，因 `PostgresSaver` 走原生 JDBC 不经过 MyBatis 拦截器）；§5.2 改 PG 表、§8 消解 TTL/丢失对账、§9 加跨租户不可见红线测试、§4.5 补 S1' saver 一致性、§13 关闭 Q4/Q6。
+- **v1.3.0 → v1.4.0**：用户确认 R1 方案正确；补充非阻塞实现细节——§4.3.2 新增「容错·建表并发」（`ensureTablesForCurrentTenant` 对 `SQLException` 已存在即忽略，防多实例启动抖动）、§13 Q7 关联、§13 Q9 新增「事务边界一致性」显式 plan 验证项（resume 半写入态靠 checkpoint 幂等重写覆盖，补偿回滚仅回业务 task 状态）。
 - **v1.2.0 → v1.3.0**：**修复 R1（实码证伪 v1.2.0 的“经 Builder.datasource() 注入代理”假设）**——对 1.1.2.0/1.1.2.2 两 jar 的 `javap -p` 确认 `PostgresSaver$Builder` 无 `datasource` setter、`build()` 字节码 `new PGSimpleDataSource()`；改为 **`TenantAwarePostgresSaver` 继承原生 `PostgresSaver` 并覆写 `getConnection()`** 返回 `TenantAwareDataSource`（CR Hikari + 按 `TenantContext` 设 `search_path`+`app.tenant_id`），内部 PGSimpleDataSource 字段惰性无效；同步修正 §14.2 关于 `datasource(DataSource)` 的错误 API 描述、§7 隔离行、§11 风险表（新增 R1、V3 标已修复）、§13 Q7/Q8 在 R1 框架下可落地。
 
 > 本附录使 spec 的所有框架引用均可由本仓库依赖的 jar 实证，消除“引用仓库外代码”与“假设自动隔离/误写 API”的缺陷（S2/V3/R1）。
