@@ -72,6 +72,11 @@ public class TenantServiceImpl implements TenantService {
         String createTableSql = buildCreateTableSql(schemaName);
         jdbcTemplate.execute(createTableSql);
 
+        // 2.1 工作流基础设施表（company-rag-workflow 模块：实例表 + 审批任务表）
+        //     与既有表一致启用 RLS 行级安全（深度防御），app.tenant_id 由 TenantSchemaInterceptor
+        //     与 TenantAwareDataSource 在连接级设置，policy 据此隔离。
+        jdbcTemplate.execute(buildWorkflowTableSql(schemaName));
+
         // 2.5 回归评估快照表（spec §3.2.3）：独立 DDL 源（common 模块 EvalRegressionReportDdl.build），
         //     以单参渲染 schema，避免与 buildCreateTableSql 的 23 个 %s 占位纠缠；
         //     建表 + 2 索引 + RLS + policy + grant 一并落地（回归功能依赖该表，缺表会静默零回归）。
@@ -315,6 +320,63 @@ public class TenantServiceImpl implements TenantService {
                 schemaName, schemaName, schemaName, schemaName,
                 schemaName, schemaName, schemaName
             );
+    }
+
+    /**
+     * 组装新建租户 schema 的工作流基础设施表 DDL（company-rag-workflow 模块）。
+     *
+     * <p>使用字符串拼接（而非 {@code %s} 占位）渲染 schema 名，避免与 {@link #buildCreateTableSql}
+     * 的精确占位计数纠缠；schema 名已在调用前校验格式，并在本方法内再次校验（防御性）。</p>
+     *
+     * <p>表结构与 design spec §5.1 一致：保留 {@code tenant_id} 列供审计；id 用 BIGSERIAL 以配合
+     * 实体 {@code IdType.AUTO} 自增。RLS 与既有业务表同构，policy 基于 {@code current_tenant_id()}。</p>
+     */
+    String buildWorkflowTableSql(String schemaName) {
+        if (schemaName == null || !schemaName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
+            throw new BizException("非法Schema名称: " + schemaName);
+        }
+        String inst = schemaName + ".workflow_instance";
+        String task = schemaName + ".workflow_approval_task";
+        return ""
+                + "CREATE TABLE IF NOT EXISTS " + inst + " ("
+                + "  id BIGSERIAL PRIMARY KEY,"
+                + "  tenant_id BIGINT NOT NULL,"
+                + "  graph_id VARCHAR(128) NOT NULL,"
+                + "  status VARCHAR(32) NOT NULL,"
+                + "  current_node VARCHAR(128),"
+                + "  interrupted_at VARCHAR(128),"
+                + "  thread_id VARCHAR(256) NOT NULL,"
+                + "  created_by VARCHAR(64),"
+                + "  created_at TIMESTAMP DEFAULT now(),"
+                + "  updated_at TIMESTAMP DEFAULT now()"
+                + ");"
+                + "CREATE INDEX IF NOT EXISTS idx_" + schemaName + "_wf_inst_status ON " + inst + " (tenant_id, status);"
+                + "CREATE TABLE IF NOT EXISTS " + task + " ("
+                + "  id BIGSERIAL PRIMARY KEY,"
+                + "  tenant_id BIGINT NOT NULL,"
+                + "  instance_id BIGINT NOT NULL,"
+                + "  node_id VARCHAR(128) NOT NULL,"
+                + "  approver_role VARCHAR(64) NOT NULL,"
+                + "  status VARCHAR(32) NOT NULL,"
+                + "  payload_json TEXT,"
+                + "  decided_at TIMESTAMP,"
+                + "  created_at TIMESTAMP DEFAULT now()"
+                + ");"
+                + "CREATE INDEX IF NOT EXISTS idx_" + schemaName + "_wf_task_tenant_status ON " + task + " (tenant_id, status);"
+                + "CREATE INDEX IF NOT EXISTS idx_" + schemaName + "_wf_task_instance ON " + task + " (instance_id);"
+                // RLS：与既有业务表同构的租户行级隔离（深度防御）
+                + "ALTER TABLE " + inst + " ENABLE ROW LEVEL SECURITY;"
+                + "ALTER TABLE " + inst + " FORCE ROW LEVEL SECURITY;"
+                + "ALTER TABLE " + task + " ENABLE ROW LEVEL SECURITY;"
+                + "ALTER TABLE " + task + " FORCE ROW LEVEL SECURITY;"
+                + "DROP POLICY IF EXISTS tenant_isolation_wf_instance ON " + inst + ";"
+                + "CREATE POLICY tenant_isolation_wf_instance ON " + inst + " "
+                + "  FOR ALL TO company_rag_app "
+                + "  USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());"
+                + "DROP POLICY IF EXISTS tenant_isolation_wf_task ON " + task + ";"
+                + "CREATE POLICY tenant_isolation_wf_task ON " + task + " "
+                + "  FOR ALL TO company_rag_app "
+                + "  USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());";
     }
 
     /**
