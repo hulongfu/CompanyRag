@@ -1,7 +1,6 @@
 package com.company.rag.workflow.service;
 
 import com.alibaba.cloud.ai.graph.CompiledGraph;
-import com.alibaba.cloud.ai.graph.GraphResponse;
 import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
@@ -20,6 +19,7 @@ import org.springframework.stereotype.Service;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 
 @Slf4j
 @Service
@@ -78,11 +78,10 @@ public class WorkflowInstanceService {
 
         RunnableConfig rc = RunnableConfig.builder().threadId(threadId).build();
         try {
-            GraphResponse<NodeOutput> resp = cg.invokeAndGetResponse(init, rc);
-            NodeOutput out = resp.getOutput().get();   // 阻塞取中断/完成
+            NodeOutput out = cg.invokeAndGetOutput(init, rc).orElse(null);   // 阻塞取中断/完成
 
             if (out instanceof InterruptionMetadata im) {
-                String node = resolveInterruptedNode(im, resp);  // 见下方，依据 Task5 探针 Q5
+                String node = resolveInterruptedNode(im);  // 见下方，依据 Task5 探针 Q5
                 updateInstance(instanceId, "INTERRUPTED", node, node);
                 Long taskId = approvalService.createTask(instanceId, node, roleOf(node), im, tenantId);
                 return WorkflowResult.interrupted(instanceId, node, taskId);
@@ -110,11 +109,10 @@ public class WorkflowInstanceService {
                 .addStateUpdate(updates)
                 .build();
         try {
-            GraphResponse<NodeOutput> resp = cg.invokeAndGetResponse(new OverAllState(new HashMap<>()), rc);
-            NodeOutput out = resp.getOutput().get();
+            NodeOutput out = cg.invokeAndGetOutput(new OverAllState(new HashMap<>()), rc).orElse(null);
 
             if (out instanceof InterruptionMetadata im) {
-                String node = resolveInterruptedNode(im, resp);
+                String node = resolveInterruptedNode(im);
                 updateInstance(instanceId, "INTERRUPTED", node, node);
                 Long taskId = approvalService.createTask(inst.getId(), node, roleOf(node), im, tenantId);
                 return WorkflowResult.interrupted(instanceId, node, taskId);
@@ -128,20 +126,36 @@ public class WorkflowInstanceService {
 
     /**
      * 中断节点解析（依据 Task5 探针 Q5）：InterruptionMetadata 继承 NodeOutput，门节点 id 经
-     * {@code im.node()} 直接取回（public String node()）。回退：从 resp 元数据 interruptedNodes 取首个 key。
+     * {@code im.node()} 直接取回（public String node()）。回退：InterruptionMetadata 自身 metadata 的 nodeId。
+     *
+     * <p>注：中断经 {@code invokeAndGetOutput(...)} 的 last NodeOutput 返回（即 InterruptionMetadata），
+     * 而非 invokeAndGetResponse 的 getOutput()（其中断路径 output future 为 null，实测 NPE）。</p>
      */
-    private String resolveInterruptedNode(InterruptionMetadata im, GraphResponse<NodeOutput> resp) {
+    private String resolveInterruptedNode(InterruptionMetadata im) {
         String node = im.node();
         if (node != null && !node.isBlank()) {
             return node;
         }
-        // 回退路径：runtimeConfig/response 元数据中的 interruptedNodes 首 key
-        Object meta = resp.getMetadata("interruptedNodes");
-        if (meta instanceof Map<?, ?> m && !m.isEmpty()) {
-            Object first = m.keySet().iterator().next();
-            return String.valueOf(first);
+        return im.metadata("nodeId").map(String::valueOf).orElse("unknown");
+    }
+
+    /**
+     * 查询实例状态（供 GET 控制器返回）。
+     */
+    public java.util.Map<String, Object> getStatus(Long instanceId) {
+        WorkflowInstance inst = instanceMapper.selectById(instanceId);
+        if (inst == null) {
+            throw new IllegalArgumentException("workflow instance not found: " + instanceId);
         }
-        return "unknown";
+        java.util.Map<String, Object> m = new java.util.HashMap<>();
+        m.put("id", inst.getId());
+        m.put("tenantId", inst.getTenantId());
+        m.put("graphId", inst.getGraphId());
+        m.put("status", inst.getStatus());
+        m.put("currentNode", inst.getCurrentNode());
+        m.put("interruptedAt", inst.getInterruptedAt());
+        m.put("threadId", inst.getThreadId());
+        return m;
     }
 
     private void updateInstance(Long id, String status, String currentNode, String interruptedAt) {

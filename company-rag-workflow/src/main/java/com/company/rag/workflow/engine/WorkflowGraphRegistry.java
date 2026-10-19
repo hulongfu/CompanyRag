@@ -42,7 +42,9 @@ public class WorkflowGraphRegistry {
     private final DataSource delegateDataSource;
     private final Map<String, GraphDef> defs = new ConcurrentHashMap<>();
     private final Map<String, CompiledGraph> cache = new ConcurrentHashMap<>();
-    /** saver 与 CompiledGraph 同键缓存：构造时一并放入，供建表与（集成测试）跨租户隔离断言复用 */
+    /** saver 与 CompiledGraph 同键缓存：构造时一并放入，供建表与（集成测试）跨租户隔离断言复用。
+     *  <p>键含 tenantId：{@code MemorySaver._checkpointsByThread} 为 final、不可覆写的进程内内存缓存，
+     *  单实例共享会跨租户串读（红线失败实证）；故按 (graphId, tenantId) 分 saver 实例，各租户内存缓存天然隔离。</p> */
     private final Map<String, TenantAwarePostgresSaver> saverCache = new ConcurrentHashMap<>();
 
     public WorkflowGraphRegistry(DataSource delegateDataSource) {
@@ -57,17 +59,31 @@ public class WorkflowGraphRegistry {
         return cache.size();
     }
 
-    /** 取或惰性编译（必须在有 TenantContext 的线程调用，R1）。编译同时把 saver 存入 saverCache。 */
+    /** 取或惰性编译（必须在有 TenantContext 的线程调用，R1）。按 (graphId, tenantId) 缓存，
+     *  保证同一租户 start/resume 复用同一 CompiledGraph + saver（S1'），不同租户各自独立实例。 */
     public CompiledGraph getOrCompile(String graphId) {
-        return cache.computeIfAbsent(graphId, this::compile);
+        Long tenantId = TenantContext.getTenantId();
+        if (tenantId == null) {
+            throw new IllegalStateException("tenantId required to compile workflow graph (R1): " + graphId);
+        }
+        String key = cacheKey(graphId, tenantId);
+        return cache.computeIfAbsent(key, k -> compile(graphId, key));
     }
 
-    /** 取与 graphId 绑定的 saver 单例（S1'：与 getOrCompile 同一实例）。 */
+    /** 取与 (graphId, 当前租户) 绑定的 saver 单例（S1'：与 getOrCompile 同一实例）。无租户上下文返回 null。 */
     public TenantAwarePostgresSaver getSaver(String graphId) {
-        return saverCache.get(graphId);
+        Long tenantId = TenantContext.getTenantId();
+        if (tenantId == null) {
+            return null;
+        }
+        return saverCache.get(cacheKey(graphId, tenantId));
     }
 
-    private CompiledGraph compile(String graphId) {
+    private static String cacheKey(String graphId, Long tenantId) {
+        return graphId + "::" + tenantId;
+    }
+
+    private CompiledGraph compile(String graphId, String key) {
         GraphDef def = defs.get(graphId);
         if (def == null) {
             throw new IllegalArgumentException("unknown graphId: " + graphId);
@@ -92,8 +108,8 @@ public class WorkflowGraphRegistry {
                     .saverConfig(SaverConfig.builder().register(saver).build())
                     .build();
             CompiledGraph cg = sg.compile(cfg);
-            // 与 CompiledGraph 同键固化 saver，保证 start/resume 复用同一实例（S1'）
-            saverCache.put(graphId, saver);
+            // 与 CompiledGraph 同键固化 saver，保证同租户 start/resume 复用同一实例（S1'）
+            saverCache.put(key, saver);
             return cg;
         } catch (Exception e) {
             throw new IllegalStateException("compile workflow graph failed: " + graphId, e);

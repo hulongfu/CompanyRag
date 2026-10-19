@@ -23,15 +23,20 @@ public class WorkflowApprovalService {
 
     /**
      * 反向依赖 WorkflowInstanceService 以驱动 resume。
-     * 用 @Lazy 字段注入打破与 WorkflowInstanceService 的构造循环
-     * （否则 Spring 启动报 BeanCurrentlyInCreationException）。
+     * 用 @Lazy setter 注入打破与 WorkflowInstanceService 的构造循环
+     * （否则 Spring 启动报 BeanCurrentlyInCreationException）；
+     * setter 形式同时便于集成测试手动装配 {@code approvalService.setInstanceService(...)}。
      */
-    @Lazy
-    @Autowired
     private WorkflowInstanceService instanceService;
 
     public WorkflowApprovalService(WorkflowApprovalTaskMapper mapper) {
         this.mapper = mapper;
+    }
+
+    @Lazy
+    @Autowired
+    public void setInstanceService(WorkflowInstanceService instanceService) {
+        this.instanceService = instanceService;
     }
 
     public Long createTask(Long instanceId, String nodeId, String role,

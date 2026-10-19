@@ -59,7 +59,10 @@ public class TenantAwarePostgresSaver extends PostgresSaver {
     }
 
     /**
-     * 在当前租户 schema 内建 checkpoint 表（initTable 为 protected，经覆写的 getConnection 落点正确）。
+     * 在当前租户 schema 内建 checkpoint 表。
+     * <p>⚠️ 参数顺序（对 1.1.2.0 反编译实证）：{@code initTable(dropTablesFirst, createTables)}——
+     * 第一个参数是 drop、第二个才是 create。早期误写为 {@code initTable(true, dropFirst)}（只 DROP 不 CREATE），
+     * 导致 graphthread 表从未建出（relation does not exist）；已由集成测试抓出并修正。</p>
      * 多实例并发 CREATE TABLE 已在框架 DDL（IF NOT EXISTS）幂等基础上，由调用方 try/catch
      * SQLState=42P07 容错。按租户去重，重复调用直接跳过。
      */
@@ -67,7 +70,7 @@ public class TenantAwarePostgresSaver extends PostgresSaver {
         Long tid = com.company.rag.tenant.context.TenantContext.getTenantId();
         if (tid != null && ensuredTenants.add(tid)) {
             try {
-                initTable(true, dropFirst);
+                initTable(dropFirst, true);   // (dropFirst, createTables=true)
             } catch (SQLException e) {
                 // 多实例并发 CREATE TABLE：已存在即忽略（SQLState 42P07）
                 if (!"42P07".equals(e.getSQLState()) && !containsAlreadyExists(e.getMessage())) {
