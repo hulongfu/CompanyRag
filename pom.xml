@@ -28,6 +28,7 @@
         <module>company-rag-bootstrap</module>
         <module>company-rag-mcp</module>
         <module>company-rag-mcp-client</module>
+        <module>company-rag-workflow</module>
     </modules>
 
     <properties>
