@@ -1,0 +1,124 @@
+# company-rag-workflow — 通用工作流基础设施
+
+基于 Spring AI Alibaba Graph Core（`StateGraph` + `PostgresSaver`）的通用工作流底座：节点编排、checkpoint 持久化、**异步人工中断/续跑**、并发安全的两段式审批。多租户隔离复用 CR 既有 PostgreSQL schema 隔离模型。
+
+- **设计文档**：`docs/superpowers/specs/2026-10-19-workflow-infra-design.md`（v1.6.0）
+- **实现计划**：`docs/superpowers/plans/2026-10-19-workflow-infra.md`（M1–M5）
+- **技术栈**：Spring Boot 3.4 / Java 17 / graph-core `1.1.2.0`（根 pom 锁定）/ MyBatis-Plus / PostgreSQL / Testcontainers
+
+---
+
+## 1. 架构总览
+
+```
+调用方（Controller/Service）
+   │  start(graphId, initState) / approve(taskId, decision)
+   ▼
+WorkflowInstanceService ──┐        WorkflowApprovalService（两段式+补偿）
+   │  registry.getOrCompile│◄──@Lazy──┘  原子 PENDING→APPROVED → 驱动 resume
+   ▼                      │              resume 失败 → 回滚 PENDING（ResumeFailedException）
+WorkflowGraphRegistry     │
+   │  按 (graphId, tenantId) 缓存 CompiledGraph + saver（S1'）
+   ▼
+StateGraph.compile(CompileConfig.interruptBefore(...).saverConfig(...))
+   │
+   ▼
+TenantAwarePostgresSaver extends PostgresSaver ── 覆写 getConnection()
+   │                                                   │
+   │                                            TenantAwareDataSource
+   │                                          （按 TenantContext 设 search_path）
+   ▼
+PostgreSQL：每租户独立 schema 内的 GraphThread/GraphCheckpoint
+```
+
+- **节点编排**：复用原生 `StateGraph`；业务节点实现 `NodeAction`（`nodeId()` + `apply(OverAllState)`），经 `AsyncNodeAction.node_async` 挂载。
+- **人工中断**：`CompileConfig.interruptBefore(nodeIds)`；中断信号经 `CompiledGraph.invokeAndGetOutput(...)` 的 last `NodeOutput` 返回，即 `InterruptionMetadata`（`instanceof` 判定，门节点 id 取 `im.node()`）。
+- **续跑**：`RunnableConfig.builder().threadId(...).resume().addStateUpdate(...)`；`threadId = "wf:{tenantId}:{instanceId}"`。
+
+---
+
+## 2. 目录结构
+
+```
+com.company.rag.workflow
+├── engine/
+│   ├── NodeAction.java                业务节点接口（继承框架 NodeAction + nodeId + asAsync）
+│   ├── WorkflowGraphRegistry.java     图注册表：(graphId,tenantId) → CompiledGraph + saver 单例缓存
+│   ├── TenantAwareDataSource.java     包装 CR Hikari，按 TenantContext 设 search_path + app.tenant_id
+│   ├── TenantAwarePostgresSaver.java  继承 PostgresSaver，覆写 getConnection()；ensureTablesForCurrentTenant
+│   ├── WorkflowStateSerializer.java   JacksonStateSerializer 子类（OverAllState 序列化）
+│   └── WorkflowKeys.java              state key 常量
+├── domain/model/                      WorkflowInstance / WorkflowApprovalTask（@TableName + IdType.AUTO）
+├── domain/repository/                 WorkflowInstanceMapper / WorkflowApprovalTaskMapper
+├── service/
+│   ├── WorkflowInstanceService.java   start / resume / 中断落库 / getStatus
+│   ├── WorkflowApprovalService.java   两段式审批（原子翻状态 + 驱动 resume + 失败补偿）
+│   └── WorkflowResult.java            interrupted / completed 结果
+├── config/WorkflowAutoConfig.java     装配：注入 DataSource、注册示例图 demo-approval
+├── controller/                        WorkflowController / WorkflowApprovalController
+└── job/WorkflowReconcileJob.java      孤儿子单超时对账（逐租户 EXPIRED）
+```
+
+---
+
+## 3. 如何接入一个新工作流
+
+1. **定义图**（实现 `WorkflowGraphRegistry.GraphDef`：`graphId()` / `nodes()` / `edges()` / `interruptBeforeNodes()`）。注意必须有入口边 `StateGraph.START → 首节点`，否则 `compile` 抛 `missing Entry Point`。
+2. **注册**：在某个 `@Configuration` 里 `registry.register(def)`（参考 `WorkflowAutoConfig`）。
+3. **启动/审批**：注入 `WorkflowInstanceService` / `WorkflowApprovalService`，在**已带 `TenantContext`（schema+tenantId）的请求线程**调用：
+   - `instanceService.start(graphId, initState)` → 命中人工门则返回 `WorkflowResult.interrupted(instanceId, node, taskId)`。
+   - `approvalService.approve(taskId, true/false)` → 驱动 resume；并发二次 approve 抛 `ConflictException`；resume 失败抛 `ResumeFailedException`（任务回 PENDING，可 `resumeRetry`）。
+
+**HTTP 端点**（示例图 `demo-approval`）：
+- `POST /api/workflow/{graphId}/start`  body=`{...initState}`
+- `GET  /api/workflow/{instanceId}`
+- `GET  /api/approvals?role=`
+- `POST /api/approvals/{id}/approve?decision=true`
+- `POST /api/approvals/{id}/reject`
+- `POST /api/approvals/{id}/resume-retry`
+
+---
+
+## 4. 安全红线（🔴 必须保持）
+
+1. **跨租户 checkpoint 互不可见**：`TenantAwareDataSource.getConnection()` 缺 schema/tenantId 即 `fail-fast`（对齐 `TenantSchemaInterceptor`）；DB 层 `search_path` 按租户路由。
+2. **saver 按 `(graphId, tenantId)` 分实例**：`PostgresSaver extends MemorySaver`，父类 `_checkpointsByThread` 为 **final、不可覆写**的进程内内存缓存；单实例共享会跨租户串读（集成测试实证）。故每租户独立 saver 实例 → 内存缓存天然隔离。见 §5-③。
+3. **start/resume 同租户复用同一 saver**（S1'）：同 `(graphId, tenantId)` 键命中同一 `CompiledGraph`+saver，checkpoint 读写一致。
+4. **建表 DDL 幂等**：`initTable(dropFirst, createTables=true)` + `CREATE TABLE IF NOT EXISTS`；并发建表 `SQLState=42P07` 容错。
+
+红线回归测试：`WorkflowInfraIntegrationTest.cross_tenant_checkpoint_invisible`（真 PG，租户2 按租户1 threadId 查 checkpoint 必为空）。
+
+---
+
+## 5. 实现期实证与关键修正（对 1.1.2.0 jar 反编译 + 集成测试）
+
+> 以下均为对 graph-core `1.1.2.0`（根 pom 锁定）的 `javap -c` 实证，或集成测试抓出的真实缺陷；plan/spec 早期文本有误处以实码为准。
+
+- **① `initTable(dropTablesFirst, createTables)` 参数顺序**：早期误写 `initTable(true, dropFirst)` = 只 DROP 不 CREATE，导致 `graphthread` 表从未建出（`relation "graphthread" does not exist`）。已修正为 `initTable(dropFirst, true)`。
+- **② 中断检测走 `invokeAndGetOutput`，非 `invokeAndGetResponse`**：`invokeAndGetResponse` 的中断路径 `getOutput()` 返回 **null**（实测 NPE）；`invokeAndGetOutput = streamFromInitialNode().last().block()`，中断时 last 即 `InterruptionMetadata`。门节点 id 用 `im.node()`（继承自 `NodeOutput`），无需 `metadata("nodeId")`（闭合 spec Q5）。
+- **③ `MemorySaver` 内存缓存不可覆写 → saver 必须按租户分实例**：`MemorySaver.get/put/list/release` 与 `loadOrInitCheckpoints` 均 `final`，`_checkpointsByThread`（`Map<threadId, …>`）为实例字段且无法覆写；单 saver 实例跨租户共享该缓存会短路 DB 隔离。**这是对 spec S1'「单 saver per graphId」假设的架构级修正**：改为 per-`(graphId, tenantId)` saver，S1' 收窄为「同租户内 start/resume 复用同一 saver」。
+- **④ `TenantAwareDataSource` 构造**：`DelegatingDataSource` 无 `DelegatingDataSource(DataSource)` 构造器，须 `super(); setTargetDataSource(delegate)`。
+- **⑤ `TenantAwarePostgresSaver` 构造期桥接**：`super(b)` 先于字段赋值且父类构造即调 `getConnection()`，故用静态工厂 `create()` + 线程局部临时持有 `TenantAwareDataSource`（`finally` 清除）。
+
+---
+
+## 6. 已知限制（MVP）
+
+- **审批角色**：`roleOf(node)` 暂返回固定 `"manager"`，未接细粒度鉴权（spec Q3）。
+- **跨租户 approve 未按 tenantId 收敛 UPDATE 条件**：`approve` 仅按 `taskId + status=PENDING` 更新；生产应按 `taskId + tenantId` 双条件收敛（依赖控制器层租户校验 + 待办列表已按租户过滤，正常流程不越权；恶意构造 taskId 需在后续加固）。
+- **集成测试用手动 MyBatis 装配**（非完整 Spring 上下文），规避 Redis 等外部依赖；生产经 `@ComponentScan("com.company.rag")` + `@MapperScan("com.company.rag.workflow.mapper")` 自动装配。
+- **checkpoint 半写入态**：resume 失败时业务状态回滚、checkpoint 可能半写（独立原生 JDBC 连接、自动提交），靠 retry 的幂等重写覆盖（spec Q9）。
+
+---
+
+## 7. 测试
+
+```bash
+# 单元 + 探针（无需 Docker）
+mvn -pl company-rag-workflow test -Dtest='TenantAwareDataSourceTest,TenantAwarePostgresSaverTest,GraphCoreApiProbeTest,WorkflowGraphRegistryTest,WorkflowApprovalServiceTest' -Dsurefire.failIfNoSpecifiedTests=false
+
+# 集成（需 Docker，Testcontainers 真 PG）
+mvn -pl company-rag-workflow test -Dtest='WorkflowInfraIntegrationTest' -Dsurefire.failIfNoSpecifiedTests=false
+```
+
+> 多模块 `-am` 构建时若仅想跑 workflow 测试，加 `-Dsurefire.failIfNoSpecifiedTests=false` 以跳过其他模块的 "no tests matched"。

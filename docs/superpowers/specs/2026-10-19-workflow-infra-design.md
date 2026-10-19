@@ -1,8 +1,8 @@
 # CompanyRag 通用工作流基础设施设计（Workflow Infra）
 
-- **版本**：v1.4.0（v1.3.0 经用户确认后补充实现级细节）
-- **日期**：2026-10-19（v1.4.0 补充于同次评审）
-- **状态**：DESIGN_REVISED（已采纳 PostgresSaver 路线 + 解决 S1' + 关闭 Q4/Q6 + **修复 R1** + 补充建表并发容错与事务边界验证项）
+- **版本**：v1.6.0（v1.5.0 增补实现期实证修正：MemorySaver 内存缓存 → saver 按租户分实例 + initTable 参数顺序 + invokeAndGetOutput 中断检测）
+- **日期**：2026-10-19（v1.6.0 于 M1–M4 实现并测试通过后增补）
+- **状态**：DESIGN_VERIFIED（已采纳 PostgresSaver 路线 + 解决 S1' + 关闭 Q4/Q6 + **修复 R1** + **M1–M4 已实现、14 测试全绿、含跨租户红线**；实现期修正：saver 按 (graphId,tenantId) 分实例隔离 MemorySaver 内存缓存、initTable 参数顺序、invokeAndGetOutput 中断检测）
 - **作者**：WorkBuddy（基于实码探查 + 用户决策 + jar 反编译实证）
 - **关联文档**：
   - `2026-09-14-human-in-the-loop-design.md`（既有 HITL 设计，本 spec 的审批门与之互补）
@@ -23,6 +23,8 @@
 | D6 | 租户隔离实现 | **`TenantAwarePostgresSaver` 继承原生 `PostgresSaver` 并覆写 `getConnection()`** 返回 `TenantAwareDataSource`（CR Hikari + 按 `TenantContext` 设 `search_path`+`app.tenant_id`）；因 `PostgresSaver` 走原生 JDBC、**不经过 MyBatis `TenantSchemaInterceptor`**，且 Builder **无 `datasource` setter**（R1），隔离只能由子类覆写连接获取实现（见 V3/R1） |
 
 > v1.3.0 → v1.4.0：用户确认 R1 修复正确（构造绕过 `Builder.build()`、`createTables(false)`、建表统一走 `ensureTablesForCurrentTenant` 已覆盖）；补充两处非阻塞实现级细节——① §4.3.2/§13 Q7 多实例并发建表 `SQLException` 已存在即忽略容错；② §13 Q9 将 `approve→resume` 的事务边界一致性列为 writing-plans 显式验证项（resume 半写入态靠 checkpoint 幂等重写覆盖）。
+>
+> v1.4.0 → v1.5.0：用户拍板表达"真正 OK"后，评审补充了 R1 方案的最后一个启动期隐患——`PostgresSaver(Builder)` 构造器无条件调 `getConnection()`（fail-fast），故 saver 必须**惰性构造**（§4.5「R1·构造时机」）；并新增 §12 M2 **探针测试当场复验运行期 jar（根 pom 锁 1.1.2.0）的 `getConnection()` 确为虚方法**，新增 §13 Q10。
 >
 > v1.2.0 修订依据：用户推荐切原生 `PostgresSaver`（消解 TTL 兜底/EXPIRED/手工恢复复杂度，与 §7 同构）；要求补“跨租户 checkpoint 互不可见”安全红线集成测试；补 S1'（start/resume 须用同一 saver）；关闭 Q4（Redis 前缀反编译不再必要）。v1.3.0 修订依据：用户证伪 v1.2.0 的“经 Builder.datasource() 注入代理”假设（R1，实码确认两个版本均无 setter、build() 自建 PGSimpleDataSource），改为**子类覆写 getConnection()** 注入租户路由。详见 §14 实证附录与各处 `【修订】` 标注。
 
@@ -257,6 +259,10 @@ return WorkflowResult.completed(instanceId, out.state());
   - **【S1'】** resume 与 start 共用缓存的 `CompiledGraph` 及其内部 saver，故 checkpoint 读写始终一致；无需、也不得为 resume 另行 `compile()`。
 - **纯后端，不写会话历史**（CR 无对应会话模型，保持模块聚焦）。
 - 表初始化：模块启动/租户首次启用工作流时调用 `TenantAwarePostgresSaver.ensureTablesForCurrentTenant(false)` 在当前租户 schema 建 checkpoint 表（见 §13 Q8）。
+- **【R1·构造时机 · 惰性构造】**
+  - **约束链（javap 实码）**：`PostgresSaver(Builder)` 构造器**无条件**调用 `initTable`（字节码 offset 29 `invokevirtual initTable`），而 `initTable` 又在方法开头**无条件**调用虚方法 `getConnection()`（offset 11 `invokevirtual getConnection`）。因 `getConnection()` 被覆写为 `TenantAwareDataSource`，而后者在 `TenantContext.getTenantId()==null` 时 **fail-fast**（§4.3 红线）——**因此 `TenantAwarePostgresSaver` 绝不能在没有租户上下文的启动装配期 `super(b)` 构造，否则应用启动即抛 `IllegalStateException`**；`createTables(false)` 并无法避免（`initTable` 取连接是硬性的）。
+  - **方案 A（本设计采纳，推荐）**：**惰性构造**——模块/`GraphCompiler` 只持有 saver 的**懒引用**，首个 `start`（或首个 `ensureTablesForCurrentTenant`，此时线程已有 `TenantContext`）时才执行 `TenantAwarePostgresSaver` 的实际构造（`super(b)`）并 compile 图。因 `CompiledGraph` 在 compile 时就 attach saver（§4.2 `SaverConfig.register`），故**惰性构造必须发生在 compile 之前**，与 S1'（图定义单例缓存）时序衔接；compile 后 saver 立即固化，后续 resume 复用同一编译产物及内部 saver（S1' 一致性不变）。
+  - **方案 B（否决）**：`TenantAwareDataSource.getConnection()` 在无租户上下文时连"元 schema"建全局表以迁就启动期构造——破坏 fail-fast 红线、引入跨租户污染风险，**不采用**。
 
 ### 4.6 `WorkflowApprovalService` ——【修订·S1 + A2 两段式】
 
@@ -453,6 +459,7 @@ CREATE INDEX idx_wf_inst_status       ON workflow_instance (tenant_id, status);
 
 1. **M1 骨架**：新建 `company-rag-workflow` 模块 + pom + 自动装配；`NodeAction` + `GraphCompiler`（用原生 `CompileConfig`，内存 invoke 验证图可跑）；图定义单例缓存（S1'）。
 2. **M2 状态**：`TenantAwareDataSource`（包装 CR Hikari + search_path）+ `TenantAwarePostgresSaver`（**继承原生 `PostgresSaver` 并覆写 `getConnection()`**，R1 修复）+ `WorkflowInstance` 表/实体/Mapper（含 `thread_id`）；`start` 落实例 + 中断落 checkpoint（PG 租户 schema）+ 落 `instance` INTERRUPTED；`ensureTablesForCurrentTenant` 在当前租户 schema 建表；**M2 验收门槛：§9 跨租户不可见红线测试 + getConnection 覆写生效验证**。
+   - **【R1·M2 探针测试 · 当场复验运行期 jar】**：因根 pom 锁定 `graph-core 1.1.2.0`（`pom.xml:36/:77-78`），而上述 `PostgresSaver` 构造器/`getConnection()`/`MemorySaver` final 化等字节码结论系本机 1.1.2.2 jar 实证（§14 标注两版本已比对一致，但运行期真实 jar 为 1.1.2.0）——**M2 必须以运行期 1.1.2.0 的 `javap -p`/`-c` 或等价反射探针，当场复核三件事**：① `PostgresSaver.getConnection()` 为 `protected` 且内部所有 DB 方法经**虚调用**（`invokevirtual`）走它；② `MemorySaver` 的 `get/put/list/release` 为 `final`；③ `PostgresSaver(Builder)` 构造器无条件调 `initTable`、`initTable` 开头无条件调 `getConnection()`（支撑 §4.5 惰性构造理由）。探针通过方可进入 M3。
 3. **M3 审批**：`WorkflowApprovalTask` 表/实体/Mapper + `WorkflowApprovalService`（**两段式 + 补偿回滚**）+ 原生 `interruptBefore` 建单全流程；`approve→resume` 全链路 + 重试验证（S1）。
 4. **M4 控制器 + 测试 + 对账 + 红线**：两个 Controller（含 `resume-retry`）+ 单测/集成/并发测试 + **跨租户 checkpoint 不可见红线测试** + `WorkflowReconcileJob`（仅孤儿单，W2）。
 5. **M5 收尾**：与既有 HITL/approval-gate 文档对齐、补充 README/运维说明、统一 graph-core 版本、确认每租户建表时机策略（Q8）。
@@ -465,11 +472,12 @@ CREATE INDEX idx_wf_inst_status       ON workflow_instance (tenant_id, status);
 - Q2：graph 的“边定义”由调用方以 Java builder 提供是否足够？还是需要最小 JSON DSL（本期 YAGNI，记录待定）。
 - Q3：`approver_role` 的来源与校验（是否对接 CR 既有角色体系）？本期先存字符串，校验留待接入认证时统一。
 - **Q4【已关闭·V1】**：原生 `RedisSaver` 底层 Redisson 结构前缀常量反编译——**切 PG 后不再必要，关闭**。
-- **Q5【W1】**：`InterruptionMetadata` 中 gate 节点的具体访问器（如 `metadata("nodeId")` 或 builder 首参）需在实现期对照 graph-core 源码确认，本 spec 仅约定“以 `InterruptionMetadata` 返回值为中断权威来源”。
+- **Q5【W1 · 已闭合 v1.6.0】**：`InterruptionMetadata` 中 gate 节点的具体访问器（如 `metadata("nodeId")` 或 builder 首参）需在实现期对照 graph-core 源码确认，本 spec 仅约定“以 `InterruptionMetadata` 返回值为中断权威来源”。
 - **Q6【已采纳·V2】**：是否在 M5 评估将 D3 从 Redis 切换为原生 `PostgresSaver`——**v1.2.0 已采纳，关闭**。
 - **Q7【impl】**：`PostgresSaver.initTable(boolean, boolean)`（受保护，经 `TenantAwarePostgresSaver.ensureTablesForCurrentTenant` 调用）的参数语义（`createIfNotExists` / `dropFirst` 顺序）与自建 checkpoint 表的具体表名（`GraphThread`/`GraphCheckpoint` 之类，以 graph-core 源码为准），需在实现期核对；本 spec 以 `initTable(true, false)` 示意在当前租户 schema 建表（R1 修复后，`getConnection()` 已指向租户 schema，建表落点正确）；**另含建表并发容错**（多实例并发 `CREATE TABLE` 的 `SQLException` 已存在即忽略，见 §4.3.2 容错·建表并发）。
 - **Q8【V3/R1】**：每租户 schema 的 checkpoint 表建表时机——建议在“租户首次启动工作流”时惰性 `ensureTablesForCurrentTenant(false)`（经覆写的 `getConnection()` 落正确 schema），或在租户开通时统一初始化；需与 CR 既有租户开通流程对齐。R1 修复后本条可落地。
 - **Q9【plan·显式验证项·事务边界一致性】**：`approve → resume` 两段式中，`resume` 内部会写 PG checkpoint 行（走覆写的 `getConnection()`，可能为框架内部独立事务/连接），而 `task` 状态回滚（`atomicRollbackToPending`，`WHERE status='APPROVED'`）是另一条业务 SQL（在 `approve` 的 `@Transactional` 内）。二者事务边界需明确：**resume 失败后 checkpoint 可能处于半写入态**；补偿回滚只回滚业务 `task` 状态（不回滚 checkpoint）；后续重试 `approve` 时 `resume` 应**幂等重写 checkpoint 覆盖半写入态**（graph-core 的 `put` 以 `threadId` 为键覆盖写）。writing-plans 须将此列为明确的集成验证项，含用例“resume 中途抛错后检查 checkpoint 行状态 + 重试 `approve` 续跑成功、终态正确”。
+- **Q10【impl·R1 惰性构造时序 · 已闭合 v1.6.0】**：`TenantAwarePostgresSaver` 惰性构造发生在首个 `start`（有 `TenantContext` 时），且须在 `CompiledGraph` compile 前完成（因 compile 即 attach saver）。须确认：① 单例缓存（S1'）下该"惰性构造 + compile"的原子性/并发（多线程首启）；② compile 后实例状态（RUNNING）与 saver 构造失败（DB 不可用）时的降级与重试语义；③ 与 Q8 每租户建表时机的衔接（`ensureTablesForCurrentTenant` 与惰性构造可合并为一次"租户首次启用"初始化）。
 
 ---
 
@@ -509,6 +517,47 @@ com/alibaba/cloud/ai/graph/RunnableConfig.class                               �
 - **v1.0.0 → v1.1.0**：S1（两段式+补偿）、S2（弃自研 Saver/删仓库外引用）、W1（原生 interrupt）、A1–A3、W2/W3、V1（Redis 无 TTL）、V2（发现原生 PostgresSaver）。
 - **v1.1.0 → v1.2.0**：采纳 V2 → D3 切原生 `PostgresSaver`；新增 D6/V3（`TenantAwareDataSource` 代理，因 `PostgresSaver` 走原生 JDBC 不经过 MyBatis 拦截器）；§5.2 改 PG 表、§8 消解 TTL/丢失对账、§9 加跨租户不可见红线测试、§4.5 补 S1' saver 一致性、§13 关闭 Q4/Q6。
 - **v1.3.0 → v1.4.0**：用户确认 R1 方案正确；补充非阻塞实现细节——§4.3.2 新增「容错·建表并发」（`ensureTablesForCurrentTenant` 对 `SQLException` 已存在即忽略，防多实例启动抖动）、§13 Q7 关联、§13 Q9 新增「事务边界一致性」显式 plan 验证项（resume 半写入态靠 checkpoint 幂等重写覆盖，补偿回滚仅回业务 task 状态）。
+- **v1.4.0 → v1.5.0**：补充 R1 方案的**启动期构造时机隐患**——`PostgresSaver(Builder)` 构造器无条件调 `initTable`→`getConnection()`（fail-fast），故 `TenantAwarePostgresSaver` 必须**惰性构造**（首个 `start`、有租户上下文时、compile 之前），见 §4.5「R1·构造时机」新增节；§12 M2 增补「探针测试」，要求以运行期 1.1.2.0 jar 当场复核 `getConnection()` 虚调用/`MemorySaver` final 化/构造器无条件建表链；§13 新增 Q10（惰性构造+compile 的并发原子性、DB 不可用降级重试、与 Q8 建表时机衔接）。
 - **v1.2.0 → v1.3.0**：**修复 R1（实码证伪 v1.2.0 的“经 Builder.datasource() 注入代理”假设）**——对 1.1.2.0/1.1.2.2 两 jar 的 `javap -p` 确认 `PostgresSaver$Builder` 无 `datasource` setter、`build()` 字节码 `new PGSimpleDataSource()`；改为 **`TenantAwarePostgresSaver` 继承原生 `PostgresSaver` 并覆写 `getConnection()`** 返回 `TenantAwareDataSource`（CR Hikari + 按 `TenantContext` 设 `search_path`+`app.tenant_id`），内部 PGSimpleDataSource 字段惰性无效；同步修正 §14.2 关于 `datasource(DataSource)` 的错误 API 描述、§7 隔离行、§11 风险表（新增 R1、V3 标已修复）、§13 Q7/Q8 在 R1 框架下可落地。
 
 > 本附录使 spec 的所有框架引用均可由本仓库依赖的 jar 实证，消除“引用仓库外代码”与“假设自动隔离/误写 API”的缺陷（S2/V3/R1）。
+
+---
+
+## 15. 实现期实证与修正（M1–M4，v1.6.0）
+
+> M1–M4 已实现，并对 graph-core **1.1.2.0**（根 pom 锁定）运行期 jar `javap -c` 实证 + Testcontainers 真 PG 集成测试验证（14 测试全绿）。以下为对早期文本的修正，均以实码/测试为准。
+
+### 15.1 🔴 架构级修正：saver 必须按 (graphId, tenantId) 分实例（修订 S1'）
+
+- **实证**：`PostgresSaver extends MemorySaver`；`MemorySaver._checkpointsByThread`（`Map<threadId, LinkedList<Checkpoint>>`）为实例字段，且 `get/put/list/release` 与 `loadOrInitCheckpoints` 均 **`final`、不可覆写**（§14.2 记录了 final 化，但未推论其隔离后果）。
+- **后果**：若按早期 S1'「单 saver per graphId」全局共享一个 `TenantAwarePostgresSaver`，则 `_checkpointsByThread` 跨租户共享——租户2 以租户1 的 threadId 调 `get` 会**命中内存缓存直接返回**，短路 DB 层 `search_path` 隔离（集成测试 `cross_tenant_checkpoint_invisible` 实测复现：`expected: <true> but was: <false>`）。
+- **修正**：`WorkflowGraphRegistry` 缓存键由 `graphId` 改为 **`(graphId, tenantId)`**，每租户独立 `TenantAwarePostgresSaver` 实例 → 内存缓存天然隔离。**S1' 收窄为「同一 (graphId, tenantId) 内 start/resume 复用同一 saver」**（同租户一致性不变，跨租户强制隔离）。
+
+### 15.2 initTable 参数顺序（修复建表缺陷）
+
+- `PostgresSaver.initTable(dropTablesFirst, createTables)`：**第一参 drop、第二参 create**（javap offset 25 `iload_1`→DROP、offset 53 `iload_2`→CREATE）。早期 `ensureTablesForCurrentTenant` 误写 `initTable(true, dropFirst)` = 只 DROP 不 CREATE，致 `graphthread` 表从未建出（`relation "graphthread" does not exist`）。已修正 `initTable(dropFirst, true)`。
+
+### 15.3 中断检测改用 invokeAndGetOutput（闭合 Q5）
+
+- `CompiledGraph.invokeAndGetResponse(...)` 的中断路径 `GraphResponse.getOutput()` 返回 **null**（实测 NPE）；`invokeAndGetOutput = streamFromInitialNode().last().block()`，中断时 last 即 `InterruptionMetadata`。门节点 id 取 **`im.node()`**（继承自 `NodeOutput`）。
+- **Q5 闭合**：gate 节点访问器为 `NodeOutput.node()`，**非** `metadata("nodeId")`。
+
+### 15.4 其他实现期修正
+
+- `TenantAwareDataSource`：`DelegatingDataSource` 无 `DelegatingDataSource(DataSource)` 构造器，须 `super(); setTargetDataSource(delegate)`；schema 取 `TenantContext.getSchema()`（非 `tenant_<id>`），`app.tenant_id` 为数值不加引号，`search_path TO <schema>, public`（对齐 `TenantSchemaInterceptor:96/98`）。
+- `TenantAwarePostgresSaver` 构造期桥接：`super(b)` 先于字段赋值且父类构造即调 `getConnection()`，用静态工厂 `create()` + 线程局部临时持有 `TenantAwareDataSource`（`finally` 清除）。
+- 图定义需显式入口边 `StateGraph.START → 首节点`，否则 `compile` 抛 `missing Entry Point`。
+- `WorkflowApprovalService` 反依赖 `WorkflowInstanceService` 用 `@Lazy` setter 注入破循环。
+
+### 15.5 验收状态
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M1 | 模块骨架 + 实体/Mapper/租户 schema DDL + @MapperScan | ✅ |
+| M2 | 引擎核心（DataSource/Saver/Serializer/Registry/InstanceService）+ 运行期探针 | ✅ |
+| M3 | WorkflowApprovalService 两段式+补偿 | ✅ |
+| M4 | 装配 + 控制器 + 对账任务 + 真 PG 集成测试（全链路/双 approve/🔴跨租户红线/Q9 重试） | ✅ 14 测试绿 |
+| M5 | 文档对齐（spec v1.6.0 + 模块 README）+ 全量验证 | ✅ |
+
+> 遗留（生产加固，非阻断）：① `approve` UPDATE 条件补 `tenantId` 收敛；② `roleOf` 接细粒度鉴权；③ 统一 graph-core 版本至 1.1.2.2+（消解 classpath 双 jar 风险）。
