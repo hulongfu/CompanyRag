@@ -99,6 +99,11 @@ com.company.rag.workflow
 - **③ `MemorySaver` 内存缓存不可覆写 → saver 必须按租户分实例**：`MemorySaver.get/put/list/release` 与 `loadOrInitCheckpoints` 均 `final`，`_checkpointsByThread`（`Map<threadId, …>`）为实例字段且无法覆写；单 saver 实例跨租户共享该缓存会短路 DB 隔离。**这是对 spec S1'「单 saver per graphId」假设的架构级修正**：改为 per-`(graphId, tenantId)` saver，S1' 收窄为「同租户内 start/resume 复用同一 saver」。
 - **④ `TenantAwareDataSource` 构造**：`DelegatingDataSource` 无 `DelegatingDataSource(DataSource)` 构造器，须 `super(); setTargetDataSource(delegate)`。
 - **⑤ `TenantAwarePostgresSaver` 构造期桥接**：`super(b)` 先于字段赋值且父类构造即调 `getConnection()`，故用静态工厂 `create()` + 线程局部临时持有 `TenantAwareDataSource`（`finally` 清除）。
+- **⑥ 测试基建：MockMaker 配置 + 模块 argLine 覆盖 + 单类隔离**（v1.7.1 复验订正）：
+  - 本模块缺少 `src/test/resources/mockito-extensions/org.mockito.plugins.MockMaker` 时，`Mockito.mock()` 回退到默认 **inline** maker（实证探针打印 `InlineByteBuddyMockMaker`），从而依赖 Byte Buddy 的 agent self-attach。已补齐为 `SubclassByteBuddyMockMaker`（与 `agent`/`mcp-client`/`rag`/`web` 一致；`tenant` 用的是等价的 `mock-maker-inline` 写法）。
+  - **归因订正**：A/B 复验表明，本机 Oracle JDK 17.0.8 + Windows 下 `mvn clean test` **即使删掉该配置文件仍 21/21 全绿**（inline maker 在此环境能成功 attach，含 final 类 mock）。故 self-attach 失败属**环境相关**（attach 偶发失败 / IDE 直跑不经 surefire argLine），不是 CLI 的确定性失败；该文件定位为**环境鲁棒性加固**。
+  - **模块级 `<argLine>` 会整体覆盖根 pom 的 `-Djdk.attach.allowAttachSelf=true` 兜底**（`help:effective-pom` 实证；`tenant` 模块两处皆带）——已在 `pom.xml` 补回该属性并加注释。
+  - `WorkflowApprovalServiceTest` 此前**单类运行必失败**（`can not find lambda cache for this entity [WorkflowApprovalTask]`，靠同 JVM 内其他测试先注册 MyBatis-Plus `TableInfo` 侥幸通过）；已加 `@BeforeAll` 手动 `TableInfoHelper.initTableInfo(...)`（对齐 tenant `AuditLogQueryServiceTest`），单类 11/11 绿。
 
 ---
 
@@ -123,6 +128,9 @@ mvn -pl company-rag-workflow test -Dtest='TenantAwareDataSourceTest,TenantAwareP
 
 # 集成（需 Docker，Testcontainers 真 PG）
 mvn -pl company-rag-workflow test -Dtest='WorkflowInfraIntegrationTest' -Dsurefire.failIfNoSpecifiedTests=false
+
+# 单类定向（v1.7.1 起可独立运行，不依赖其他测试预热 MyBatis-Plus TableInfo）
+mvn -pl company-rag-workflow test -Dtest=WorkflowApprovalServiceTest -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
 > 多模块 `-am` 构建时若仅想跑 workflow 测试，加 `-Dsurefire.failIfNoSpecifiedTests=false` 以跳过其他模块的 "no tests matched"。

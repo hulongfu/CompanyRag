@@ -1,10 +1,14 @@
 package com.company.rag.workflow.service;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.company.rag.common.security.SecurityUser;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -23,6 +27,17 @@ import static org.mockito.Mockito.*;
 class WorkflowApprovalServiceTest {
 
     private static final long CURRENT_TENANT = 1L;
+
+    /**
+     * 纯单测无 Spring 上下文，需手动初始化实体 TableInfo，否则 {@code LambdaUpdateWrapper}
+     * 解析列名时报 "can not find lambda cache"（**单类/单方法运行必现**，全类同跑时仅因
+     * 其他测试先加载了 MyBatis-Plus 而侥幸通过）。与 tenant 模块 {@code AuditLogQueryServiceTest}
+     * 保持同一写法。
+     */
+    @BeforeAll
+    static void initEntityTableInfo() {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), WorkflowApprovalTask.class);
+    }
 
     private WorkflowApprovalService newService(WorkflowApprovalTaskMapper mapper, WorkflowInstanceService instance) {
         WorkflowApprovalService svc = new WorkflowApprovalService(mapper);

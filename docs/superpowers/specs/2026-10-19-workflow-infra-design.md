@@ -1,8 +1,8 @@
 # CompanyRag 通用工作流基础设施设计（Workflow Infra）
 
-- **版本**：v1.7.0（v1.6.0 闭环 §15.5 遗留三项：审批租户收敛 + 角色鉴权 + graph-core 1.1.2.2 升级）
-- **日期**：2026-10-19（v1.7.0 于遗留项加固闭环后增补）
-- **状态**：DESIGN_VERIFIED（已采纳 PostgresSaver 路线 + 解决 S1' + 关闭 Q4/Q6 + **修复 R1** + **M1–M4 已实现、含跨租户红线** + **遗留三项闭环（v1.7.0）**；实现期修正：saver 按 (graphId,tenantId) 分实例隔离 MemorySaver 内存缓存、initTable 参数顺序、invokeAndGetOutput 中断检测）
+- **版本**：v1.7.1（v1.7.0 复核期修正之上再订正：测试基建归因以实证为准 + 单类隔离 + 模块 argLine 覆盖纠偏）
+- **日期**：2026-10-20（v1.7.1 复验增补）
+- **状态**：DESIGN_VERIFIED（已采纳 PostgresSaver 路线 + 解决 S1' + 关闭 Q4/Q6 + **修复 R1** + **M1–M4 已实现、含跨租户红线** + **遗留三项闭环（v1.7.0）**；实现期修正：saver 按 (graphId,tenantId) 分实例隔离 MemorySaver 内存缓存、initTable 参数顺序、invokeAndGetOutput 中断检测；复核期修正：workflow 模块补齐 mockito subclass 基建配置 + 单类隔离 TableInfo + 模块 argLine 覆盖纠偏，21/21 全绿成立（§16.7））
 - **作者**：WorkBuddy（基于实码探查 + 用户决策 + jar 反编译实证）
 - **关联文档**：
   - `2026-09-14-human-in-the-loop-design.md`（既有 HITL 设计，本 spec 的审批门与之互补）
@@ -621,3 +621,33 @@ com/alibaba/cloud/ai/graph/RunnableConfig.class                               �
 | 12 | `KnowledgeBaseToolIntegrationTest` 在 `mvn clean` 后仍被执行 | 非残留 class，而是上述「类名与文件不一致」导致的编译产物（源码在另一文件名下） | 随 #9 迁移归位后消失 |
 
 > 最终验收：`mvn clean test` **BUILD SUCCESS**，各模块用例数 common 58 / tenant 98 / document 26 / rag 208 / agent 168 / mcp 17 / mcp-client 13 / web 54 / workflow 21（含 4 例真 PG 集成 + 跨租户红线）；`LocalMcpServerIntegrationTest` 因外部服务未启动被显式跳过（Assumption），`@IntegrationTest` 组默认排除。
+
+### 16.7 独立复核：workflow 测试基建缺失（v1.7.0 记录 + v1.7.1 复验订正）
+
+复核 workflow 模块测试环境时发现 README §7 的「21 个测试全绿」声明在本机（Oracle JDK 17.0.8 + Windows 11）执行不绿，当时记录如下：
+
+| # | 问题 | 根因（记录） | 处理 |
+|---|---|---|---|
+| 13 | `WorkflowApprovalServiceTest` 11 例 + `TenantAwareDataSourceTest` 2 例共 13 例 `Error`：`Could not self-attach to current VM using external process`（Mockito 初始化 Byte Buddy inline mock maker 失败） | workflow 模块**缺失** `src/test/resources/mockito-extensions/org.mockito.plugins.MockMaker`，Mockito 回退到默认 **inline** mock maker，触发 Byte Buddy 在 Oracle JDK 17 + Windows 下无法 external-process self-attach（与 §16.4 `AuditLogAspectTest` 同类根因） | 补齐 `company-rag-workflow/src/test/resources/mockito-extensions/org.mockito.plugins.MockMaker`，内容 `org.mockito.internal.creation.bytebuddy.SubclassByteBuddyMockMaker` |
+
+#### 16.7.1 v1.7.1 复验：归因订正（实证优先于叙述）
+
+对上述结论做了 A/B 复验，两处表述需要按实码/实测订正：
+
+| 项 | 复验实证 | 订正结论 |
+|---|---|---|
+| 缺失配置是否「必然」导致 13 例失败 | 删除 `src/test/resources` 后 `mvn -pl company-rag-workflow clean test -Pintegration-test`：**21/21 仍全绿**；探针打印 `MOCKMAKER=InlineByteBuddyMockMaker`、`ALLOW_ATTACH=null`，连 final 类 mock 亦成功 | CLI 下「缺文件 → 必然 self-attach 失败」**不可复现**。self-attach 失败属**环境相关**：① byte-buddy 经 external process attach 本身偶发失败（§16.4 已记为「偶发」）；② IDE 直跑测试类不经 surefire `argLine`，缺 `-Djdk.attach.allowAttachSelf=true` 兜底时更易命中 |
+| 「其余 8 个模块均有该文件」 | 实际 5 个模块有：`agent`/`mcp-client`/`rag`/`web` 为 `SubclassByteBuddyMockMaker`，**`tenant` 为 `mock-maker-inline`** | 表述订正；本文件定位为**环境鲁棒性加固**（彻底消除 inline maker 对 byte-buddy agent 的依赖，IDE 直跑/attach 受限机器上稳定），而非 CLI 构建的必需项 |
+
+> 结论：`MockMaker` 配置保留（与同仓库多数模块一致、无害且提升稳定性），但不再声称「缺它必然 13 例失败」。
+
+#### 16.7.2 v1.7.1 复验新发现并修复的两处真实缺陷
+
+复验过程另外暴露两处**可稳定复现**的测试基建缺陷（均非业务逻辑问题）：
+
+| # | 问题 | 根因（实证） | 处理 |
+|---|---|---|---|
+| 14 | `WorkflowApprovalServiceTest` **单类/单方法运行必失败**：`MybatisPlusException: can not find lambda cache for this entity [WorkflowApprovalTask]`（`-Dtest=WorkflowApprovalServiceTest` → 11 例中 1 例 Error；整类同跑却通过） | 纯单测无 Spring 上下文，`LambdaUpdateWrapper.getSqlSegment()` 需要 MyBatis-Plus `TableInfo` 缓存；该缓存此前是由同 JVM 内**其他测试类**（先加载 MyBatis-Plus 者）顺带注册的，属于「蹭缓存」侥幸通过；IDE 单类运行/`-Dtest=` 定向运行即必现 | 新增 `@BeforeAll initEntityTableInfo()`：`TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), WorkflowApprovalTask.class)`，与 tenant 模块 `AuditLogQueryServiceTest` 同一写法。修复后单类 **11/11 绿** |
+| 15 | 根 pom 固化的 `-Djdk.attach.allowAttachSelf=true` 兜底在 workflow 模块**静默失效** | 模块级 `<argLine>` 会**整体覆盖**父 `pluginManagement` 中的同名配置：`help:effective-pom` 实证修复前为 `<argLine>--add-opens java.base/java.lang=ALL-UNNAMED ...</argLine>`（无该属性）；对照 `company-rag-tenant/pom.xml:71` 是「属性 + add-opens」两者皆带 | `company-rag-workflow/pom.xml` 的 argLine 补回 `-Djdk.attach.allowAttachSelf=true` 并加注释说明「模块级 argLine 覆盖父配置，须显式重复」；`effective-pom` 复验已含该属性，`excludedGroups=integration-test` 的继承不受影响 |
+
+> 最终验收（v1.7.1）：`mvn clean test` 全量 **BUILD SUCCESS**（工作流 21/21，合计 663 例，tenant 6 例 Assumption 跳过）；`-Dtest=WorkflowApprovalServiceTest` 单类 **11/11**；`mvn -pl company-rag-workflow test -Pintegration-test` **21/21**。此修复仅涉及测试基建与构建配置，**不涉及任何业务代码**。
