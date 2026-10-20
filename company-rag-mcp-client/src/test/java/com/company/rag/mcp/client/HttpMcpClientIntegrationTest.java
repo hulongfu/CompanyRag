@@ -31,6 +31,9 @@ public class HttpMcpClientIntegrationTest {
         // 启动 WireMock 服务器
         wireMockServer = new WireMockServer(8089);
         wireMockServer.start();
+        // 静态 DSL（stubFor/verify）默认指向 localhost:8080，必须显式指向本实例端口，
+        // 否则会连到未监听的 8080 抛 HttpHostConnectException。
+        WireMock.configureFor("localhost", 8089);
         
         // 创建 AgentToolRegistry
         agentToolRegistry = new AgentToolRegistry(List.of());

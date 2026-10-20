@@ -14,10 +14,17 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * 本地 MCP 服务器集成测试
  * 测试连接：http://127.0.0.1:9001/mcp（文件读取 MCP Server）
+ *
+ * <p><b>前置条件</b>：需要外部已启动一个监听 127.0.0.1:9001 的 MCP Server（如 filesystem MCP Server）。
+ * 该服务不由测试自身拉起，因此当端口不可达时本类整体 <b>skip</b>（{@link org.junit.jupiter.api.Assumptions}），
+ * 保证 CI/全量构建的确定性；本地手动验证时先起服务再运行即可正常执行。</p>
  */
 @Slf4j
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public class LocalMcpServerIntegrationTest {
+
+    private static final String HOST = "127.0.0.1";
+    private static final int PORT = 9001;
 
     private HttpMcpClient mcpClient;
     private McpClientRegistry clientRegistry;
@@ -25,6 +32,10 @@ public class LocalMcpServerIntegrationTest {
 
     @BeforeAll
     void setUpAll() {
+        Assumptions.assumeTrue(serverReachable(),
+                "本地 MCP 服务器未启动（" + HOST + ":" + PORT + "），跳过该集成测试；"
+                        + "手动验证请先启动 MCP Server 后重跑");
+
         log.info("开始测试连接本地 MCP 服务器：http://127.0.0.1:9001/mcp");
         
         // 创建 AgentToolRegistry
@@ -124,5 +135,16 @@ public class LocalMcpServerIntegrationTest {
         boolean hasPrefixedTool = allTools.stream()
                 .anyMatch(t -> ((String) t.get("name")).startsWith("local-file_"));
         assertTrue(hasPrefixedTool, "工具名称应该以 'local-file_' 为前缀");
+    }
+
+    /** 探测本地 MCP 服务器端口是否可达（500ms 超时，避免拖慢构建）。 */
+    private static boolean serverReachable() {
+        try (java.net.Socket socket = new java.net.Socket()) {
+            socket.connect(new java.net.InetSocketAddress(HOST, PORT), 500);
+            return true;
+        } catch (Exception e) {
+            log.info("本地 MCP 服务器探测失败：{}（将跳过本类测试）", e.getMessage());
+            return false;
+        }
     }
 }

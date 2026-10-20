@@ -61,8 +61,34 @@ class JsonRpcHandlerTest {
         JsonRpcRequest request = handler.parseRequest(requestBody);
         
         assertEquals("tools/call", request.getMethod());
-        // assertEquals("database_query", request.getParams().getName());
-        assertNotNull(request.getParams());
+        // 回归守卫：params 原声明为 Object，Jackson 只会给出 LinkedHashMap，
+        // 若不做显式转换，McpController 的 instanceof 判断失效 → tools/call 恒返回 -32602。
+        assertInstanceOf(JsonRpcRequest.JsonRpcParams.class, request.getParams());
+        JsonRpcRequest.JsonRpcParams params = (JsonRpcRequest.JsonRpcParams) request.getParams();
+        assertEquals("database_query", params.getName());
+        assertInstanceOf(java.util.Map.class, params.getArguments());
+        assertEquals("SELECT * FROM users", ((java.util.Map<?, ?>) params.getArguments()).get("sql"));
+    }
+
+    @Test
+    @DisplayName("initialize 等方法的 params 保持原始 Map 形态（不回退 tools/call 的强类型转换）")
+    void parseNonToolsCallParamsKeepsRawMap() {
+        String requestBody = """
+            {
+                "jsonrpc": "2.0",
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "clientInfo": {"name": "test-client"}
+                },
+                "id": 1
+            }
+            """;
+
+        JsonRpcRequest request = handler.parseRequest(requestBody);
+
+        assertInstanceOf(java.util.Map.class, request.getParams());
+        assertEquals("2024-11-05", ((java.util.Map<?, ?>) request.getParams()).get("protocolVersion"));
     }
     
     @Test
