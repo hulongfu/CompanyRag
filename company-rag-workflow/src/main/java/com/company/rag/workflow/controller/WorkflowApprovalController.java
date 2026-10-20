@@ -2,6 +2,7 @@ package com.company.rag.workflow.controller;
 
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.service.WorkflowApprovalService;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -13,8 +14,12 @@ import java.util.List;
 
 /**
  * 审批控制器：列出待办、通过/拒绝（两段式+补偿）、resume 重试。
+ *
+ * <p>鉴权（遗留②）：类级 {@code @PreAuthorize(hasAnyRole('ADMIN','USER'))} 对齐仓库惯例
+ * （viewer 只读不可评）；方法内 Service 层再做 task 级 approverRole 校验（fail-closed）。</p>
  */
 @RestController
+@PreAuthorize("hasAnyRole('ADMIN','USER')")
 @RequestMapping("/api/approvals")
 public class WorkflowApprovalController {
 

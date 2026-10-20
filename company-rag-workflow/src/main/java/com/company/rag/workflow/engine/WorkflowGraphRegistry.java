@@ -13,9 +13,11 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 图注册表：按 graphId 缓存 CompiledGraph 单例（S1'）。
- * 惰性构造 saver（R1）：首个有 TenantContext 的 start 才构造 TenantAwarePostgresSaver 并 compile。
- * 同一 saver 实例随 CompiledGraph 固化，start/resume 复用（保证 checkpoint 读写一致）。
+ * 图注册表：按 <b>(graphId, tenantId)</b> 缓存 CompiledGraph + Saver 单例（S1' 修订版）。
+ * <p>惰性构造 saver（R1）：首个有 TenantContext 的 start 才构造 TenantAwarePostgresSaver 并 compile。
+ * 键含 tenantId 是<b>正确性要求</b>：{@code MemorySaver._checkpointsByThread} 为 final、不可覆写的
+ * 进程内缓存，跨租户共享 saver 会串读 checkpoint（集成测试红线实证）。
+ * 同一 (graphId, tenantId) 内 start/resume 复用同一 saver（保证 checkpoint 读写一致）。</p>
  */
 public class WorkflowGraphRegistry {
 
@@ -28,6 +30,23 @@ public class WorkflowGraphRegistry {
         List<Edge> edges();
 
         List<String> interruptBeforeNodes();
+
+        /** 节点 -> 审批角色（遗留②：审批任务 approverRole 的来源；缺省 manager）。 */
+        default Map<String, String> nodeRoles() {
+            return Map.of();
+        }
+    }
+
+    /**
+     * 查询节点的审批角色（遗留②）：图定义显式声明优先，缺省 {@code manager}。
+     * 供创建审批任务时确定 approverRole，与审批时的角色校验形成闭环。
+     */
+    public String approverRoleOf(String graphId, String nodeId) {
+        GraphDef def = defs.get(graphId);
+        if (def == null) {
+            return "manager";
+        }
+        return def.nodeRoles().getOrDefault(nodeId, "manager");
     }
 
     public static class Edge {

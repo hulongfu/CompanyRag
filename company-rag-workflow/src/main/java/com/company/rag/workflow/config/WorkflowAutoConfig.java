@@ -80,6 +80,12 @@ public class WorkflowAutoConfig {
             public List<String> interruptBeforeNodes() {
                 return List.of("gateA");
             }
+
+            /** 遗留②：声明审批门的审批角色（approverRole 来源），审批时按角色 fail-closed 校验。 */
+            @Override
+            public Map<String, String> nodeRoles() {
+                return Map.of("gateA", "manager");
+            }
         };
     }
 }

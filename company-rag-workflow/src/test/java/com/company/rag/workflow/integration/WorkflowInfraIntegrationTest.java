@@ -6,6 +6,7 @@ import com.alibaba.cloud.ai.graph.StateGraph;
 import com.alibaba.cloud.ai.graph.checkpoint.Checkpoint;
 import com.baomidou.mybatisplus.extension.plugins.MybatisPlusInterceptor;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
+import com.company.rag.common.security.SecurityUser;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.interceptor.TenantSchemaInterceptor;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
@@ -29,6 +30,8 @@ import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 import java.sql.Statement;
@@ -164,14 +167,23 @@ class WorkflowInfraIntegrationTest {
         };
     }
 
+    /**
+     * 切换租户上下文（schema 路由 + 认证上下文）。
+     * 遗留②后审批链路 fail-closed 依赖 UserContext.getCurrentUserRole()，
+     * 故 ctx 同时写入已认证安全上下文（角色 manager，匹配 demo 图 gateA 的 approverRole）。
+     */
     static void ctx(long tenantId, String schema) {
         TenantContext.setTenantId(tenantId);
         TenantContext.setSchema(schema);
+        SecurityUser su = new SecurityUser(7L, tenantId, List.of(tenantId), "tester", "", "manager", true);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(su, null, su.getAuthorities()));
     }
 
     @AfterEach
     void clearCtx() {
         TenantContext.clear();
+        SecurityContextHolder.clearContext();
     }
 
     @Test

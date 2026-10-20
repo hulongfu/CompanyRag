@@ -2,6 +2,7 @@ package com.company.rag.workflow.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.company.rag.common.security.UserContext;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
@@ -54,21 +55,28 @@ public class WorkflowApprovalService {
     }
 
     /**
-     * 两段式审批：原子翻 PENDING→APPROVED（并发安全，非 PENDING→409），再驱动 resume；
+     * 两段式审批：原子翻 PENDING→APPROVED（并发安全 + 租户收敛，非 PENDING/越权→409），再驱动 resume；
      * resume 失败→补偿回滚 APPROVED→PENDING，抛 ResumeFailedException（可重试，不 409 死锁）。
+     *
+     * <p>遗留①（租户收敛）：UPDATE 条件带 tenantId，杜绝恶意构造他租户 taskId 越权审批
+     * （纵深防御：即使 search_path 路由失效也不可越权；selectById 后亦校验归属）。
+     * 遗留②（角色鉴权）：fail-closed 校验当前用户角色（UserContext）与 task.approverRole 匹配。</p>
      */
     @Transactional
     public ApproveResult approve(Long taskId, boolean decision) {
-        int n = atomicFlipToApproved(taskId);          // PENDING->APPROVED，影响行数判定并发
+        Long tenantId = requireTenant();
+        WorkflowApprovalTask t = mapper.selectById(taskId);
+        assertOwned(t, tenantId);            // 归属校验（越权/不存在 → 409）
+        assertCanApprove(t);                 // 角色校验（不匹配 → 403）
+        int n = atomicFlipToApproved(taskId, tenantId);   // PENDING->APPROVED（带租户条件），影响行数判定并发
         if (n == 0) {
             throw new ConflictException("task not pending (concurrent or already decided): " + taskId);
         }
-        WorkflowApprovalTask t = mapper.selectById(taskId);
         try {
             instanceService.resume(t.getInstanceId(), Map.of("approved", decision));
             return ApproveResult.ok(t.getInstanceId());
         } catch (Exception e) {
-            atomicRollbackToPending(taskId);            // 补偿：APPROVED->PENDING
+            atomicRollbackToPending(taskId, tenantId);    // 补偿：APPROVED->PENDING
             throw new ResumeFailedException("resume failed, task rolled back to PENDING for retry", e);
         }
     }
@@ -78,11 +86,14 @@ public class WorkflowApprovalService {
         return approve(taskId, false);
     }
 
-    /** resume 失败后的显式重试入口（等价再次 approve，因已回 PENDING） */
+    /** resume 失败后的显式重试入口（等价再次 approve，因已回 PENDING）。同样执行租户收敛 + 角色鉴权。 */
     @Transactional
     public ApproveResult resumeRetry(Long taskId) {
+        Long tenantId = requireTenant();
         WorkflowApprovalTask t = mapper.selectById(taskId);
-        if (t == null || !"PENDING".equals(t.getStatus())) {
+        assertOwned(t, tenantId);
+        assertCanApprove(t);
+        if (!"PENDING".equals(t.getStatus())) {
             throw new ConflictException("task not in PENDING, cannot retry: " + taskId);
         }
         try {
@@ -94,7 +105,7 @@ public class WorkflowApprovalService {
     }
 
     public List<WorkflowApprovalTask> listPending(String role) {
-        Long tenantId = TenantContext.getTenantId();
+        Long tenantId = requireTenant();   // 无租户上下文 fail-fast，避免返回空列表掩盖装配问题
         LambdaQueryWrapper<WorkflowApprovalTask> w = new LambdaQueryWrapper<>();
         w.eq(WorkflowApprovalTask::getTenantId, tenantId)
                 .eq(WorkflowApprovalTask::getStatus, "PENDING");
@@ -104,10 +115,48 @@ public class WorkflowApprovalService {
         return mapper.selectList(w);
     }
 
-    /** 原子条件更新 PENDING->APPROVED；返回影响行数 */
-    int atomicFlipToApproved(Long taskId) {
+    // ---- 安全收敛（遗留①租户收敛 + 遗留②角色鉴权） ----
+
+    /** 取当前租户；无上下文 fail-fast（审批链路不允许匿名）。 */
+    private Long requireTenant() {
+        Long tid = TenantContext.getTenantId();
+        if (tid == null) {
+            throw new IllegalStateException("tenantId required for approval (WorkflowApprovalService)");
+        }
+        return tid;
+    }
+
+    /** 归属校验（纵深防御）：task 不存在或不属于当前租户 → 409 语义，杜绝越权审批。 */
+    private void assertOwned(WorkflowApprovalTask t, Long tenantId) {
+        if (t == null || !tenantId.equals(t.getTenantId())) {
+            throw new ConflictException("task not found or not owned by current tenant: " + tenantId);
+        }
+    }
+
+    /**
+     * 审批人角色校验（遗留②，fail-closed）：
+     * <ul>
+     *   <li>无认证上下文（UserContext.getCurrentUserRole() 为空）→ 拒绝，防止绕过 JWT 过滤器直连 Service；</li>
+     *   <li>当前角色与 task.approverRole（图定义声明）不一致且非 ADMIN → 拒绝（403 语义）。</li>
+     * </ul>
+     */
+    private void assertCanApprove(WorkflowApprovalTask t) {
+        String current = UserContext.getCurrentUserRole();
+        if (current == null || current.isBlank()) {
+            throw new ForbiddenException("no authenticated role in context");
+        }
+        String need = t.getApproverRole();
+        if (need != null && !need.isBlank()
+                && !need.equalsIgnoreCase(current) && !"ADMIN".equalsIgnoreCase(current)) {
+            throw new ForbiddenException("role '" + current + "' not allowed to approve task requiring '" + need + "'");
+        }
+    }
+
+    /** 原子条件更新 PENDING->APPROVED（遗留①：带 tenantId 收敛）；返回影响行数 */
+    int atomicFlipToApproved(Long taskId, Long tenantId) {
         LambdaUpdateWrapper<WorkflowApprovalTask> w = new LambdaUpdateWrapper<WorkflowApprovalTask>()
                 .eq(WorkflowApprovalTask::getId, taskId)
+                .eq(WorkflowApprovalTask::getTenantId, tenantId)
                 .eq(WorkflowApprovalTask::getStatus, "PENDING");
         WorkflowApprovalTask u = new WorkflowApprovalTask();
         u.setStatus("APPROVED");
@@ -115,10 +164,11 @@ public class WorkflowApprovalService {
         return mapper.update(u, w);
     }
 
-    /** 补偿回滚 APPROVED->PENDING */
-    int atomicRollbackToPending(Long taskId) {
+    /** 补偿回滚 APPROVED->PENDING（遗留①：带 tenantId 收敛） */
+    int atomicRollbackToPending(Long taskId, Long tenantId) {
         LambdaUpdateWrapper<WorkflowApprovalTask> w = new LambdaUpdateWrapper<WorkflowApprovalTask>()
                 .eq(WorkflowApprovalTask::getId, taskId)
+                .eq(WorkflowApprovalTask::getTenantId, tenantId)
                 .eq(WorkflowApprovalTask::getStatus, "APPROVED");
         WorkflowApprovalTask u = new WorkflowApprovalTask();
         u.setStatus("PENDING");
@@ -149,6 +199,13 @@ public class WorkflowApprovalService {
     public static class ResumeFailedException extends RuntimeException {
         public ResumeFailedException(String m, Throwable c) {
             super(m, c);
+        }
+    }
+
+    /** 403 语义：角色不符或无认证上下文（遗留②）。 */
+    public static class ForbiddenException extends RuntimeException {
+        public ForbiddenException(String m) {
+            super(m);
         }
     }
 }

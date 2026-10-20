@@ -2,9 +2,9 @@
 
 基于 Spring AI Alibaba Graph Core（`StateGraph` + `PostgresSaver`）的通用工作流底座：节点编排、checkpoint 持久化、**异步人工中断/续跑**、并发安全的两段式审批。多租户隔离复用 CR 既有 PostgreSQL schema 隔离模型。
 
-- **设计文档**：`docs/superpowers/specs/2026-10-19-workflow-infra-design.md`（v1.6.0）
+- **设计文档**：`docs/superpowers/specs/2026-10-19-workflow-infra-design.md`（v1.7.0）
 - **实现计划**：`docs/superpowers/plans/2026-10-19-workflow-infra.md`（M1–M5）
-- **技术栈**：Spring Boot 3.4 / Java 17 / graph-core `1.1.2.0`（根 pom 锁定）/ MyBatis-Plus / PostgreSQL / Testcontainers
+- **技术栈**：Spring Boot 3.4 / Java 17 / graph-core `1.1.2.2`（根 pom 锁定）/ MyBatis-Plus / PostgreSQL / Testcontainers
 
 ---
 
@@ -90,9 +90,9 @@ com.company.rag.workflow
 
 ---
 
-## 5. 实现期实证与关键修正（对 1.1.2.0 jar 反编译 + 集成测试）
+## 5. 实现期实证与关键修正（对 1.1.2.0/1.1.2.2 jar 反编译 + 集成测试）
 
-> 以下均为对 graph-core `1.1.2.0`（根 pom 锁定）的 `javap -c` 实证，或集成测试抓出的真实缺陷；plan/spec 早期文本有误处以实码为准。
+> 以下均为对 graph-core 运行期 jar 的 `javap -c` 实证（早期结论形成于 1.1.2.0，v1.7.0 升级 1.1.2.2 后**逐项复验仍成立**），或集成测试抓出的真实缺陷；plan/spec 早期文本有误处以实码为准。
 
 - **① `initTable(dropTablesFirst, createTables)` 参数顺序**：早期误写 `initTable(true, dropFirst)` = 只 DROP 不 CREATE，导致 `graphthread` 表从未建出（`relation "graphthread" does not exist`）。已修正为 `initTable(dropFirst, true)`。
 - **② 中断检测走 `invokeAndGetOutput`，非 `invokeAndGetResponse`**：`invokeAndGetResponse` 的中断路径 `getOutput()` 返回 **null**（实测 NPE）；`invokeAndGetOutput = streamFromInitialNode().last().block()`，中断时 last 即 `InterruptionMetadata`。门节点 id 用 `im.node()`（继承自 `NodeOutput`），无需 `metadata("nodeId")`（闭合 spec Q5）。
@@ -102,12 +102,16 @@ com.company.rag.workflow
 
 ---
 
-## 6. 已知限制（MVP）
+## 6. 安全加固（v1.7.0，遗留三项闭环）
 
-- **审批角色**：`roleOf(node)` 暂返回固定 `"manager"`，未接细粒度鉴权（spec Q3）。
-- **跨租户 approve 未按 tenantId 收敛 UPDATE 条件**：`approve` 仅按 `taskId + status=PENDING` 更新；生产应按 `taskId + tenantId` 双条件收敛（依赖控制器层租户校验 + 待办列表已按租户过滤，正常流程不越权；恶意构造 taskId 需在后续加固）。
+- ✅ **审批租户收敛**（原已知限制）：`approve`/`resumeRetry` 的 UPDATE 均带 `tenantId` 条件，且 `selectById` 后 `assertOwned` 归属校验（纵深防御：`search_path` 万一失效也不越权）；无租户上下文 fail-fast。
+- ✅ **审批角色鉴权**（原已知限制）：节点审批角色由图定义 `GraphDef.nodeRoles()` 声明（缺省 `manager`）；审批时 `assertCanApprove` **fail-closed**——无认证上下文或角色与 `approverRole` 不匹配（非 `ADMIN`）→ `ForbiddenException`(403)；控制器类级 `@PreAuthorize(hasAnyRole('ADMIN','USER'))`。
+- ✅ **graph-core 1.1.2.2**：classpath 唯一版本（无双 jar）；探针结论经运行期复验全部成立。
+
+## 7. 已知限制（MVP）
 - **集成测试用手动 MyBatis 装配**（非完整 Spring 上下文），规避 Redis 等外部依赖；生产经 `@ComponentScan("com.company.rag")` + `@MapperScan("com.company.rag.workflow.mapper")` 自动装配。
 - **checkpoint 半写入态**：resume 失败时业务状态回滚、checkpoint 可能半写（独立原生 JDBC 连接、自动提交），靠 retry 的幂等重写覆盖（spec Q9）。
+- **审批角色粒度**：`assertCanApprove` 仅比对单一 `approverRole` 字符串与 `UserContext` 当前角色（含 ADMIN 通吃）；多级审批链/动态角色组留待图定义能力扩展。
 
 ---
 
@@ -122,3 +126,8 @@ mvn -pl company-rag-workflow test -Dtest='WorkflowInfraIntegrationTest' -Dsurefi
 ```
 
 > 多模块 `-am` 构建时若仅想跑 workflow 测试，加 `-Dsurefire.failIfNoSpecifiedTests=false` 以跳过其他模块的 "no tests matched"。
+
+**当前状态**：本模块 21 个测试全绿（含 4 例真 PG 集成 + 🔴 跨租户红线 + Q9 重试）；根目录 `mvn clean test` 全量 **BUILD SUCCESS**（common 58 / tenant 98 / document 26 / rag 208 / agent 168 / mcp 17 / mcp-client 13 / web 54 / workflow 21）。
+
+> 说明：`@Tag("integration-test")` 的外部依赖测试（如 `SiliconFlowRerankClientIntegrationTest`）默认被 surefire 排除；需运行它们时用 `mvn test -Pintegration-test`。
+

@@ -83,7 +83,7 @@ public class WorkflowInstanceService {
             if (out instanceof InterruptionMetadata im) {
                 String node = resolveInterruptedNode(im);  // 见下方，依据 Task5 探针 Q5
                 updateInstance(instanceId, "INTERRUPTED", node, node);
-                Long taskId = approvalService.createTask(instanceId, node, roleOf(node), im, tenantId);
+                Long taskId = approvalService.createTask(instanceId, node, registry.approverRoleOf(graphId, node), im, tenantId);
                 return WorkflowResult.interrupted(instanceId, node, taskId);
             }
             updateInstance(instanceId, "COMPLETED", null, null);
@@ -114,7 +114,8 @@ public class WorkflowInstanceService {
             if (out instanceof InterruptionMetadata im) {
                 String node = resolveInterruptedNode(im);
                 updateInstance(instanceId, "INTERRUPTED", node, node);
-                Long taskId = approvalService.createTask(inst.getId(), node, roleOf(node), im, tenantId);
+                Long taskId = approvalService.createTask(inst.getId(), node,
+                        registry.approverRoleOf(inst.getGraphId(), node), im, tenantId);
                 return WorkflowResult.interrupted(instanceId, node, taskId);
             }
             updateInstance(instanceId, "COMPLETED", null, null);
@@ -166,10 +167,5 @@ public class WorkflowInstanceService {
         u.setInterruptedAt(interruptedAt);
         u.setUpdatedAt(LocalDateTime.now());
         instanceMapper.updateById(u);
-    }
-
-    private String roleOf(String node) {
-        // 默认角色映射；接入认证时统一（Q3）。MVP：节点名即角色提示
-        return "manager";
     }
 }
