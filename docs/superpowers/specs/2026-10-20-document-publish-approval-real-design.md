@@ -1,6 +1,6 @@
 # CompanyRag 文档发布审批·真实闭环设计（Document Publish Approval, Real E2E）
 
-- **版本**：v3.0.0（按 v2 实码评审发现的 6 严重 + 7 警告逐项重拍后定稿）
+- **版本**：v3.1.0（v3.0.0 定稿后，按用户提出的 3 条实施期风险复核修订）
 - **日期**：2026-10-20
 - **状态**：DESIGN_REVIEWED（用户已逐项拍板，可进入 writing-plans）
 - **作者**：WorkBuddy（基于实码探查 + v2 评审结论 + 用户逐项拍板）
@@ -20,6 +20,16 @@
 | S5 | `resumeVectorize` 失败后 `retryStep` 与 `resume-retry` 两条路径语义冲突且互不互斥 | 生效阶段失败的唯一恢复路径 = `retryStep` 按 step 分流；`resume-retry` 收窄为决策阶段重试并复用原 decision |
 | W2 | 向量化跑在 approve 的 HTTP 线程 + `@Transactional` 行锁事务内 → 长事务、请求超时、连接耗尽 | `applyResult` 只投递后置段到管道线程池，`approve` 立即返回；新增 `PUBLISHING` 中间态 |
 | S6 | DDL 同步面漏了实际生效路径 `SchemaMigrationConfig`；存量租户根本没有 workflow 两张表 | 同步面由「三处」修正为「四处」，新增 workflow 表启动兜底 runner |
+
+---
+
+### v3.0 → v3.1 的关键变更（实施期风险复核驱动）
+
+| # | v3.0 的问题 | v3.1 的结论 |
+|---|---|---|
+| N1 | afterCommit 只解决事务内投递竞态，不解决「提交后、投递前崩溃」的悬空 `PUBLISHING`；且 v3.0 未给该窗口任何恢复路径 | 新增 R14：判据 `publish_status=PUBLISHING AND state.status=PENDING_APPROVAL`（不跨模块），启动补偿自动重投；明确**仅启动时扫描**（§4.5 / §4.6 约束 1） |
+| N2 | §11 静态扫描只匹配 `.set("publish_status"` 字面量，漏掉「实体字段 + `updateById`」这条最自然的误写路径（`ChunkStep:68`、`VectorizeStep:84` 传整个实体，MP 默认 `NOT_NULL` 会静默覆写） | `Document.publishStatus` 标 `@TableField(updateStrategy = FieldStrategy.NEVER)`，框架层封死后扫描收窄到单点（§2.2 / §11） |
+| N3 | R12 写在风险表，但 §4.6 补偿扫描表**没有对应行**，按 §4.6 实施等于空话；且未规定修复必须走统一写入口 | §4.6 补 `SUCCESS + status=2 + PUBLISHING` 对账行，明确**必须复用 `markPublished`**（否则漏发 `DocumentEvent(UPDATED)` 致检索缓存不失效）+ 幂等约束（§4.6 约束 2） |
 
 ---
 
@@ -122,7 +132,19 @@ v2 把发布态拆在 `document_pipeline_state.status` 与 `rag_document.publish
 | `status` | `workflow_approval_task` | 审批单态（PENDING/APPROVED/REJECTED/EXPIRED） | `WorkflowApprovalService`、`WorkflowReconcileJob` | 审批列表/历史、去重、超时扫描 |
 | `status` | `workflow_instance` | 实例态（RUNNING/INTERRUPTED/COMPLETED/FAILED/EXPIRED） | `WorkflowInstanceService`、`WorkflowReconcileJob` | 实例查询 |
 
-**硬约束**：除 `DocumentPublishService` 外，任何类不得 `set publish_status` / `.set("publish_status", ...)`。此约束由 §11 的静态扫描断言测试守门（防止约定漂移；仓库已有 `k8s/initdb-configmap.yaml:139` 缺列这类漂移先例）。
+**硬约束**：除 `DocumentPublishService` 外，任何类不得写 `publish_status`。
+
+仅在文档层面约定不足以防漂移（仓库已有 `k8s/initdb-configmap.yaml:139` 缺列这类先例），且**纯文本静态扫描存在一个致命盲区**：`Document.publishStatus` 是普通实体字段（`Document.java:24`），而 `ChunkStep:68`、`VectorizeStep:84` 走 `documentMapper.updateById(doc)` 传**整个实体**；MP 默认更新策略 `NOT_NULL` 意味着任何人 `doc.setPublishStatus(...)` 后调 `updateById` 都会**静默改写权威发布态**，而扫描 `.set("publish_status"` 字面量正好漏掉这条最自然的路径。
+
+**框架层根治（必须先于静态扫描实施）**：
+
+```java
+// Document.java —— updateById 永不写该列，只能经 UpdateWrapper 显式写
+@TableField(updateStrategy = FieldStrategy.NEVER)
+private String publishStatus;
+```
+
+（`FieldStrategy.NEVER` 在 MP 3.5.9 存在，已核对 `mybatis-plus-annotation-3.5.9`。）加上后写路径被压缩为「`DocumentPublishServiceImpl:69` 那一处 `UpdateWrapper.set`」，静态扫描只需守这一个点。§11 的扫描断言据此收窄。
 
 ### 2.3 `publish_status` 状态机（六态）
 
@@ -155,7 +177,7 @@ v2 把发布态拆在 `document_pipeline_state.status` 与 `rag_document.publish
 
 ### 2.5 `PipelineStatus` 加状态
 
-新增 `PENDING_APPROVAL`（非终态）。`isTerminal()` 维持「仅 SUCCESS/FAILED」，但**必须先修正其 Javadoc**（当前 `PipelineStatus:27-29` 注释语义写反且无调用点），并由 §11 断言测试锁定「补偿扫描集合 == 全部非终态 − `PENDING_APPROVAL`」（与 §4.6 表一致：`VECTORIZING` 属于扫描并自动重放的范围）。
+新增 `PENDING_APPROVAL`（非终态）。`isTerminal()` 维持「仅 SUCCESS/FAILED」，但**必须先修正其 Javadoc**（当前 `PipelineStatus:27-29` 注释语义写反且无调用点），并由 §11 断言测试锁定「非终态扫描集合 == 全部非终态（含 `PENDING_APPROVAL`）」——`PENDING_APPROVAL` **进入扫描集合**，是否重投由其 `publish_status` 二次判定（见 §4.6：`PUBLISHING` 重投、`PENDING_APPROVAL` 不动）。
 
 | 状态 | 语义 | 终态 |
 |---|---|---|
@@ -265,6 +287,8 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
 
 **状态语义随之明确**：`workflow_instance.COMPLETED` 表示「**审批决策已生效**」，不再等价于「内容已可见」；可见性由 `publish_status` 表达。这是异步化必须写清的语义代价。
 
+> **afterCommit 不解决崩溃窗口**：它只消除「事务未提交即投递」的竞态。`commit` 与 `afterCommit submit` 之间进程崩溃，会留下 `task=APPROVED / instance=COMPLETED / publish_status=PUBLISHING / state=PENDING_APPROVAL` 且无后置段任务的悬空态。该窗口由 §4.6 的 R14 行在**启动时**自动重投兜底，不引入 outbox。
+
 ### 4.6 崩溃补偿调整（S2' + D10）
 
 `DocumentPipelineCompensation` 当前扫描 `status NOT IN ('SUCCESS','FAILED')`（`:93-94`）且**不读 `step`、一律全流程重跑**（`:107-117`）。改为：
@@ -272,11 +296,20 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
 | 扫描到 | 动作 | 理由 |
 |---|---|---|
 | `PENDING/PARSING/CHUNKING/RAG_INGEST` | 重放**前置段** | 前置段未完成 |
-| `PENDING_APPROVAL` | **不动**，仅 WARN 指标 | 等人工审批；顺带暴露「有 state 无审批单」的 R1 窗口 |
+| `PENDING_APPROVAL` + `publish_status=PENDING_APPROVAL` | **不动**，仅 WARN 指标 | 等人工审批；顺带暴露「有 state 无审批单」的 R1 窗口 |
+| `PENDING_APPROVAL` + `publish_status=PUBLISHING` | **自动重投后置段**（R14） | afterCommit 崩溃窗口：决策已提交、投递未发生（§4.5） |
 | `VECTORIZING` | **自动重放后置段** | 进程崩溃遗留，说明根本没跑完，重放安全（`VectorizeStep` 有 `ON CONFLICT DO NOTHING`） |
 | `FAILED` + `publish_status=PUBLISHING` | **不自动重放**，只 WARN 指标 | 重试已耗尽的真失败（如 embedding 服务故障），自动重放等于把失败调用再排队 |
+| `SUCCESS` + `status=2` + `publish_status=PUBLISHING` | **修复为 `PUBLISHED` 并打 WARN**（R12） | 向量已写、`markPublished` 未执行的崩溃窗口；**必须复用 `markPublished` 而非裸 SQL**，否则漏发 `DocumentEvent(UPDATED)` 导致检索缓存不失效 |
 
-扫描条件由枚举驱动（遍历 `PipelineStatus` 非终态集合，排除 `PENDING_APPROVAL`），不再硬编码 SQL 字符串。
+扫描分两类，不再硬编码 SQL 字符串：
+- **非终态扫描**：由枚举驱动（遍历 `PipelineStatus` 非终态集合，**含 `PENDING_APPROVAL`**，据其 `publish_status` 决定「不动」或「重投」）。
+- **终态对账扫描**：额外覆盖 `SUCCESS`/`FAILED` 与 `publish_status` 的组合（R12 / §4.6 末两行），这类组合不在非终态集合内，须单独一条查询。
+
+**两条实施约束**：
+
+1. **扫描只在启动时执行，不得改为周期任务**。`publish_status=PUBLISHING + state=PENDING_APPROVAL` 在正常运行时是合法瞬态（事务已提交、pipeline 尚未抢跑）。补偿器是 `ApplicationRunner`（`DocumentPipelineCompensation:39`），启动期无在途事务，判定无假阳性；若将来改周期扫描，必须加 `state.update_time < now() - N 分钟` 时间护栏。
+2. **对账/修复必须幂等**。R12 与 R14 均走条件更新（`WHERE publish_status='PUBLISHING'`）收敛并发；R12 复用 `markPublished` 时须容忍 `rows==0`（`DocumentPublishServiceImpl:71-73` 会抛 `notFound`），把「已被其他线程修好」当作成功而非报错。
 
 ### 4.7 送审入口与幂等（D3 / D11 / S3'）
 
@@ -493,8 +526,9 @@ DELETE /api/document/{id}
 | R9 | 生效阶段失败后 `retryStep` 全流程重放导致状态倒流 + 重复审批单 | §8.3 按 step 分流 + 重放前 publish_status 断言 + §2.4 禁止迁移入口拦截 |
 | R10 | pipeline 线程池队列满，投递被拒（AbortPolicy） | afterCommit 显式补偿：`task APPROVED→PENDING` + `publish_status PUBLISHING→PENDING_APPROVAL`，返回 5xx 由审批人重试（§4.5） |
 | R13 | pipeline 线程先于 `approve` 事务提交开跑，读到旧发布态或反向覆盖 `PUBLISHED` | 投递延迟到 afterCommit（§4.5）+ `resumeVectorize` 不校验 `publish_status`（§4.3） |
-| R11 | `publish_status` 被入口外的代码改写，权威源退化 | §2.2 所有权表 + §11 静态扫描断言测试 |
-| R12 | 崩溃窗口：向量已写但 `markPublished` 未执行 | 对账：`status=2 AND publish_status='PUBLISHING'` → 修复为 `PUBLISHED` 并打 WARN（纳入 §4.6 补偿扫描） |
+| R11 | `publish_status` 被入口外的代码改写，权威源退化 | `@TableField(updateStrategy = NEVER)` 从框架层封死 `updateById` 路径（§2.2）+ §11 收窄后的扫描断言。仅靠文本扫描不足以覆盖「实体字段 + `updateById`」这条最自然的误写路径 |
+| R12 | 崩溃窗口：向量已写但 `markPublished` 未执行 | 对账：`SUCCESS + status=2 AND publish_status='PUBLISHING'` → **复用 `markPublished`**（不得裸 SQL，否则漏发 `DocumentEvent(UPDATED)` → 检索缓存不失效）并打 WARN；容忍并发下 `rows==0`（§4.6 约束 2） |
+| R14 | `approve` 事务已提交、afterCommit 投递前进程崩溃 → 悬空 `PUBLISHING`，永不出向量 | 判据 `publish_status=PUBLISHING AND state.status=PENDING_APPROVAL`（单看 document 两表，不跨模块）→ 启动补偿自动重投后置段；**仅启动时扫描**，避免与正常运行瞬态冲突（§4.6 约束 1） |
 
 ---
 
@@ -512,8 +546,8 @@ DELETE /api/document/{id}
 - **document 单测**
   - `PipelineStepExecutorTemplate`：开关关 → 全自动 SUCCESS **且调用 `markPublished`**；开关开 → 前置段置 `PENDING_APPROVAL` + 发事件 + 不置 SUCCESS。
   - `resumeVectorize`：正常续跑并 `markPublished` / 状态不在白名单拒绝 / 幂等重入 / 抛异常时 state=FAILED 且异常上抛。
-  - 补偿扫描（枚举驱动 + step 分流）：`VECTORIZING` 自动重放、`PENDING_APPROVAL` 不动、`FAILED+PUBLISHING` 只告警、`status=2+PUBLISHING` 对账修复。
-  - `PipelineStatus`：**断言补偿集合 == 非终态 − {PENDING_APPROVAL}**（锁死 `isTerminal()` 语义，修 W7）。
+  - 补偿扫描（枚举驱动 + step 分流）：`VECTORIZING` 自动重放、`PENDING_APPROVAL+publish_status=PUBLISHING` 重投（R14）、`PENDING_APPROVAL+PENDING_APPROVAL` 不动、`FAILED+PUBLISHING` 只告警、`SUCCESS+status=2+PUBLISHING` 对账修复且**必须发 `DocumentEvent(UPDATED)`**、对账重入二次调用不报错不重复发事件（幂等）。
+  - `PipelineStatus`：**断言非终态扫描集合 == 全部非终态（含 `PENDING_APPROVAL`）**（锁死 `isTerminal()` 语义，修 W7）。
   - `DocumentPublishService`：非法迁移被拒（§2.4 三条）；`markExpired`；租户不匹配拒绝。
   - `requirePublishable` 新规则：白名单三态放行、三态幂等、`doc_chunk` 为空拒绝。
   - 删除保护：六态各自的可删/拒删。
@@ -523,7 +557,10 @@ DELETE /api/document/{id}
   - `DocPublishApprovalTrigger`：事件处理 + 租户恢复 + 幂等去重 + finally clear。
   - `DocPublishExpiryListener`：EXPIRED 事件 → `markExpired`。
 - **workflow 底座**：既有 21 例保持全绿（不回归）；新增 `reject` 落 reason、`resumeRetry` 复用原 decision、回滚条件覆盖 REJECTED。
-- **静态扫描断言**：仓库内除 `DocumentPublishServiceImpl` 外不得出现 `publish_status` 写入（守 §2.2 所有权）。
+- **静态扫描断言**（守 §2.2 所有权）：
+  - 前置条件：`Document.publishStatus` 已标 `@TableField(updateStrategy = FieldStrategy.NEVER)`，使 `updateById(entity)` 无法写该列（覆盖扫描盲区）。断言该注解存在且未被删除。
+  - 扫描范围（当前实测除下列外全仓零命中，测试用于防未来扩散）：Java 侧 `set("publish_status"` / `setPublishStatus` 仅允许出现在 `DocumentPublishServiceImpl`；mapper XML、`@Update`/`@Insert` 注解 SQL、`sql/**` 之外的资源文件不得出现 `publish_status =` 赋值。
+  - 例外机制：如确需新增写入口，必须同时修改本测试并在 §2.2 所有权表登记，不允许在测试内随意加白名单。
 - **集成测试**（Testcontainers 真 PG，仿 `WorkflowInfraIntegrationTest` 手动装配）：上传→待审批→approve→异步可见；驳回→不可见；跨租户不可见；删除保护六态；超时 EXPIRED→可补送→再审批；生效失败→retryStep 分流重放。
 - **Mockito 基建**：新增测试类同样需 `mockito-extensions/org.mockito.plugins.MockMaker`（subclass mock maker，对齐仓库既有约定）。
 
@@ -531,7 +568,7 @@ DELETE /api/document/{id}
 
 ## 12. 实施阶段建议（细化见 writing-plans）
 
-1. **阶段①**（核心闭环）：配置开关 + `PipelineStatus.PENDING_APPROVAL`（含 Javadoc 修正）+ 模板两段分流（末端 `markPublished`）+ `resumeVectorize` + 异步投递 + 补偿枚举/step 改造 + `DocumentChunkReadyEvent` 改名 + 图去 submit 节点 + `DocumentPublishService` 状态迁移断言与 `markExpired`/`markPublishing` + `requirePublishable` 新规则 + **`document_id` 列与部分唯一索引（S3' 前置）** + 四处 DDL（含 `SchemaMigrationConfig` workflow 兜底 runner）。
+1. **阶段①**（核心闭环）：配置开关 + `PipelineStatus.PENDING_APPROVAL`（含 Javadoc 修正）+ 模板两段分流（末端 `markPublished`）+ `resumeVectorize` + 异步投递 + 补偿枚举/step 改造（含 R14 悬空 `PUBLISHING` 重投与 R12 终态对账）+ **`Document.publishStatus` 加 `@TableField(updateStrategy = NEVER)`（N2，须与扫描断言同批落地）** + `DocumentChunkReadyEvent` 改名 + 图去 submit 节点 + `DocumentPublishService` 状态迁移断言与 `markExpired`/`markPublishing` + `requirePublishable` 新规则 + **`document_id` 列与部分唯一索引（S3' 前置）** + 四处 DDL（含 `SchemaMigrationConfig` workflow 兜底 runner）。
 2. **阶段②**（可读性）：approve 按 decision 落库 + 回滚条件扩展 + `reject` 独立实现落 reason + `resumeRetry` 复用原 decision + task 业务字段 + 历史查询端点（`R<T>` + 鉴权 + 手写分页）。
 3. **阶段③**（增强，本期合入）：删除保护六态 + 前端发布状态列 + 超时事件回写 `EXPIRED` + 阈值配置化。
 4. **验证**：阶段①后立即补 document/web 增量测试并重跑受影响模块（document / web 既有基线之上），最终跑 workflow 全量确认无回归。
