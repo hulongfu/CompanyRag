@@ -135,6 +135,29 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
             throw new IllegalStateException("仅 FAILED 状态可补跑，当前状态=" + state.getStatus());
         }
 
+        // 生效阶段失败（审批通过 → 向量化失败）：只重放后置段，绝不能重放前置段。
+        // 重放前置段会再发一次 DocumentChunkReadyEvent，给已审批通过的文档重复建审批单，并把发布态倒流（§8.3 R9）。
+        if ("VECTORIZE".equals(state.getErrorStep())
+                && DocumentPublishService.PUBLISHING.equals(publishService.currentPublishStatus(
+                        state.getDocumentId(), tenantId))) {
+            log.info("生效失败补跑：仅重放后置段 | taskId={} | documentId={}", taskId, state.getDocumentId());
+            // state 仍为 FAILED，resumeVectorize 的准入不含 FAILED → 先清错误信息并回到 VECTORIZING 语义由后置段自身推进
+            state.setErrorStep(null);
+            state.setErrorMsg(null);
+            state.setStatus(PipelineStatus.VECTORIZING.name());
+            state.setUpdateTime(LocalDateTime.now());
+            stateMapper.updateById(state);
+            submitVectorize(taskId, tenantId);
+            return;
+        }
+
+        // 全流程重放前必须断言发布态：防止给已审批/已上架的文档重放前置段
+        String publishStatus = publishService.currentPublishStatus(state.getDocumentId(), tenantId);
+        if (!DocumentPublishService.NONE.equals(publishStatus)
+                && !DocumentPublishService.REJECTED.equals(publishStatus)) {
+            throw new IllegalStateException("当前发布态不允许全流程重放，请走后置段补跑: publish_status=" + publishStatus);
+        }
+
         // 重建任务：fileRef 取文档落盘路径，快照在请求线程捕获
         Document doc = documentMapper.selectById(state.getDocumentId());
         String fileRef = doc != null ? doc.getFilePath() : null;
