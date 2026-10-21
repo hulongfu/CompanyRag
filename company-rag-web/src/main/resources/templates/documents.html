@@ -37,6 +37,13 @@
                         </el-tag>
                     </template>
                 </el-table-column>
+                <el-table-column prop="publishStatus" label="发布状态" width="110">
+                    <template #default="scope">
+                        <el-tag :type="publishStatusTagType(scope.row.publishStatus)" size="small">
+                            {{ publishStatusText(scope.row.publishStatus) }}
+                        </el-tag>
+                    </template>
+                </el-table-column>
                 <el-table-column label="操作" width="120">
                     <template #default="scope">
                         <el-button size="small" type="danger" text @click="deleteDoc(scope.row.id)">删除</el-button>
@@ -54,6 +61,29 @@ const { createApp, ref, onMounted } = Vue;
 createApp({
     setup() {
         const documents = ref([]);
+        // 发布态文案：六态全覆盖，未知值原样渲染（留空会让将来新增状态时前端静默显示空白）
+        const PUBLISH_STATUS_TEXT = {
+            NONE: '未发布',
+            PENDING_APPROVAL: '待审批',
+            PUBLISHING: '生效中',
+            PUBLISHED: '已上架',
+            REJECTED: '已拒绝',
+            EXPIRED: '已过期'
+        };
+        const PUBLISH_STATUS_TAG = {
+            PUBLISHED: 'success',
+            PENDING_APPROVAL: 'warning',
+            PUBLISHING: 'warning',
+            REJECTED: 'danger',
+            EXPIRED: 'danger'
+        };
+        function publishStatusText(v) {
+            if (!v) return '未发布';
+            return PUBLISH_STATUS_TEXT[v] || v;
+        }
+        function publishStatusTagType(v) {
+            return PUBLISH_STATUS_TAG[v] || 'info';
+        }
         function fmtSize(row, col, val) {
             if (!val) return '0B';
             const units = ['B','KB','MB','GB'];
@@ -67,13 +97,20 @@ createApp({
             if (json.code === 200) documents.value = json.data || [];
         }
         async function deleteDoc(id) {
-            await fetch('/api/document/' + id, { method: 'DELETE' });
-            ElementPlus.ElMessage.success('已删除');
+            const res = await fetch('/api/document/' + id, { method: 'DELETE' });
+            const json = await res.json().catch(() => ({ code: res.status }));
+            // 删除保护会返回 409（待审批/生效中/已上架/已过期禁删），必须回显后端理由，
+            // 否则一律提示「已删除」会让用户以为删除成功
+            if (json.code === 200) {
+                ElementPlus.ElMessage.success('已删除');
+            } else {
+                ElementPlus.ElMessage.error(json.msg || ('删除失败（' + json.code + '）'));
+            }
             loadDocs();
         }
         function goBack() { window.location.href = '/'; }
         onMounted(loadDocs);
-        return { documents, fmtSize, deleteDoc, goBack };
+        return { documents, fmtSize, deleteDoc, goBack, publishStatusText, publishStatusTagType };
     }
 }).use(ElementPlus).mount('#app');
 </script>

@@ -439,7 +439,7 @@
                     <span class="doc-icon">📄</span>
                     <div class="doc-info">
                         <div class="doc-name">{{ doc.fileName }}</div>
-                        <div class="doc-meta">{{ formatSize(doc.fileSize) }} · {{ doc.chunkCount || 0 }} 块</div>
+                        <div class="doc-meta">{{ formatSize(doc.fileSize) }} · {{ doc.chunkCount || 0 }} 块 · {{ publishStatusText(doc.publishStatus) }}</div>
                     </div>
                     <el-tag size="small" :type="doc.status === 2 ? 'success' : 'warning'" style="height:20px;line-height:18px;font-size:10px;">
                         {{ doc.status === 2 ? '已完成' : '处理中' }}
@@ -693,6 +693,20 @@ createApp({
                 console.error('API 请求失败', e);
                 throw e;
             }
+        }
+
+        // 发布态文案：六态全覆盖，未知值原样渲染（留空会让将来新增状态时前端静默显示空白）
+        const PUBLISH_STATUS_TEXT = {
+            NONE: '未发布',
+            PENDING_APPROVAL: '待审批',
+            PUBLISHING: '生效中',
+            PUBLISHED: '已上架',
+            REJECTED: '已拒绝',
+            EXPIRED: '已过期'
+        };
+        function publishStatusText(v) {
+            if (!v) return '未发布';
+            return PUBLISH_STATUS_TEXT[v] || v;
         }
 
         function formatSize(bytes) {
@@ -1475,7 +1489,7 @@ createApp({
             messages, userInput, isLoading, documents, selectedDocId,
             hasStreamingMessage,
             showUpload, showMetrics, splitStrategy, currentTenantId, role, displayName, chatContainer,
-            metrics, uploadUrl, uploadHeaders, formatSize, renderMarkdown,
+            metrics, uploadUrl, uploadHeaders, formatSize, renderMarkdown, publishStatusText,
             sendMessage, loadDocuments, beforeUpload, onUploadSuccess,
             deleteDocument,
             // 会话管理
