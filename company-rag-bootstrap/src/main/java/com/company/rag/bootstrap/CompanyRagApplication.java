@@ -31,7 +31,7 @@ import java.util.List;
         org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration.class
 })
 @ComponentScan(basePackages = "com.company.rag")
-@MapperScan({"com.company.rag.tenant.mapper", "com.company.rag.document.mapper", "com.company.rag.rag.mapper", "com.company.rag.rag.eval.answer", "com.company.rag.agent.approve", "com.company.rag.workflow.mapper"})
+@MapperScan({"com.company.rag.tenant.mapper", "com.company.rag.document.mapper", "com.company.rag.rag.mapper", "com.company.rag.rag.eval.answer", "com.company.rag.agent.approve", "com.company.rag.workflow.domain.repository"})
 @MapperScan(basePackages = "com.company.rag.document.pipeline", annotationClass = Mapper.class)
 @EnableAsync  // 启用异步方法支持（用于下载工具的异步清理）
 @EnableScheduling  // 启用定时调度（MCP 健康探活与失败重连）

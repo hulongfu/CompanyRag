@@ -77,6 +77,11 @@ com.company.rag.workflow
 - `POST /api/approvals/{id}/reject`
 - `POST /api/approvals/{id}/resume-retry`
 
+**真实业务接入参考**：`company-rag-web/src/main/java/com/company/rag/web/workflow/`（文档发布审批图 `doc-publish-approval`：
+`approvalGate` 人工门（role=manager）→ `applyResult` 决策分派并投递后置向量化。入口校验与「置待审批」
+不在图内，由起流程前的 `DocPublishSubmitGuard` 完成，避免自动触发与手动补送两条路径语义漂移）。
+业务节点统一继承 `TenantAwareNodeAction`，从 state 的 `WorkflowKeys.TENANT_CONTEXT` 恢复租户上下文（节点可能在非请求线程执行）。
+
 ---
 
 ## 4. 安全红线（🔴 必须保持）

@@ -179,6 +179,11 @@
                 <artifactId>company-rag-mcp-client</artifactId>
                 <version>${project.version}</version>
             </dependency>
+            <dependency>
+                <groupId>com.company</groupId>
+                <artifactId>company-rag-workflow</artifactId>
+                <version>${project.version}</version>
+            </dependency>
         </dependencies>
     </dependencyManagement>
 
