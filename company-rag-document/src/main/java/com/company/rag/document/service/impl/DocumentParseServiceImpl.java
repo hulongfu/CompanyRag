@@ -8,6 +8,7 @@ import com.company.rag.document.entity.DocumentChunk;
 import com.company.rag.document.mapper.DocumentChunkMapper;
 import com.company.rag.document.mapper.DocumentMapper;
 import com.company.rag.document.service.DocumentParseService;
+import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.document.splitter.DocumentSplitter;
 import com.company.rag.document.splitter.SplitStrategy;
 import com.company.rag.tenant.context.TenantSqlHelper;
@@ -51,6 +52,8 @@ public class DocumentParseServiceImpl implements DocumentParseService {
     private final DocumentChunkMapper chunkMapper;
     private final JdbcTemplate jdbcTemplate;
     private final org.springframework.context.ApplicationEventPublisher eventPublisher;
+    /** 发布态唯一读源（删除保护只读 currentPublishStatus，不写发布态） */
+    private final DocumentPublishService publishService;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -162,6 +165,17 @@ public class DocumentParseServiceImpl implements DocumentParseService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void deleteDocument(Long id, Long tenantId) {
+        // 删除保护（§6.1）：只读 publish_status 权威源，不掺 ETL 的 status。
+        // PUBLISHING 必须禁删——否则向量化跑到一半被删，后置段拿不到 state 后留下半套向量数据。
+        String publishStatus = publishService.currentPublishStatus(id, tenantId);
+        if (DocumentPublishService.PENDING_APPROVAL.equals(publishStatus)
+                || DocumentPublishService.PUBLISHING.equals(publishStatus)
+                || DocumentPublishService.PUBLISHED.equals(publishStatus)
+                || DocumentPublishService.EXPIRED.equals(publishStatus)) {
+            throw new BizException(409, "文档当前发布态为 " + publishStatus
+                    + "，不允许删除；请先撤回审批或下架（REJECTED/NONE 可删除）");
+        }
+
         // 1. 删除向量数据（vector_store 表的 metadata 中存了 documentId）
         // 使用 TenantSqlHelper 拼接 schema，确保租户隔离
         String schema = TenantSqlHelper.requireSchema();
