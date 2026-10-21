@@ -1,6 +1,6 @@
 # CompanyRag 文档发布审批·真实闭环设计（Document Publish Approval, Real E2E）
 
-- **版本**：v3.1.0（v3.0.0 定稿后，按用户提出的 3 条实施期风险复核修订）
+- **版本**：v3.2.0（v3.1.0 定稿后，按用户对 R10 恢复路径等的复核修订）
 - **日期**：2026-10-20
 - **状态**：DESIGN_REVIEWED（用户已逐项拍板，可进入 writing-plans）
 - **作者**：WorkBuddy（基于实码探查 + v2 评审结论 + 用户逐项拍板）
@@ -273,7 +273,7 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
   - `approved=true` → 先 `publishService.markPublishing(documentId, tenantId)`，再 `documentPipelineService.submitVectorize(taskId, tenantId)`（**异步投递**，立即返回）。
   - **`PUBLISHING` 的写入方就是这里**（`applyResult`，处于 `approve` 的事务内）。顺序不能反：先置 `PUBLISHING` 再投递，才能保证「投递成功 ⇒ 发布态已标记」。
   - `approved=false`（含 state 读不到 `approved`，fail-closed）→ `publishService.markRejected(documentId, tenantId)`。
-  - 投递被拒（pipeline 线程池队列满，`AsyncDocumentPipelineExecutor:41` AbortPolicy）→ 走 §4.5 的 **afterCommit 补偿路径**（事务已提交，靠显式回滚而非异常回滚）。这是比「默默接受但永不生效」更正确的失败方式。
+  - 投递被拒（pipeline 线程池队列满，`AsyncDocumentPipelineExecutor:41` AbortPolicy）→ 走 §4.5 的 **afterCommit 补偿路径（不回滚）**，`approve` 返回 5xx 仅作提示。
 
 ### 4.5 异步生效模型（D9，修 W2）
 
@@ -281,9 +281,13 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
 
 **改法**：新增 `AsyncDocumentPipelineExecutor.submitPostFlow(taskId, tenantId, snapshot)`，复用既有 `documentPipelineExecutor` 线程池（`DocumentPipelineConfig:36`，已有 `@PreDestroy` 优雅关闭）。
 
+**投递方法不得吞异常（P3）**：`submitPostFlow` 的**入队调用（`executor.submit`）必须把 `RejectedExecutionException` 直接抛出**给 afterCommit/normal 调用方。注意既有 `AsyncDocumentPipelineExecutor.submit:39-49` 的 `try/catch(Throwable)` 位于 **worker 线程 lambda 内部**，而 AbortPolicy 的 `RejectedExecutionException` 是入队时**同步**抛给调用方的，本就不会被它吞掉——但新方法若在外围再包 `catch` 吞掉就会让 R10 永不触发。故本条作为显式实施约束写死：**入队调用不允许 `catch` 吞 `RejectedExecutionException`**。
+
+**worker 线程内租户上下文恢复（P4）**：`submitPostFlow` 投递后，worker 线程内必须**先 `TenantContextSnapshot.apply()`（=captured）再调 `resumeVectorize`，`finally` 中 `TenantContext.clear()`**。`resumeVectorize` 复用 `assertFailClosed:131-142`，要求 `ThreadLocal schema == current_schema()`；pipeline 线程无缺省租户上下文，不 apply 必抛。（既有 `processTask:89` 自己 apply，但新入口须显式声明，不可隐式依赖。）
+
 **投递时机（关键，否则引入新竞态）**：必须在 `approve` 事务**提交之后**投递（`TransactionSynchronization.afterCommit`），不能在事务内。原因：事务内投递会让 pipeline 线程看到未提交状态——轻则读到 `publish_status` 仍为 `PENDING_APPROVAL`（§4.3 已据此取消该校验），重则 pipeline 线程先提交 `PUBLISHED`、approve 事务随后提交 `PUBLISHING`，把状态永久覆盖回「生效中」。
 
-**afterCommit 投递失败的补偿**（此时事务已提交，无法靠回滚撤销）：显式执行两条补偿更新——`task: APPROVED → PENDING`（复用 `atomicRollbackToPending`）+ `publish_status: PUBLISHING → PENDING_APPROVAL`，并返回 5xx 让审批人重试。§4.4 的「抛异常靠事务回滚」表述以本节为准，仅适用于 `markPublishing` 之后、投递之前的同步失败。
+**afterCommit 投递失败的补偿（此时事务已提交）**：**不做任何回滚**。保留 `publish_status=PUBLISHING + state.status=PENDING_APPROVAL` ——该组合本身就是 §4.6 R14 行的命中判据，重启即被 `DocumentPipelineCompensation` 自动重投后置段。**不回滚的理由**：回滚 `publish_status` 会把状态从「PUBLISHING+PENDING_APPROVAL」（R14 可命中）变回「PENDING_APPROVAL+PENDING_APPROVAL」（与「尚未审批」不可区分，R14 永不触发，运行期内不可自动恢复的伪死档）；且 `task` 已 APPROVED、`instance` 已 COMPLETED（`WorkflowInstanceService:89/121`），若靠「审批人重试 resume」恢复，需依赖引擎对 completed 线程 resume 行为（是否重跑 applyResult→重新 markPublishing+submitPostFlow），该语义未经验证也不该在审批请求路径上依赖。因此投递被拒时仅返回 5xx 提示，恢复完全交给启动补偿。§4.4 的「抛异常靠事务回滚」表述以本节为准，仅适用于 `markPublishing` 之后、投递之前的同步失败。
 
 **状态语义随之明确**：`workflow_instance.COMPLETED` 表示「**审批决策已生效**」，不再等价于「内容已可见」；可见性由 `publish_status` 表达。这是异步化必须写清的语义代价。
 
@@ -457,7 +461,7 @@ POST /api/approvals/{id}/approve?decision=true
   → resume({approved:true})
     → applyResult：markPublishing → 注册 afterCommit 投递
   → 事务提交（publish_status=PUBLISHING 此刻对外可见）
-  → afterCommit: submitVectorize(taskId, tenantId)   ← 提交后才投递（§4.5）
+  → afterCommit: submitPostFlow(taskId, tenantId, snapshot)（不得吞拒；worker 内 apply 快照） ← 提交后才投递（§4.5）
   → approve 返回 {instanceId, publishStatus:"PUBLISHING"}
   ── 异步 ──
   pipeline 线程：resumeVectorize（准入只看 state.status，见 §4.3）
@@ -524,7 +528,7 @@ DELETE /api/document/{id}
 | R7 | 回滚条件与 decision 翻转不匹配导致 409 死锁 | §5.2 回滚条件扩为 `IN (APPROVED, REJECTED)` |
 | R8 | `resumeRetry` 硬编码 approved=true，把拒绝变成通过 | §5.2 改为读原 task decision 后 resume |
 | R9 | 生效阶段失败后 `retryStep` 全流程重放导致状态倒流 + 重复审批单 | §8.3 按 step 分流 + 重放前 publish_status 断言 + §2.4 禁止迁移入口拦截 |
-| R10 | pipeline 线程池队列满，投递被拒（AbortPolicy） | afterCommit 显式补偿：`task APPROVED→PENDING` + `publish_status PUBLISHING→PENDING_APPROVAL`，返回 5xx 由审批人重试（§4.5） |
+| R10 | pipeline 线程池队列满，投递被拒（AbortPolicy） | afterCommit 补偿 **不回滚**：保留 `publish_status=PUBLISHING + state=PENDING_APPROVAL`（天然命中 R14 判据），由启动补偿自动重投后置段，彻底规避「completed 线程 resume 语义未定义」；`approve` 返回 5xx 仅作提示（§4.5） |
 | R13 | pipeline 线程先于 `approve` 事务提交开跑，读到旧发布态或反向覆盖 `PUBLISHED` | 投递延迟到 afterCommit（§4.5）+ `resumeVectorize` 不校验 `publish_status`（§4.3） |
 | R11 | `publish_status` 被入口外的代码改写，权威源退化 | `@TableField(updateStrategy = NEVER)` 从框架层封死 `updateById` 路径（§2.2）+ §11 收窄后的扫描断言。仅靠文本扫描不足以覆盖「实体字段 + `updateById`」这条最自然的误写路径 |
 | R12 | 崩溃窗口：向量已写但 `markPublished` 未执行 | 对账：`SUCCESS + status=2 AND publish_status='PUBLISHING'` → **复用 `markPublished`**（不得裸 SQL，否则漏发 `DocumentEvent(UPDATED)` → 检索缓存不失效）并打 WARN；容忍并发下 `rows==0`（§4.6 约束 2） |
@@ -553,13 +557,13 @@ DELETE /api/document/{id}
   - 删除保护：六态各自的可删/拒删。
 - **web 单测**
   - `DocPublishApplyResultNode`：`true`→置 `PUBLISHING` 并注册 afterCommit 投递 / `false`→`markRejected` / 读不到 approved→fail-closed 拒绝 / 无事务上下文时的投递兜底。
-  - afterCommit 补偿：投递被拒时 `task→PENDING` 且 `publish_status→PENDING_APPROVAL`（R10/R13 回归位）。
+  - afterCommit 补偿（R10/R13 回归位）：投递被拒时 **保持 `task=APPROVED / publish_status=PUBLISHING / state=PENDING_APPROVAL` 不回滚**，并断言该组合命中 R14 判据（启动补偿可自动重投）。
   - `DocPublishApprovalTrigger`：事件处理 + 租户恢复 + 幂等去重 + finally clear。
   - `DocPublishExpiryListener`：EXPIRED 事件 → `markExpired`。
 - **workflow 底座**：既有 21 例保持全绿（不回归）；新增 `reject` 落 reason、`resumeRetry` 复用原 decision、回滚条件覆盖 REJECTED。
 - **静态扫描断言**（守 §2.2 所有权）：
   - 前置条件：`Document.publishStatus` 已标 `@TableField(updateStrategy = FieldStrategy.NEVER)`，使 `updateById(entity)` 无法写该列（覆盖扫描盲区）。断言该注解存在且未被删除。
-  - 扫描范围（当前实测除下列外全仓零命中，测试用于防未来扩散）：Java 侧 `set("publish_status"` / `setPublishStatus` 仅允许出现在 `DocumentPublishServiceImpl`；mapper XML、`@Update`/`@Insert` 注解 SQL、`sql/**` 之外的资源文件不得出现 `publish_status =` 赋值。
+  - 扫描范围（当前实测除下列外，Java 侧无其他 `publish_status` 赋值点，测试用于防未来扩散）：**Java 侧 `set("publish_status"` / `setPublishStatus` 仅允许出现在 `DocumentPublishServiceImpl`**（`publish_status` 作为 DDL 列名出现在 `TenantServiceImpl`、`sql/init.sql`、V5/V6、`k8s/initdb-configmap.yaml` 属正常声明，不在扫描之列）；mapper XML、`@Update`/`@Insert` 注解 SQL、`sql/**` 之外的资源文件不得出现 `publish_status =` 赋值。主防线是 `FieldStrategy.NEVER`，本扫描仅为兜底。
   - 例外机制：如确需新增写入口，必须同时修改本测试并在 §2.2 所有权表登记，不允许在测试内随意加白名单。
 - **集成测试**（Testcontainers 真 PG，仿 `WorkflowInfraIntegrationTest` 手动装配）：上传→待审批→approve→异步可见；驳回→不可见；跨租户不可见；删除保护六态；超时 EXPIRED→可补送→再审批；生效失败→retryStep 分流重放。
 - **Mockito 基建**：新增测试类同样需 `mockito-extensions/org.mockito.plugins.MockMaker`（subclass mock maker，对齐仓库既有约定）。
