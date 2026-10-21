@@ -169,11 +169,27 @@ private String publishStatus;
 >
 > 注 2（D6-a 已拍板）：`EXPIRED` 与 `PENDING_APPROVAL` **同级禁删**，但**可补送审**——可补送即是 S4 死锁的解，不依赖放开删除。代价是要删一份已过期文档须走「补送审 → 驳回 → 删除」，本期接受此约束（保持禁删规则只有一条判据：非 `REJECTED/NONE` 一律禁删）。
 
-### 2.4 禁止的迁移（由 `DocumentPublishService` 入口断言拒绝）
+### 2.4 合法迁移白名单（由 `DocumentPublishService` 入口断言，白名单外一律拒绝）
 
-`PUBLISHED → PENDING_APPROVAL`（已上架不得倒退回待审）、`EXPIRED → PUBLISHING`（必须经重新审批）。违反即抛 `BizException`，避免 §1.1 中 `retryStep` 全流程重放导致的状态倒流。
+入口断言的实现形式必须是**白名单**（列出允许的目标态），而不是「枚举禁止项后放行其余」——后者会把未来新增的态默认放行。`markXxx(documentId, tenantId)` 读当前 `publish_status` 后按下表判定，白名单外抛 `BizException`：
 
-> 例外：`PUBLISHING → PENDING_APPROVAL` **在本设计中已禁止**——§4.5 的 R10 afterCommit 投递失败补偿改为「不回滚」（保留 `PUBLISHING+PENDING_APPROVAL` 交由 §4.6 R14 启动补偿重投），因此不存在任何合法的 `PUBLISHING → PENDING_APPROVAL` 迁移路径。该迁移一旦出现即为状态倒流，入口断言拒绝。
+| 写入方法 | 允许的「当前态 → 目标态」 | 说明 |
+|---|---|---|
+| `markPendingApproval` | `NONE → PENDING_APPROVAL`、`REJECTED → PENDING_APPROVAL`、`EXPIRED → PENDING_APPROVAL` | 即送审白名单（D11）；`PENDING_APPROVAL → PENDING_APPROVAL` 幂等放行（自动触发与手动补送可能并发） |
+| `markPublishing` | `PENDING_APPROVAL → PUBLISHING` | 唯一来源是 `applyResult`（§4.4） |
+| `markPublished` | `PUBLISHING → PUBLISHED`、`NONE → PUBLISHED` | 前者是审批路径；后者是免审模式管道末端（§4.2，此时发布态一直是 `NONE`） |
+| `markRejected` | `PENDING_APPROVAL → REJECTED`、`PUBLISHING → REJECTED` | 后者覆盖「已通过但后置段前被驳回」的极少数时序 |
+| `markExpired` | `PENDING_APPROVAL → EXPIRED` | 超时只可能发生在待审期 |
+
+**明确禁止的迁移（三条回归断言）**：
+
+1. `PUBLISHED → PENDING_APPROVAL` —— 已上架不得倒退回待审；
+2. `EXPIRED → PUBLISHING` —— 超时文档必须经重新审批，不能直接生效；
+3. `PUBLISHING → PENDING_APPROVAL` —— §4.5 的 R10 afterCommit 投递失败补偿已改为**不回滚**（保留 `PUBLISHING+PENDING_APPROVAL` 交由 §4.6 R14 启动补偿重投），故不存在任何合法产生该迁移的路径，一旦出现即为状态倒流。
+
+违反即抛 `BizException`，避免 §1.1 中 `retryStep` 全流程重放导致的状态倒流。
+
+> 幂等与断言的边界：`markPublished` 的对账重入（§4.6 约束 2，R12）在并发下可能读到「当前态已是 `PUBLISHED`」，此时应**容忍为成功**（`rows==0` 即视为已被他人修好），不得当作非法迁移抛错。断言只拒「倒流」，不拒「已到位」。
 
 ### 2.5 `PipelineStatus` 加状态
 
@@ -270,7 +286,7 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
   - `markPendingApproval` → 由管道前置段负责（§4.2 步骤 1）；手动补送审路径由入口负责。
 - `DocPublishGateNode` 保留（interruptBefore 挂起点，无业务动作）。
 - `DocPublishApplyResultNode` 决策（fail-closed）改为**只做决策分派，不做耗时工作**：
-  - `approved=true` → 先 `publishService.markPublishing(documentId, tenantId)`，再 `documentPipelineService.submitVectorize(taskId, tenantId)`（**异步投递**，立即返回）。
+  - `approved=true` → 先 `publishService.markPublishing(documentId, tenantId)`，再 `documentPipelineService.submitVectorize(taskId, tenantId)`。该服务方法**自身不投递**，只注册 `TransactionSynchronization.afterCommit`，由 afterCommit 调 `AsyncDocumentPipelineExecutor.submitPostFlow(taskId, tenantId, snapshot)`（分层与时机见 §4.5；在事务内直接投递会引入 §4.5 所述的反向覆盖竞态）。**立即返回，不同步跑向量化**。
   - **`PUBLISHING` 的写入方就是这里**（`applyResult`，处于 `approve` 的事务内）。顺序不能反：先置 `PUBLISHING` 再投递，才能保证「投递成功 ⇒ 发布态已标记」。
   - `approved=false`（含 state 读不到 `approved`，fail-closed）→ `publishService.markRejected(documentId, tenantId)`。
   - 投递被拒（pipeline 线程池队列满，`AsyncDocumentPipelineExecutor:41` AbortPolicy）→ 走 §4.5 的 **afterCommit 补偿路径（不回滚）**，`approve` 返回 5xx 仅作提示。
@@ -311,7 +327,7 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
 - **非终态扫描**：由枚举驱动（遍历 `PipelineStatus` 非终态集合，**含 `PENDING_APPROVAL`**，据其 `publish_status` 决定「不动」或「重投」）。
 - **终态对账扫描**：额外覆盖 `SUCCESS`/`FAILED` 与 `publish_status` 的组合（R12 / §4.6 末两行），这类组合不在非终态集合内，须单独一条查询。
 
-**两条实施约束**：
+**三条实施约束**：
 
 1. **扫描只在启动时执行，不得改为周期任务**。`publish_status=PUBLISHING + state=PENDING_APPROVAL` 在正常运行时是合法瞬态（事务已提交、pipeline 尚未抢跑）。补偿器是 `ApplicationRunner`（`DocumentPipelineCompensation:39`），启动期无在途事务，判定无假阳性；若将来改周期扫描，必须加 `state.update_time < now() - N 分钟` 时间护栏。
 2. **对账/修复必须幂等**。R12 与 R14 均走条件更新（`WHERE publish_status='PUBLISHING'`）收敛并发；R12 复用 `markPublished` 时须容忍 `rows==0`（`DocumentPublishServiceImpl:71-73` 会抛 `notFound`），把「已被其他线程修好」当作成功而非报错。
@@ -384,10 +400,13 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
 
 ### 6.2 前端状态列（D7）
 
-- 文档列表 VO 增加 `publishStatus`（透传 `rag_document.publish_status`）。
-- `templates/index.html` 新增「发布状态」列，**六态全覆盖 + 未知值兜底**：
+**实码现状（决定改法）**：不存在文档列表 VO——`DocumentController:76-84` 直接返回 `R<List<Document>>`（组装在 `DocumentParseServiceImpl:153-160`），而 `Document` 实体**已有 `publishStatus` 字段**（`Document.java:24`）。因此**后端零改动**即可透传发布态，本项是纯前端改造，不要去新建 VO。
+
+- `documents.html`（表格页，表头 `:28-45`，`status` 列在 `:33-39`）：新增「发布状态」列，渲染 `publishStatus`。
+- `templates/index.html`（文档区是侧栏卡片而非表格，渲染 `:432-449`，`status` 文案在 `:444-446`）：卡片补一行发布态。
+- 两处**六态全覆盖 + 未知值兜底**：
   `NONE→未发布 / PENDING_APPROVAL→待审批 / PUBLISHING→生效中 / PUBLISHED→已上架 / REJECTED→已拒绝 / EXPIRED→已过期`；未知值渲染原值，不得留空。
-- ETL 进度 `status` 与发布态 `publishStatus` 两列并存，互不覆盖。
+- ETL 进度 `status`（现有 `已完成/处理中` 文案）与发布态 `publishStatus` 两列并存，互不覆盖。
 
 ### 6.3 超时联动 EXPIRED（D6 / D6-a / D12）
 
@@ -409,8 +428,8 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
 |---|---|---|---|
 | 1 | `TenantServiceImpl.buildWorkflowTableSql:335`（新租户建表） | 新建租户 | `workflow_approval_task` 增 `decision_reason VARCHAR(512) NULL`、`document_id BIGINT NULL` + 部分唯一索引；核对 `rag_document.publish_status`（`:196` 已有） |
 | 2 | **`SchemaMigrationConfig` 新增 `migrateWorkflowTables()`**（存量租户，实际生效路径） | 存量租户 | ① 兜底建 `workflow_instance` / `workflow_approval_task`（**当前完全没有**，存量租户点审批即 `relation does not exist`）；② `ADD COLUMN IF NOT EXISTS` 补两列；③ 建部分唯一索引。沿用既有 `forAllTenantSchemas` + schema 名白名单 + `isOwnerPrivilegeError` 降级为 warn 的模式 |
-| 3 | `sql/init.sql`（全新库 public 模板） | public 模板 | 同 1 |
-| 4 | `k8s/initdb-configmap.yaml`（与 init.sql 同源） | public 模板 | 同 3；并补 `rag_document.publish_status`（`:139` 当前缺，属同源纪律修复） |
+| 3 | `sql/init.sql`（全新库 public 模板） | public 模板 | **注意：`init.sql` 当前完全没有 `workflow_instance` / `workflow_approval_task`（核查命中 0），不是「加列」而是「建表」**。列需直接包含 `decision_reason VARCHAR(512) NULL`、`document_id BIGINT NULL` + 部分唯一索引；核对 `rag_document.publish_status`（`:96` 已有） |
+| 4 | `k8s/initdb-configmap.yaml`（与 init.sql 同源） | public 模板 | 同 3（同样需整表新建 workflow 两表）；并补 `rag_document.publish_status`（`:139-152` 建表段当前缺该列，属同源纪律修复） |
 | 5 | `sql/migrations/V6__document_approval_readability.sql` | 存量库（DBA 手动） | 仿 V5 的 `DO ... FOR schema_record IN ... LIKE 'tenant_%' LOOP EXECUTE format(...) END LOOP` + `ADD COLUMN IF NOT EXISTS` 幂等 + 手动验证查询注释。**文档需注明：本脚本不自动执行，自动路径见 #2** |
 
 **V6 额外承担一次性回填（D8）**：
