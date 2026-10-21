@@ -2104,3 +2104,12 @@ Task 18 (契约)   Task 19 (验收)                            [收尾]
 **Task 17 计划路径修正**：前端实码在 `company-rag-web/src/main/resources/templates/`（Thymeleaf 目录，非 `static/`），列表用 Element Plus `<el-table-column>` 而非手写 `<th>/<td>`，故 Step 2 的「表头/表体同步加列」在实码中表现为新增一个 `el-table-column`，不存在整表错位风险。前端无自动化测试基设，验证为 `grep -c publishStatus`（documents.html=6 / index.html=3）+ `node vm.Script` 内联脚本语法校验通过。
 
 **遗留清理项**：`company-rag-common/.../event/DocumentReadyForApprovalEvent.java` 为改名后残留的旧类，全仓零引用、不影响编译，需人工删除。
+
+### 补交记录（验收后追加）
+
+| commit | 内容 | 为什么必须补 |
+|---|---|---|
+| `7a4b4c6` | `sql/migrations/V5__document_publish_approval.sql` 纳入版本控制，头部注释由 4 态补齐为六态 | V5 是 `publish_status` 列的 DDL，此前一直是未跟踪状态；漏交会让新环境只有 V6 兜底、缺显式迁移记录 |
+| `67efc9c` | 根 `pom.xml` + `company-rag-web/pom.xml` 补 `company-rag-workflow` 依赖；`CompanyRagApplication` 的 `@MapperScan` 由 `com.company.rag.workflow.mapper` 改为 `com.company.rag.workflow.domain.repository`；workflow README 补业务接入参考 | **HEAD 原本编译不过**：web 模块源码 import 了 `com.company.rag.workflow.*`，但没有任何 pom 声明该依赖，此前一直被本地仓库旧 snapshot 掩盖；`mapper` 包根本不存在，漏扫会导致审批 Mapper 无 Bean、启动即失败 |
+
+补交后复跑 `mvn -o -DskipTests compile` 仍为 BUILD SUCCESS。README 的图结构描述按实码写为 `approvalGate → applyResult`（Task 10 已把入口校验移出图内），不再写 `submit` 节点。
