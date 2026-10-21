@@ -155,6 +155,25 @@ public class WorkflowApprovalService {
         return mapper.selectList(w);
     }
 
+    /**
+     * 审批历史查询。tenantId 一律取当前租户（不接受入参），防越权读他租户审批记录。
+     * size 钳制到 [1,100]、page 下限 1，避免 size=0 或超大 OFFSET 拖库。
+     */
+    public PageResult listHistory(String status, Long documentId, int page, int size) {
+        Long tenantId = requireTenant();
+        int safeSize = Math.min(Math.max(size, 1), 100);
+        int safePage = Math.max(page, 1);
+        long total = mapper.countHistory(tenantId, status, documentId);
+        List<WorkflowApprovalTask> items = total == 0
+                ? List.of()
+                : mapper.selectHistoryPage(tenantId, status, documentId, safeSize, (safePage - 1) * safeSize);
+        return new PageResult(items, total, safePage, safeSize);
+    }
+
+    /** 分页结果（铁律 R4：统一经 R&lt;T&gt; 返回；不复用 MP 的 IPage，避免引入未启用的分页插件语义） */
+    public record PageResult(List<WorkflowApprovalTask> items, long total, int page, int size) {
+    }
+
     // ---- 安全收敛（遗留①租户收敛 + 遗留②角色鉴权） ----
 
     /** 取当前租户；无上下文 fail-fast（审批链路不允许匿名）。 */
