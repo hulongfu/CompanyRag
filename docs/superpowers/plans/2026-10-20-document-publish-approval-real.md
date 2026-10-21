@@ -2098,6 +2098,7 @@ Task 18 (契约)   Task 19 (验收)                            [收尾]
 | `mvn -o -pl company-rag-common -Dtest='WorkflowDdlTest'` | Tests run 6，全绿 |
 
 > `company-rag-web` 必须带 `-am`：不带时会取本地仓库旧 snapshot，表现为跨模块「找不到符号」。
+> `-am` 会连带在 `company-rag-common` 等上游模块跑 surefire，因无同名用例直接失败，需再加 `-Dsurefire.failIfNoSpecifiedTests=false`。
 
 **Task 19 Step 4 手工端到端：未执行。** 原因：本机 8080 端口被另一进程占用（`GET /` 返回 `Spring is here!`，`/api/document/list`、`/api/rag/search`、`/documents` 全 404），CompanyRag 应用并未在该端口运行，无法在不干扰用户既有进程的前提下起 `PUBLISH_APPROVAL_ENABLED=true` 的实例。上表 10 步端到端待应用可用时由人工执行，**不得**以单测/编译通过替代。
 
