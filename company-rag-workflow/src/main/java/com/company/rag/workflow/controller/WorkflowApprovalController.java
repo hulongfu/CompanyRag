@@ -46,8 +46,13 @@ public class WorkflowApprovalController {
         return approvalService.reject(id, reason);
     }
 
+    /**
+     * resume 失败重试。decision 默认 false 是 fail-closed：
+     * 宁可让审批人多点一次「通过」，也绝不因重试把拒绝翻成通过。
+     */
     @PostMapping("/{id}/resume-retry")
-    public WorkflowApprovalService.ApproveResult resumeRetry(@PathVariable Long id) {
-        return approvalService.resumeRetry(id);
+    public WorkflowApprovalService.ApproveResult resumeRetry(@PathVariable Long id,
+                                                            @RequestParam(defaultValue = "false") boolean decision) {
+        return approvalService.resumeRetry(id, decision);
     }
 }

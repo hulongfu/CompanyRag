@@ -83,7 +83,8 @@ public class WorkflowInstanceService {
             if (out instanceof InterruptionMetadata im) {
                 String node = resolveInterruptedNode(im);  // 见下方，依据 Task5 探针 Q5
                 updateInstance(instanceId, "INTERRUPTED", node, node);
-                Long taskId = approvalService.createTask(instanceId, node, registry.approverRoleOf(graphId, node), im, tenantId);
+                Long taskId = approvalService.createTask(instanceId, node, registry.approverRoleOf(graphId, node),
+                        im, tenantId, asLong(init.get("documentId")));
                 return WorkflowResult.interrupted(instanceId, node, taskId);
             }
             updateInstance(instanceId, "COMPLETED", null, null);
@@ -115,7 +116,8 @@ public class WorkflowInstanceService {
                 String node = resolveInterruptedNode(im);
                 updateInstance(instanceId, "INTERRUPTED", node, node);
                 Long taskId = approvalService.createTask(inst.getId(), node,
-                        registry.approverRoleOf(inst.getGraphId(), node), im, tenantId);
+                        registry.approverRoleOf(inst.getGraphId(), node), im, tenantId,
+                        asLong(updates.get("documentId")));
                 return WorkflowResult.interrupted(instanceId, node, taskId);
             }
             updateInstance(instanceId, "COMPLETED", null, null);
@@ -167,5 +169,25 @@ public class WorkflowInstanceService {
         u.setInterruptedAt(interruptedAt);
         u.setUpdatedAt(LocalDateTime.now());
         instanceMapper.updateById(u);
+    }
+
+    /**
+     * 宽松取 Long（Number/String 两路）。
+     *
+     * <p>绝不抛异常：状态里的业务字段解析失败不能让整个流程 start/resume 失败，
+     * 解析不出即视为「无关联文档」返回 null。</p>
+     */
+    private static Long asLong(Object value) {
+        if (value instanceof Number n) {
+            return n.longValue();
+        }
+        if (value instanceof String s && !s.isBlank()) {
+            try {
+                return Long.parseLong(s.trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 }

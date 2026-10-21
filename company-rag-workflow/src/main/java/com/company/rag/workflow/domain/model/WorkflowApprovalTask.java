@@ -21,6 +21,10 @@ public class WorkflowApprovalTask {
     /** PENDING / APPROVED / REJECTED / EXPIRED */
     private String status;
     private String payloadJson;
+    /** 审批理由（拒绝时必填，供历史审计） */
+    private String decisionReason;
+    /** 关联业务文档 ID（发布审批场景由图状态透传；通用流程可空） */
+    private Long documentId;
     private LocalDateTime decidedAt;
     private LocalDateTime createdAt;
 }

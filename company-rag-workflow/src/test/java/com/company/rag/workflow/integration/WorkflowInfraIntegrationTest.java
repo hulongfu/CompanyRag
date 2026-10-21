@@ -81,7 +81,8 @@ class WorkflowInfraIntegrationTest {
                         + "created_by VARCHAR(64), created_at TIMESTAMP DEFAULT now(), updated_at TIMESTAMP DEFAULT now())");
                 st.execute("CREATE TABLE IF NOT EXISTS " + schema + ".workflow_approval_task ("
                         + "id BIGSERIAL PRIMARY KEY, tenant_id BIGINT, instance_id BIGINT, node_id VARCHAR(128), "
-                        + "approver_role VARCHAR(64), status VARCHAR(32), payload_json TEXT, decided_at TIMESTAMP, "
+                        + "approver_role VARCHAR(64), status VARCHAR(32), payload_json TEXT, "
+                        + "decision_reason VARCHAR(512), document_id BIGINT, decided_at TIMESTAMP, "
                         + "created_at TIMESTAMP DEFAULT now())");
             }
         }
@@ -255,7 +256,7 @@ class WorkflowInfraIntegrationTest {
                     "resume 失败后实例应保持 INTERRUPTED");
 
             approvalService.setInstanceService(instanceService); // 恢复真实 service 重试
-            WorkflowApprovalService.ApproveResult ar = approvalService.resumeRetry(taskId);
+            WorkflowApprovalService.ApproveResult ar = approvalService.resumeRetry(taskId, true);
             assertTrue(ar.ok, "resumeRetry 应成功完成");
         } finally {
             approvalService.setInstanceService(instanceService);

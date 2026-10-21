@@ -2,6 +2,7 @@ package com.company.rag.workflow.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.company.rag.common.exception.BizException;
 import com.company.rag.common.security.UserContext;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
@@ -42,13 +43,27 @@ public class WorkflowApprovalService {
 
     public Long createTask(Long instanceId, String nodeId, String role,
                            com.alibaba.cloud.ai.graph.action.InterruptionMetadata im, Long tenantId) {
+        return createTask(instanceId, nodeId, role, im, tenantId, null);
+    }
+
+    /**
+     * 创建审批单。
+     *
+     * @param documentId 关联业务文档 ID（发布审批场景由图状态透传，通用流程传 null）
+     */
+    public Long createTask(Long instanceId, String nodeId, String role,
+                           com.alibaba.cloud.ai.graph.action.InterruptionMetadata im, Long tenantId,
+                           Long documentId) {
         WorkflowApprovalTask t = new WorkflowApprovalTask();
         t.setTenantId(tenantId);
         t.setInstanceId(instanceId);
         t.setNodeId(nodeId);
         t.setApproverRole(role);
         t.setStatus("PENDING");
-        t.setPayloadJson(im != null ? im.toString() : null);
+        t.setDocumentId(documentId);
+        // payload 只放结构化业务字段：原实现裸存 im.toString()，前端列表无法渲染
+        t.setPayloadJson(documentId != null ? "{\"documentId\":" + documentId + "}"
+                : (im != null ? im.toString() : null));
         t.setCreatedAt(LocalDateTime.now());
         mapper.insert(t);
         return t.getId();
@@ -68,7 +83,7 @@ public class WorkflowApprovalService {
         WorkflowApprovalTask t = mapper.selectById(taskId);
         assertOwned(t, tenantId);            // 归属校验（越权/不存在 → 409）
         assertCanApprove(t);                 // 角色校验（不匹配 → 403）
-        int n = atomicFlipToApproved(taskId, tenantId);   // PENDING->APPROVED（带租户条件），影响行数判定并发
+        int n = atomicFlipDecision(taskId, tenantId, decision, null);   // PENDING->APPROVED/REJECTED（带租户条件），影响行数判定并发
         if (n == 0) {
             throw new ConflictException("task not pending (concurrent or already decided): " + taskId);
         }
@@ -76,19 +91,44 @@ public class WorkflowApprovalService {
             instanceService.resume(t.getInstanceId(), Map.of("approved", decision));
             return ApproveResult.ok(t.getInstanceId());
         } catch (Exception e) {
-            atomicRollbackToPending(taskId, tenantId);    // 补偿：APPROVED->PENDING
+            atomicRollbackToPending(taskId, tenantId);    // 补偿：APPROVED/REJECTED->PENDING
             throw new ResumeFailedException("resume failed, task rolled back to PENDING for retry", e);
         }
     }
 
-    /** 拒绝：复用两段式；decision=false */
+    /**
+     * 拒绝：独立实现（原实现自调用 approve，既绕过 @Transactional 代理又丢弃 reason）。
+     * 事务边界与 approve 完全一致：翻转 → resume(false) → 失败则回滚 PENDING。
+     */
+    @Transactional
     public ApproveResult reject(Long taskId, String reason) {
-        return approve(taskId, false);
+        Long tenantId = requireTenant();
+        WorkflowApprovalTask t = mapper.selectById(taskId);
+        assertOwned(t, tenantId);
+        assertCanApprove(t);
+        if (reason == null || reason.isBlank()) {
+            throw new BizException("拒绝必须填写理由");
+        }
+        if (atomicFlipDecision(taskId, tenantId, false, reason) == 0) {
+            throw new ConflictException("task not pending (concurrent or already decided): " + taskId);
+        }
+        try {
+            instanceService.resume(t.getInstanceId(), Map.of("approved", false));
+            return ApproveResult.ok(t.getInstanceId());
+        } catch (Exception e) {
+            atomicRollbackToPending(taskId, tenantId);
+            throw new ResumeFailedException("resume failed, task rolled back to PENDING for retry", e);
+        }
     }
 
-    /** resume 失败后的显式重试入口（等价再次 approve，因已回 PENDING）。同样执行租户收敛 + 角色鉴权。 */
+    /**
+     * resume 失败后的显式重试：判决必须由调用方显式传入，默认拒绝（Controller 侧 defaultValue=false）。
+     *
+     * <p>原实现硬编码 approved=true。task 回滚后 status 已回到 PENDING、原始判决不可从 status 推断，
+     * 故不能猜；回滚条件含 REJECTED 后若仍固定 true，「拒绝→失败→回滚→重试」会把拒绝翻成通过（权限级缺陷）。</p>
+     */
     @Transactional
-    public ApproveResult resumeRetry(Long taskId) {
+    public ApproveResult resumeRetry(Long taskId, boolean decision) {
         Long tenantId = requireTenant();
         WorkflowApprovalTask t = mapper.selectById(taskId);
         assertOwned(t, tenantId);
@@ -97,7 +137,7 @@ public class WorkflowApprovalService {
             throw new ConflictException("task not in PENDING, cannot retry: " + taskId);
         }
         try {
-            instanceService.resume(t.getInstanceId(), Map.of("approved", true));
+            instanceService.resume(t.getInstanceId(), Map.of("approved", decision));
             return ApproveResult.ok(t.getInstanceId());
         } catch (Exception e) {
             throw new ResumeFailedException("resume retry failed", e);
@@ -152,24 +192,37 @@ public class WorkflowApprovalService {
         }
     }
 
-    /** 原子条件更新 PENDING->APPROVED（遗留①：带 tenantId 收敛）；返回影响行数 */
-    int atomicFlipToApproved(Long taskId, Long tenantId) {
+    /**
+     * 原子条件更新 PENDING → APPROVED/REJECTED（按 decision 落态）。
+     *
+     * <p>原实现 atomicFlipToApproved 无条件置 APPROVED，导致拒绝也记成 APPROVED、审批记录不可读。
+     * 保留 tenantId 收敛条件（遗留①纵深防御）。</p>
+     *
+     * @return 影响行数（0 表示非 PENDING 或越权）
+     */
+    int atomicFlipDecision(Long taskId, Long tenantId, boolean decision, String reason) {
         LambdaUpdateWrapper<WorkflowApprovalTask> w = new LambdaUpdateWrapper<WorkflowApprovalTask>()
                 .eq(WorkflowApprovalTask::getId, taskId)
                 .eq(WorkflowApprovalTask::getTenantId, tenantId)
-                .eq(WorkflowApprovalTask::getStatus, "PENDING");
+                .eq(WorkflowApprovalTask::getStatus, "PENDING")
+                // 必须显式写（含 null）：实体更新会忽略 null 字段，导致「拒绝失败回滚后改判通过」
+                // 仍残留上一次的拒绝理由，污染审计可读性
+                .set(WorkflowApprovalTask::getDecisionReason, reason);
         WorkflowApprovalTask u = new WorkflowApprovalTask();
-        u.setStatus("APPROVED");
+        u.setStatus(decision ? "APPROVED" : "REJECTED");
         u.setDecidedAt(LocalDateTime.now());
         return mapper.update(u, w);
     }
 
-    /** 补偿回滚 APPROVED->PENDING（遗留①：带 tenantId 收敛） */
+    /**
+     * 补偿回滚 → PENDING。条件必须覆盖 APPROVED 与 REJECTED：
+     * 否则「拒绝后 resume 失败」永远回滚不到 PENDING，该单 409 死锁。
+     */
     int atomicRollbackToPending(Long taskId, Long tenantId) {
         LambdaUpdateWrapper<WorkflowApprovalTask> w = new LambdaUpdateWrapper<WorkflowApprovalTask>()
                 .eq(WorkflowApprovalTask::getId, taskId)
                 .eq(WorkflowApprovalTask::getTenantId, tenantId)
-                .eq(WorkflowApprovalTask::getStatus, "APPROVED");
+                .in(WorkflowApprovalTask::getStatus, "APPROVED", "REJECTED");
         WorkflowApprovalTask u = new WorkflowApprovalTask();
         u.setStatus("PENDING");
         return mapper.update(u, w);

@@ -136,7 +136,7 @@ class WorkflowApprovalServiceTest {
         assertEquals("PENDING", cap.getAllValues().get(1).getStatus());
     }
 
-    /** reject 复用两段式：decision=false，路径与 approve 一致 */
+    /** reject 独立实现：decision=false，路径与 approve 一致（不再自调用 approve） */
     @Test
     void reject_reuses_approve_path() {
         WorkflowApprovalTaskMapper mapper = mock(WorkflowApprovalTaskMapper.class);
@@ -256,11 +256,11 @@ class WorkflowApprovalServiceTest {
         when(instance.resume(100L, Map.of("approved", true))).thenReturn(WorkflowResult.completed(100L, "ok"));
 
         WorkflowApprovalService svc = newService(mapper, instance);
-        var r = svc.resumeRetry(1L);
+        var r = svc.resumeRetry(1L, true);
         assertTrue(r.ok);
 
         // 角色不符时同样 403
         authAs("viewer");
-        assertThrows(WorkflowApprovalService.ForbiddenException.class, () -> svc.resumeRetry(1L));
+        assertThrows(WorkflowApprovalService.ForbiddenException.class, () -> svc.resumeRetry(1L, true));
     }
 }
