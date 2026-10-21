@@ -20,4 +20,12 @@ public interface WorkflowApprovalTaskMapper extends BaseMapper<WorkflowApprovalT
             + "WHERE tenant_id = #{tenantId} AND status = 'PENDING' AND created_at < #{threshold}")
     List<WorkflowApprovalTask> selectExpiredPending(@Param("tenantId") Long tenantId,
                                                     @Param("threshold") LocalDateTime threshold);
+
+    /**
+     * 在途 PENDING 单计数（§4.7 送审幂等去重）。
+     * 表名不带 schema 前缀：search_path 由 TenantSchemaInterceptor 注入。
+     */
+    @Select("SELECT COUNT(*) FROM workflow_approval_task "
+            + "WHERE document_id = #{documentId} AND status = 'PENDING'")
+    Long countInFlightByDocumentId(@Param("documentId") Long documentId);
 }
