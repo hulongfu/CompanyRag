@@ -1,9 +1,9 @@
 package com.company.rag.document.pipeline;
 
-import com.company.rag.document.entity.Document;
-import com.company.rag.document.mapper.DocumentMapper;
+import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -12,25 +12,30 @@ import org.springframework.boot.ApplicationRunner;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
+import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 /**
  * 崩溃补偿（系统启动时执行）。
  *
  * <p>扫描所有 {@code tenant_%} schema 中 document_pipeline_state 的非终态记录
- * （PENDING/PARSING/CHUNKING/RAG_INGEST/VECTORIZING），重建 {@link PipelineTask}
- * 后重新执行，从记录的 step 续跑。</p>
+ * （由 {@link PipelineStatus#isTerminal()} 枚举驱动拼出，含 PENDING_APPROVAL），
+ * 联表 rag_document 取 publish_status 后按设计 §4.6 分流处置。</p>
  *
  * <p>要点：</p>
  * <ul>
- *   <li>补偿线程同样恢复租户上下文（snapshot.of → apply → clear），避免补偿写错 schema。</li>
- *   <li>fileRef 取 rag_document.file_path（上传落盘时的临时文件路径）；文件已被清理的任务会在解析步骤失败置 FAILED。</li>
- *   <li>用本地固定线程池限制并发，避免启动时大量补偿任务同时压入线程池。</li>
+ *   <li><b>必须是 ApplicationRunner，不得改 {@code @Scheduled}</b>：
+ *       {@code PUBLISHING + PENDING_APPROVAL}（state 侧）是审批通过后、后置段跑完前的
+ *       合法运行时速态，周期扫描会把它误判为悬空。将来若改周期任务，必须加
+ *       {@code state.update_time < now() - N 分钟} 护栏。</li>
+ *   <li>所有写操作走条件更新（{@code reconcilePublished} 内部 CAS），容忍并发。</li>
+ *   <li>联表缺 rag_document 行时 publish_status 为 null，按 {@code NONE} 兜底。</li>
+ *   <li>用本地固定线程池限制并发，等待全部结束后返回（run() 同步语义）。</li>
  * </ul>
  */
 @Slf4j
@@ -39,11 +44,20 @@ import java.util.concurrent.TimeUnit;
 public class DocumentPipelineCompensation implements ApplicationRunner {
 
     private final JdbcTemplate jdbcTemplate;
-    private final DocumentMapper documentMapper;
     private final DocumentPipelineProcessor processor;
+    /** R12 对账入口（内部发 DocumentEvent(UPDATED) 做缓存失效） */
+    private final DocumentPublishService publishService;
+    /** R14 后置段重投入口。补偿类是 ApplicationRunner，启动时全部单例已就绪，无构造环风险 */
+    private final DocumentPipelineService pipelineService;
+    private final MeterRegistry meterRegistry;
 
     @Value("${document.pipeline.compensate-concurrency:2}")
     private int concurrency;
+
+    /** 补偿扫描行：state 与 rag_document 联表结果，dispatch 的唯一输入。 */
+    record CompensationRow(UUID taskId, Long documentId, Long tenantId, String schema,
+                           String status, String step, String filePath, String publishStatus) {
+    }
 
     @Override
     public void run(ApplicationArguments args) {
@@ -59,12 +73,12 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                 log.info("跳过崩溃补偿 schema={}：无 document_pipeline_state 表", schema);
                 continue;
             }
-            List<PipelineTask> tasks = collectNonTerminalTasks(schema);
-            total += tasks.size();
-            executeWithConcurrency(tasks);
+            List<CompensationRow> rows = collectRows(schema);
+            total += rows.size();
+            executeWithConcurrency(rows);
         }
 
-        log.info("文档管道崩溃补偿完成 | schemas={} | tasks={} | costMs={}",
+        log.info("文档管道崩溃补偿完成 | schemas={} | rows={} | costMs={}",
                 schemas.size(), total, System.currentTimeMillis() - started);
     }
 
@@ -74,6 +88,7 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                         "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'tenant\\_%'",
                         (rs, i) -> rs.getString(1))
                 .stream()
+                // schema 名白名单校验后才允许拼进 SQL（防注入）
                 .filter(s -> s != null && s.startsWith("tenant_"))
                 .toList();
     }
@@ -88,61 +103,148 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
         return count != null && count > 0;
     }
 
-    private List<PipelineTask> collectNonTerminalTasks(String schema) {
-        String table = schema + ".document_pipeline_state";
-        String sql = "SELECT task_id, document_id, tenant_id FROM " + table
-                + " WHERE status NOT IN ('SUCCESS','FAILED')";
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql);
-
-        return rows.stream().map(row -> {
-            UUID taskId = (UUID) row.get("task_id");
-            Long documentId = ((Number) row.get("document_id")).longValue();
-            Long tenantId = ((Number) row.get("tenant_id")).longValue();
-
-            String fileRef = null;
-            // 读取 rag_document 的 file_path 作为临时文件引用（需先恢复到该租户 schema）
-            TenantContextSnapshot snapshot = TenantContextSnapshot.of(tenantId, schema);
-            snapshot.apply();
-            try {
-                Document doc = documentMapper.selectById(documentId);
-                if (doc != null) {
-                    fileRef = doc.getFilePath();
-                }
-            } finally {
-                TenantContext.clear();
-            }
-
-            return PipelineTask.builder()
-                    .taskId(taskId)
-                    .documentId(documentId)
-                    .tenantId(tenantId)
-                    .expectedSchema(schema)
-                    .fileRef(fileRef)
-                    .tenantSnapshot(snapshot)
-                    .build();
-        }).toList();
+    /** 非终态集合由枚举驱动拼出，避免 SQL 字符串与 PipelineStatus 漂移（S2'）。 */
+    static String nonTerminalInList() {
+        return Arrays.stream(PipelineStatus.values())
+                .filter(s -> !s.isTerminal())
+                .map(s -> "'" + s.name() + "'")
+                .collect(Collectors.joining(","));
     }
 
-    /**
-     * 以固定并发上限执行补偿任务，等待全部结束后返回（run() 同步语义，避免启动初始化时后台任务与补偿并发）。
-     */
-    private void executeWithConcurrency(List<PipelineTask> tasks) {
-        if (tasks.isEmpty()) {
+    private List<CompensationRow> collectRows(String schema) {
+        // 联表 rag_document 取 publish_status：§4.6 的所有分流分支都依赖它，不联表则分流无法实现。
+        // 联表同时带出 file_path，消掉原先逐行 selectById 的 N+1 查询。
+        // UNION ALL 显式带出两类终态对账行（R12 的 SUCCESS+status=2+PUBLISHING、FAILED+PUBLISHING 告警行），
+        // 因为终态不在非终态集合内（§4.6「扫描分两类」）。
+        String nonTerminal = nonTerminalInList();
+        String sql = "SELECT s.task_id, s.document_id, s.tenant_id, s.status, s.step, "
+                + "       d.file_path, d.publish_status, d.status AS doc_status "
+                + "FROM " + schema + ".document_pipeline_state s "
+                + "LEFT JOIN " + schema + ".rag_document d ON d.id = s.document_id "
+                + "WHERE s.status IN (" + nonTerminal + ") "
+                + "UNION ALL "
+                + "SELECT s.task_id, s.document_id, s.tenant_id, s.status, s.step, "
+                + "       d.file_path, d.publish_status, d.status AS doc_status "
+                + "FROM " + schema + ".document_pipeline_state s "
+                + "JOIN " + schema + ".rag_document d ON d.id = s.document_id "
+                + "WHERE s.status = 'SUCCESS' AND d.status = 2 AND d.publish_status = 'PUBLISHING' "
+                + "UNION ALL "
+                + "SELECT s.task_id, s.document_id, s.tenant_id, s.status, s.step, "
+                + "       d.file_path, d.publish_status, d.status AS doc_status "
+                + "FROM " + schema + ".document_pipeline_state s "
+                + "JOIN " + schema + ".rag_document d ON d.id = s.document_id "
+                + "WHERE s.status = 'FAILED' AND d.publish_status = 'PUBLISHING'";
+        return jdbcTemplate.query(sql, (rs, i) -> new CompensationRow(
+                (UUID) rs.getObject("task_id"),
+                rs.getLong("document_id"),
+                rs.getLong("tenant_id"),
+                schema,
+                rs.getString("status"),
+                rs.getString("step"),
+                rs.getString("file_path"),
+                rs.getString("publish_status")));
+    }
+
+    /** 以固定并发上限执行补偿行，等待全部结束后返回（run() 同步语义，避免启动初始化时后台任务与补偿并发）。 */
+    private void executeWithConcurrency(List<CompensationRow> rows) {
+        if (rows.isEmpty()) {
             return;
         }
-        int threads = Math.max(1, Math.min(concurrency, tasks.size()));
+        int threads = Math.max(1, Math.min(concurrency, rows.size()));
         ExecutorService pool = Executors.newFixedThreadPool(threads);
-        for (PipelineTask task : tasks) {
-            pool.submit(() -> processor.processTask(task));
+        for (CompensationRow row : rows) {
+            pool.submit(() -> dispatch(row));
         }
         pool.shutdown();
         try {
             if (!pool.awaitTermination(10, TimeUnit.MINUTES)) {
-                log.warn("补偿任务未在限期内完成 | tasks={}", tasks.size());
+                log.warn("补偿任务未在限期内完成 | rows={}", rows.size());
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.warn("补偿执行被中断", e);
         }
+    }
+
+    /**
+     * 按设计 §4.6 分流表处置单行（一行不多一行不少）。
+     *
+     * <p>单个文档失败不得中断整轮补偿；异常在此层兜住并计数。</p>
+     */
+    void dispatch(CompensationRow row) {
+        try {
+            PipelineStatus status = PipelineStatus.valueOf(row.status());
+            // LEFT JOIN 缺 rag_document 行时按 NONE 走兜底分支（文档已删的行在前置段重放里自行清理）
+            String publishStatus = row.publishStatus() == null ? DocumentPublishService.NONE : row.publishStatus();
+
+            if (status == PipelineStatus.SUCCESS) {
+                // R12 对账：向量已写、发布态悬空。reconcilePublished 幂等（并发下 false 即已被他人修好）
+                boolean fixed = publishService.reconcilePublished(row.documentId(), row.tenantId());
+                log.warn("启动对账：SUCCESS 但发布态悬空 PUBLISHING | documentId={} | 本次修复={}",
+                        row.documentId(), fixed);
+                return;
+            }
+            if (status == PipelineStatus.FAILED) {
+                meterRegistry.counter("approval_publishing_failed").increment();
+                log.warn("生效阶段真失败，留人工 retryStep | taskId={} | documentId={} | errorStep={}",
+                        row.taskId(), row.documentId(), row.step());
+                return;
+            }
+            if (status == PipelineStatus.PENDING_APPROVAL) {
+                if (DocumentPublishService.PUBLISHING.equals(publishStatus)) {
+                    log.warn("R14 悬空 PUBLISHING：决策已提交但后置段未跑，自动重投 | taskId={} | documentId={}",
+                            row.taskId(), row.documentId());
+                    runPostFlow(row);
+                } else if (!DocumentPublishService.PENDING_APPROVAL.equals(publishStatus)) {
+                    log.warn("待审批态但发布态为 {}（可能发事件前崩溃），不自动改状态，请人工送审或删除 | taskId={}",
+                            publishStatus, row.taskId());
+                } else {
+                    // R1 可发现性：等人工审批的悬挂任务，指标 + 日志可见
+                    meterRegistry.counter("approval_state_without_ticket").increment();
+                    log.warn("等待人工审批，跳过 | taskId={} | documentId={}", row.taskId(), row.documentId());
+                }
+                return;
+            }
+            if (status == PipelineStatus.VECTORIZING) {
+                runPostFlow(row);   // 进程崩溃遗留，VectorizeStep 有 ON CONFLICT DO NOTHING，重放安全
+                return;
+            }
+            runPreFlow(row);        // PENDING/PARSING/CHUNKING/RAG_INGEST：前置段未完成，沿用既有全流程重跑
+        } catch (Exception e) {
+            log.error("补偿分流处置失败 | taskId={} | documentId={} | error={}",
+                    row.taskId(), row.documentId(), e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 后置段重投：直连 pipelineService.resumeVectorize，<b>刻意绕过 submitVectorize/线程池队列</b>。
+     *
+     * <p>原因：R14 要修的正是「投递被队列拒绝导致永不重投」。补偿已在自己的固定线程池里，
+     * 再入管道队列等于把同一个失败点（队列满 → RejectedExecutionException）搬回来一次。</p>
+     *
+     * <p>必须先 apply 快照：resumeVectorize 内会取 {@code TenantContext.getSchema()} 组 expectedSchema
+     * 并走 assertFailClosed 双校验，补偿线程不 apply 必抛。</p>
+     */
+    private void runPostFlow(CompensationRow row) {
+        TenantContextSnapshot snapshot = TenantContextSnapshot.of(row.tenantId(), row.schema());
+        try {
+            snapshot.apply();
+            pipelineService.resumeVectorize(row.taskId(), row.tenantId());
+        } finally {
+            TenantContext.clear();
+        }
+    }
+
+    /** 前置段重放：沿用既有 processor.processTask 路径（它自己会 apply 快照并 clear）。 */
+    private void runPreFlow(CompensationRow row) {
+        PipelineTask task = PipelineTask.builder()
+                .taskId(row.taskId())
+                .documentId(row.documentId())
+                .tenantId(row.tenantId())
+                .expectedSchema(row.schema())
+                .fileRef(row.filePath())
+                .tenantSnapshot(TenantContextSnapshot.of(row.tenantId(), row.schema()))
+                .build();
+        processor.processTask(task);
     }
 }
