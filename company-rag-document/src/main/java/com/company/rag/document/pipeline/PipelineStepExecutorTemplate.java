@@ -1,8 +1,12 @@
 package com.company.rag.document.pipeline;
 
+import com.company.rag.common.event.DocumentChunkReadyEvent;
+import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -34,6 +38,14 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
     private final DocumentPipelineStep chunkStep;
     private final DocumentPipelineStep ingestStep;
     private final DocumentPipelineStep vectorizeStep;
+    /** 发布态唯一写入口：前置段末端 markPendingApproval / 免审末端 markPublished */
+    private final DocumentPublishService publishService;
+    /** 前置段就绪事件发布（仅审批开关开启时发） */
+    private final ApplicationEventPublisher eventPublisher;
+
+    /** 全局审批开关（D1-a）：true=前置段后挂起等审批；false=全自动上架 */
+    @Value("${publish.approval.enabled:false}")
+    private boolean approvalEnabled;
 
     public PipelineStepExecutorTemplate(DocumentPipelineStateMapper stateMapper,
                                         DocumentPipelineRecover recover,
@@ -41,7 +53,9 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
                                         ParseStepFileRef parseStep,
                                         ChunkStep chunkStep,
                                         IngestStep ingestStep,
-                                        VectorizeStep vectorizeStep) {
+                                        VectorizeStep vectorizeStep,
+                                        DocumentPublishService publishService,
+                                        ApplicationEventPublisher eventPublisher) {
         this.stateMapper = stateMapper;
         this.recover = recover;
         this.jdbcTemplate = jdbcTemplate;
@@ -49,6 +63,13 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         this.chunkStep = chunkStep;
         this.ingestStep = ingestStep;
         this.vectorizeStep = vectorizeStep;
+        this.publishService = publishService;
+        this.eventPublisher = eventPublisher;
+    }
+
+    /** 测试用：覆盖审批开关（生产由 {@code @Value} 注入）。 */
+    void setApprovalEnabled(boolean approvalEnabled) {
+        this.approvalEnabled = approvalEnabled;
     }
 
     /**
@@ -72,15 +93,15 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         log.info("开始执行文档管道任务 | taskId={} | documentId={} | schema={}",
                 taskId, task.getDocumentId(), task.getExpectedSchema());
 
-        // 每个步骤的编排（含进入该步时要落库的状态）
-        List<Step> flow = List.of(
+        // 前置段：解析→切分→落库（审批模式到此为止；免审模式继续向量化）
+        List<Step> preFlow = List.of(
                 new Step(parseStep, PipelineStatus.PARSING),
                 new Step(chunkStep, PipelineStatus.CHUNKING),
-                new Step(ingestStep, PipelineStatus.RAG_INGEST),
-                new Step(vectorizeStep, PipelineStatus.VECTORIZING)
+                new Step(ingestStep, PipelineStatus.RAG_INGEST)
         );
 
-        String lastStep = null;
+        // 用单元素数组做可变持有：runSteps 内部抛异常时，外层 catch 仍能拿到失败的那一步（与原实现等价）
+        String[] lastStep = new String[1];
 
         try {
             if (snapshot == null) {
@@ -92,23 +113,24 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
             // 确保状态记录存在（首次为 PENDING）；sync 语义下上传请求已插入，此处幂等兜底
             ensureState(task);
 
-            for (Step flowStep : flow) {
-                // 进入该步：先落库当前状态，再执行（失败时可定位到步骤）
-                lastStep = flowStep.step.name();
-                pushState(task, taskId, flowStep.status, lastStep);
+            runSteps(task, preFlow, lastStep);
 
-                boolean vectorize = flowStep.step == vectorizeStep;
-                if (flowStep.step == parseStep) {
-                    // 解析不重试
-                    flowStep.step.execute(task);
-                } else {
-                    recover.executeWithRetry(flowStep.step.name(), vectorize,
-                            () -> { flowStep.step.execute(task); return null; });
-                }
+            if (approvalEnabled) {
+                // 审批模式：先落执行进度、再写权威发布态、最后发通知（顺序不可反，见设计 §4.2）。
+                // 不置 SUCCESS/FAILED —— 终态由 resumeVectorize 完成后收尾。
+                pushState(task, taskId, PipelineStatus.PENDING_APPROVAL, ingestStep.name());
+                publishService.markPendingApproval(task.getDocumentId(), task.getTenantId());
+                eventPublisher.publishEvent(new DocumentChunkReadyEvent(this, taskId,
+                        task.getDocumentId(), task.getTenantId(), task.getFileName(), task.getExpectedSchema()));
+                log.info("前置段完成，等待发布审批 | taskId={} | documentId={}", taskId, task.getDocumentId());
+                return;
             }
 
-            // 全部成功 → 终态 SUCCESS
+            // 免审模式：继续向量化并直接上架
+            runSteps(task, List.of(new Step(vectorizeStep, PipelineStatus.VECTORIZING)), lastStep);
             success(task, taskId);
+            // 默认模式也必须写权威发布态，否则删除保护与前端发布列据 NONE 会误判（修 S3）
+            publishService.markPublished(task.getDocumentId(), task.getTenantId());
         } catch (PipelineNotFoundAfterDelete e) {
             // 文档已被删除：清理管道状态记录，不标记失败（避免 FAILED 残留误导）
             log.warn("文档已删除，清理管道状态 | taskId={} | reason={}", taskId, e.getMessage());
@@ -116,9 +138,32 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         } catch (Exception e) {
             log.error("文档管道任务失败 | taskId={} | documentId={} | error={}",
                     taskId, task.getDocumentId(), e.getMessage(), e);
-            fail(task, taskId, lastStep, e);
+            fail(task, taskId, lastStep[0], e);
         } finally {
             TenantContext.clear();
+        }
+    }
+
+    /**
+     * 顺序执行一段步骤：进入每步前先落库该步状态，再执行。
+     *
+     * <p>行为与原 processTask 内联循环逐行等价——解析不重试，其余走 {@code recover.executeWithRetry}；
+     * 失败时把失败步骤写回 {@code lastStep[0]}，供外层 catch 定位 error_step。</p>
+     */
+    private void runSteps(PipelineTask task, List<Step> steps, String[] lastStep) {
+        UUID taskId = task.getTaskId();
+        for (Step flowStep : steps) {
+            lastStep[0] = flowStep.step.name();
+            pushState(task, taskId, flowStep.status, lastStep[0]);
+
+            boolean vectorize = flowStep.step == vectorizeStep;
+            if (flowStep.step == parseStep) {
+                // 解析不重试
+                flowStep.step.execute(task);
+            } else {
+                recover.executeWithRetry(flowStep.step.name(), vectorize,
+                        () -> { flowStep.step.execute(task); return null; });
+            }
         }
     }
 

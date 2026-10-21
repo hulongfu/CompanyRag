@@ -328,3 +328,13 @@ document:
     compensate-concurrency: 2
     # 上传文件临时落盘目录
     file-temp-dir: ${UPLOAD_TEMP_DIR:./data/uploads}
+
+# ---------- 文档发布审批（全局作用域，D1-a）----------
+publish:
+  approval:
+    # true=强制审批：管道只做解析→切分→落库，向量化延后到审批通过后（检索才可见）
+    # false=免审：维持全自动上架，管道末端直接置为已发布
+    # 运行期切换只影响新上传，在途任务按提交时的路径跑完（D1-b）
+    enabled: ${PUBLISH_APPROVAL_ENABLED:false}
+    # 审批超时阈值（小时），超时后审批单与文档发布态一并置 EXPIRED（D6）
+    timeout-hours: ${PUBLISH_APPROVAL_TIMEOUT_HOURS:24}
