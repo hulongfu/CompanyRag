@@ -3,10 +3,10 @@
 ## 统一规范
 
 - **基础路径**：`http://localhost:8080`
-- **统一响应格式**：`R<T>` = `{ "code": int, "message": string, "data": T }`
+- **统一响应格式**：`R<T>` = `{ "code": int, "msg": string, "data": T }`（字段名是 `msg`，见 `common/model/R.java`）
 - **认证方式**：请求头 `X-Tenant-Id` 传递租户 ID
 - **内容类型**：`application/json`（文件上传使用 `multipart/form-data`）
-- **分页**：使用 MyBatis-Plus `Page` 对象
+- **分页**：仓库**未引入** MyBatis-Plus 分页插件，分页统一手写 `LIMIT/OFFSET` + 独立 `count` 查询（见 `WorkflowApprovalTaskMapper.selectHistoryPage/countHistory`），响应封装为各自 Service 内的 `PageResult` record
 
 ## 健康检查
 
@@ -75,11 +75,69 @@
 - **请求头**：`X-Tenant-Id: {tenantId}`
 - **参数**：`page`、`size`
 - **响应**：`R<Page<DocumentInfo>>`
+- **备注**：实际返回 `R<List<Document>>`（实体直出，无列表 VO），因此已含 `publishStatus` 字段，前端发布状态列直接读它
+
+### POST /api/document/{id}/publish-approval
+- **说明**：手动补送发布审批（自动送审失败时的人工兜底入口，D3）
+- **请求头**：`X-Tenant-Id: {tenantId}`（缺失租户或 schema 直接 403，不给默认值兜底）
+- **鉴权**：`hasAnyRole('ADMIN','USER')`
+- **响应**：`R<Map>`
+  ```json
+  {
+    "started": true,
+    "instanceId": 12,
+    "approvalTaskId": 34,
+    "publishStatus": "PENDING_APPROVAL"
+  }
+  ```
+- **失败**：文档尚无管道任务记录 → `400`；已有在途审批 → 由 `DocPublishSubmitGuard` 幂等返回，`started=false` 且 `publishStatus` 读回当前权威态
 
 ### DELETE /api/document/{id}
 - **说明**：删除文档
 - **请求头**：`X-Tenant-Id: {tenantId}`
 - **响应**：`R<Void>`
+- **删除保护**：`publishStatus ∈ {PENDING_APPROVAL, PUBLISHING, PUBLISHED, EXPIRED}` 时拒绝删除，返回 `409`，`msg` 携带当前发布态；仅 `NONE`/`REJECTED` 可删。拦截发生在任何删除动作之前（向量、切片、主记录均不留痕）
+
+## 审批中心
+
+底座通用审批接口，文档发布审批复用同一组端点。类级鉴权 `hasAnyRole('ADMIN','USER')`，Service 层再做 task 级 `approverRole` 校验（fail-closed）。
+
+### GET /api/approvals
+- **说明**：待办审批列表
+- **请求头**：`X-Tenant-Id: {tenantId}`
+- **参数**：`role`（可选，按审批角色过滤）
+- **响应**：`List<WorkflowApprovalTask>`（裸返回，历史遗留，未包 `R<T>`）
+
+### POST /api/approvals/{id}/approve
+- **说明**：审批决策（两段式：原子翻状态 → resume 注入 `approved`）
+- **参数**：`decision`（默认 `true`；`false` 走拒绝分支）
+- **响应**：`ApproveResult`（裸返回 `{ "instanceId": long, "ok": boolean }`，历史遗留未包 `R<T>`；新增端点必须包 `R<T>`）
+
+### POST /api/approvals/{id}/reject
+- **说明**：拒绝（独立实现，`approved=false` 注入流程）
+- **参数**：`reason`（**必填**，为空返回 `400 拒绝必须填写理由`）
+- **响应**：`R<ApproveResult>`
+- **落库**：`decision_reason` 与 `decided_at` 一并写入；拒绝的后置段在独立事务中执行，不影响决策落库结果
+
+### POST /api/approvals/{id}/resume-retry
+- **说明**：resume 失败重试
+- **参数**：`decision`（默认 `false` 为 fail-closed：宁可审批人多点一次通过，也不因重试把拒绝翻成通过）
+- **响应**：`R<ApproveResult>`
+
+### GET /api/approvals/history
+- **说明**：审批历史查询（手写分页）
+- **请求头**：`X-Tenant-Id: {tenantId}`（租户只取自上下文，缺失 fail-fast；不接受入参 tenantId，避免越权）
+- **鉴权**：`hasRole('ADMIN')`（比类级更严：USER 可见全租户审批记录与拒绝理由属信息越权）
+- **参数**：`status`（可选）、`documentId`（可选）、`page`（默认 1，最小 1）、`size`（默认 20，钳制到 `[1,100]`）
+- **响应**：`R<PageResult>`
+  ```json
+  {
+    "code": 200,
+    "msg": "success",
+    "data": { "items": [], "total": 0, "page": 1, "size": 20 }
+  }
+  ```
+- **备注**：`total == 0` 时短路，不再发起列表查询
 
 ## Agent
 
@@ -122,6 +180,22 @@
 ### GET /admin
 - **说明**：管理后台
 
+## 发布状态（`rag_document.publish_status`）
+
+**唯一权威源**：`rag_document.publish_status`。**唯一写入口**：`DocumentPublishService`（实现 `DocumentPublishServiceImpl`，内部用 `UpdateWrapper.set` 单点写入）。`Document.publishStatus` 标了 `@TableField(updateStrategy = FieldStrategy.NEVER)`，任何走实体更新的写入都会被 MyBatis-Plus 忽略——新增写路径必须调 `DocumentPublishService`，不得绕过。
+
+| 值 | 含义 | 检索可见 | 可删除 |
+|------|------|:---:|:---:|
+| `NONE` | 未发布（免审管道完成后即此态） | 取决于 `status` | 是 |
+| `PENDING_APPROVAL` | 待审批（切分落库完成，尚未向量化） | 否 | 否 |
+| `PUBLISHING` | 生效中（审批通过，后置段向量化中） | 部分 | 否 |
+| `PUBLISHED` | 已上架（向量化完成） | 是 | 否 |
+| `REJECTED` | 已拒绝 | 否 | 是 |
+| `EXPIRED` | 已过期（审批超时，由对账 Job 联动写入） | 否 | 否 |
+
+- **开关**：`publish.approval.enabled`（默认 `false` = 免审，管道一次跑完）；`publish.approval.timeout-hours`（默认 `24`）。
+- **与 ETL 状态正交**：`rag_document.status`（-1/0/1/2）表示解析→切分→向量化进度，`publish_status` 表示发布治理状态，两者不可互相推导。
+
 ## 错误码
 
 | code | 含义 |
@@ -129,7 +203,9 @@
 | 200 | 成功 |
 | 400 | 参数错误 |
 | 401 | 未授权/租户无效 |
+| 403 | 禁止访问（角色不足、缺租户上下文） |
 | 404 | 资源不存在 |
+| 409 | 状态冲突（如删除受发布态保护的文档、审批状态已被他人变更） |
 | 429 | 请求过于频繁（限流） |
 | 500 | 系统内部错误 |
 | 503 | 服务熔断（LLM 不可用） |
