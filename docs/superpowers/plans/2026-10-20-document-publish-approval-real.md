@@ -1932,7 +1932,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-workflow -am -DskipTests compile 
 > **后端零改动**（F19：`DocumentController:76-84` 直接返回 `R<List<Document>>`，实体已含 `publishStatus`）。**不要新建 VO。**
 
 **Files:**
-- Modify: `company-rag-web/src/main/resources/static/documents.html`（表头 `:28-45`，`status` 列 `:33-39`）
+- Modify: `company-rag-web/src/main/resources/templates/documents.html`（实码在 `templates/` 而非 `static/`；Element Plus `el-table-column` 而非手写 `<th>`，`status` 列 `:33-39`）
 - Modify: `company-rag-web/src/main/resources/templates/index.html`（文档卡片 `:432-449`，status 文案 `:444-446`）
 
 - [ ] **Step 1: 两处共用一份六态文案映射 + 未知值兜底**
@@ -1960,7 +1960,7 @@ function publishStatusText(v) {
 - [ ] **Step 4: 手工验证**（前端无自动化测试基设）
 
 ```bash
-cd /d/tmp/CompanyRag && grep -c "publishStatus" company-rag-web/src/main/resources/static/documents.html company-rag-web/src/main/resources/templates/index.html
+cd /d/tmp/CompanyRag && grep -c "publishStatus" company-rag-web/src/main/resources/templates/documents.html company-rag-web/src/main/resources/templates/index.html
 ```
 Expected: 两文件均 ≥ 1。再用浏览器确认「处理中 + 待审批」「已完成 + 已上架」两列并存显示。
 
@@ -2078,3 +2078,29 @@ Task 18 (契约)   Task 19 (验收)                            [收尾]
 - **多租户隔离**：所有新增查询（历史分页、在途单计数、补偿联表）都必须带 `tenant_id` 条件；`LIMIT/OFFSET` 手写不得绕过 `TenantSchemaInterceptor` 的 search_path 路由。
 - **鉴权**：`/api/approvals/history` 含全租户审批记录与拒绝理由，必须比类级 `hasAnyRole('ADMIN','USER')` 更严；`resume-retry` 的 `decision` 默认 false 是防越权发布的关键。
 - **日志安全**：`decision_reason` 与 `payload_json` 可能含业务敏感内容，只落库不入日志；新增日志只打 ID 与状态。
+
+---
+
+## 验收记录（2026-10-21，Task 19 实跑证据）
+
+工作目录固定 `D:/tmp/CompanyRag`，命令一律 `-o` 离线 + `-pl <模块>` + `-Dtest=<类>` 窄化。
+
+| 命令（窄化） | 结果 |
+|---|---|
+| `mvn -o -DskipTests compile` | BUILD SUCCESS（11 模块全绿，30s） |
+| `mvn -o -pl company-rag-document -Dtest='PipelineStatusTest,DocumentPublishServiceImplTest,PublishStatusOwnershipTest,PipelineStepExecutorTemplateTest,ResumeVectorizeTest,RetryStepRoutingTest,DocumentPipelineCompensationTest,DocumentDeleteGuardTest,DocumentParseServiceImplEventTest'` | Tests run 65，0 失败 0 错误 |
+| `mvn -o -pl company-rag-workflow -Dtest='WorkflowApprovalDecisionTest,ApprovalHistoryQueryTest,WorkflowReconcileJobTest,WorkflowApprovalServiceTest'` | Tests run 32，全绿 |
+| `mvn -o -pl company-rag-web -am -Dtest='DocPublishApplyResultNodeTest,DocPublishSubmitGuardTest,DocPublishApprovalTriggerTest,DocPublishExpiryListenerTest'` | Tests run 23，全绿 |
+| `mvn -o -pl company-rag-document -Dtest='DocumentPipeline*Test,DocumentPublish*Test'`（既有回归） | Tests run 35，全绿 |
+| `mvn -o -pl company-rag-workflow -Dtest='WorkflowApproval*Test,WorkflowInstance*Test'`（既有回归） | Tests run 20，全绿 |
+| `mvn -o -pl company-rag-document -Dtest='DocumentPublishApprovalPipelineIT'` | Tests run 5，全绿（Docker Desktop 可用，PostgreSQL 容器实跑） |
+| `mvn -o -pl company-rag-workflow -Dtest='WorkflowInfraIntegrationTest'` | Tests run 4，全绿 |
+| `mvn -o -pl company-rag-common -Dtest='WorkflowDdlTest'` | Tests run 6，全绿 |
+
+> `company-rag-web` 必须带 `-am`：不带时会取本地仓库旧 snapshot，表现为跨模块「找不到符号」。
+
+**Task 19 Step 4 手工端到端：未执行。** 原因：本机 8080 端口被另一进程占用（`GET /` 返回 `Spring is here!`，`/api/document/list`、`/api/rag/search`、`/documents` 全 404），CompanyRag 应用并未在该端口运行，无法在不干扰用户既有进程的前提下起 `PUBLISH_APPROVAL_ENABLED=true` 的实例。上表 10 步端到端待应用可用时由人工执行，**不得**以单测/编译通过替代。
+
+**Task 17 计划路径修正**：前端实码在 `company-rag-web/src/main/resources/templates/`（Thymeleaf 目录，非 `static/`），列表用 Element Plus `<el-table-column>` 而非手写 `<th>/<td>`，故 Step 2 的「表头/表体同步加列」在实码中表现为新增一个 `el-table-column`，不存在整表错位风险。前端无自动化测试基设，验证为 `grep -c publishStatus`（documents.html=6 / index.html=3）+ `node vm.Script` 内联脚本语法校验通过。
+
+**遗留清理项**：`company-rag-common/.../event/DocumentReadyForApprovalEvent.java` 为改名后残留的旧类，全仓零引用、不影响编译，需人工删除。

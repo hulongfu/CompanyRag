@@ -1441,3 +1441,19 @@ $ git rev-parse HEAD
    - 免审模式下前置段跑完继续向量化并直接 `markPublished`，不创建审批单、不进入 `PENDING_APPROVAL`。
    - 开启审批（置 `true`）前必须确认第 1 条已落地，且知悉：开启后新上传文档在审批通过前**不会**进入向量库、
      对检索不可见；审批通过后由后置段异步向量化，生效有秒级延迟（发布态 `PUBLISHING` → `PUBLISHED`）。
+
+### 灰度步骤与回滚
+
+灰度（按顺序，每步观察后再进下一步）：
+1. 保持 `PUBLISH_APPROVAL_ENABLED=false` 发布一轮：行为与上线前一致，仅多写 `publish_status=PUBLISHED`。
+   观察点是 `publish_status` 是否被正确回填、免审历史数据是否被 V6 回填成 `PUBLISHED`。
+2. 单租户开 `true`（环境变量按实例注入，不做全局翻转）：验证上传→`PENDING_APPROVAL`→审批→`PUBLISHED` 全链路，
+   并确认审批期间 `vector_store` 该文档 0 行、检索搜不到。
+3. 全量开 `true`。
+
+回滚：把 `PUBLISH_APPROVAL_ENABLED` 置回 `false` 即可。**只影响新上传**（回到全自动一次跑完），
+在途任务按其提交时的路径跑完，不会被中途改道。已处于 `PENDING_APPROVAL` 的文档不会自动放行，
+需人工审批或人工删除（`PENDING_APPROVAL` 受删除保护，需先撤回/拒绝才能删）。
+
+开关双保险：`DocPublishApprovalTrigger` 监听器自身也读同一开关，配置漏注入时不会误送审。
+
