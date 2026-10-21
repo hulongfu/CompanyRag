@@ -173,7 +173,7 @@ private String publishStatus;
 
 `PUBLISHED → PENDING_APPROVAL`（已上架不得倒退回待审）、`EXPIRED → PUBLISHING`（必须经重新审批）。违反即抛 `BizException`，避免 §1.1 中 `retryStep` 全流程重放导致的状态倒流。
 
-> 例外：`PUBLISHING → PENDING_APPROVAL` 仅允许由 §4.5 的 afterCommit 投递失败补偿触发（该补偿是同一方法内的显式回滚，不对外暴露为通用迁移入口）。
+> 例外：`PUBLISHING → PENDING_APPROVAL` **在本设计中已禁止**——§4.5 的 R10 afterCommit 投递失败补偿改为「不回滚」（保留 `PUBLISHING+PENDING_APPROVAL` 交由 §4.6 R14 启动补偿重投），因此不存在任何合法的 `PUBLISHING → PENDING_APPROVAL` 迁移路径。该迁移一旦出现即为状态倒流，入口断言拒绝。
 
 ### 2.5 `PipelineStatus` 加状态
 
@@ -302,6 +302,7 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
 | `PENDING/PARSING/CHUNKING/RAG_INGEST` | 重放**前置段** | 前置段未完成 |
 | `PENDING_APPROVAL` + `publish_status=PENDING_APPROVAL` | **不动**，仅 WARN 指标 | 等人工审批；顺带暴露「有 state 无审批单」的 R1 窗口 |
 | `PENDING_APPROVAL` + `publish_status=PUBLISHING` | **自动重投后置段**（R14） | afterCommit 崩溃窗口：决策已提交、投递未发生（§4.5） |
+| `PENDING_APPROVAL` + `publish_status` 为**其他值（含 NONE）** | **不动**，仅 WARN 指标 + 记 R1 缺口 | 前置段顺序为 `pushState(PENDING_APPROVAL)` → `markPendingApproval`，两步间崩溃得 `state=PENDING_APPROVAL + publish_status=NONE` 且无审批单；该组合可经「收录到送审白名单（NONE 可送审）/删除」自救，补偿不自动改状态（兜底分支，穷尽组合） |
 | `VECTORIZING` | **自动重放后置段** | 进程崩溃遗留，说明根本没跑完，重放安全（`VectorizeStep` 有 `ON CONFLICT DO NOTHING`） |
 | `FAILED` + `publish_status=PUBLISHING` | **不自动重放**，只 WARN 指标 | 重试已耗尽的真失败（如 embedding 服务故障），自动重放等于把失败调用再排队 |
 | `SUCCESS` + `status=2` + `publish_status=PUBLISHING` | **修复为 `PUBLISHED` 并打 WARN**（R12） | 向量已写、`markPublished` 未执行的崩溃窗口；**必须复用 `markPublished` 而非裸 SQL**，否则漏发 `DocumentEvent(UPDATED)` 导致检索缓存不失效 |
@@ -314,6 +315,7 @@ PipelineStatus resumeVectorize(UUID taskId, Long tenantId)
 
 1. **扫描只在启动时执行，不得改为周期任务**。`publish_status=PUBLISHING + state=PENDING_APPROVAL` 在正常运行时是合法瞬态（事务已提交、pipeline 尚未抢跑）。补偿器是 `ApplicationRunner`（`DocumentPipelineCompensation:39`），启动期无在途事务，判定无假阳性；若将来改周期扫描，必须加 `state.update_time < now() - N 分钟` 时间护栏。
 2. **对账/修复必须幂等**。R12 与 R14 均走条件更新（`WHERE publish_status='PUBLISHING'`）收敛并发；R12 复用 `markPublished` 时须容忍 `rows==0`（`DocumentPublishServiceImpl:71-73` 会抛 `notFound`），把「已被其他线程修好」当作成功而非报错。
+3. **补偿扫描必须联表取 `publish_status` 才能分流**：`collectNonTerminalTasks`（`DocumentPipelineCompensation:91-124`）当前只取 `task_id/document_id/tenant_id/file_path`，不读 `publish_status`；§4.6 表所有按 `publish_status` 分流的行（R12/R14/不动分支）都依赖它。改造时对 `document_pipeline_state` 与 `rag_document` 做 JOIN（按 `document_id` 取值），缺失 `rag_document` 行时按 `publish_status=NONE` 处理（走兜底分支）。
 
 ### 4.7 送审入口与幂等（D3 / D11 / S3'）
 
@@ -550,7 +552,7 @@ DELETE /api/document/{id}
 - **document 单测**
   - `PipelineStepExecutorTemplate`：开关关 → 全自动 SUCCESS **且调用 `markPublished`**；开关开 → 前置段置 `PENDING_APPROVAL` + 发事件 + 不置 SUCCESS。
   - `resumeVectorize`：正常续跑并 `markPublished` / 状态不在白名单拒绝 / 幂等重入 / 抛异常时 state=FAILED 且异常上抛。
-  - 补偿扫描（枚举驱动 + step 分流）：`VECTORIZING` 自动重放、`PENDING_APPROVAL+publish_status=PUBLISHING` 重投（R14）、`PENDING_APPROVAL+PENDING_APPROVAL` 不动、`FAILED+PUBLISHING` 只告警、`SUCCESS+status=2+PUBLISHING` 对账修复且**必须发 `DocumentEvent(UPDATED)`**、对账重入二次调用不报错不重复发事件（幂等）。
+  - 补偿扫描（枚举驱动 + step 分流）：`VECTORIZING` 自动重放、`PENDING_APPROVAL+publish_status=PUBLISHING` 重投（R14）、`PENDING_APPROVAL+PENDING_APPROVAL` 不动、`PENDING_APPROVAL+NONE`（两步间崩溃残留）走兜底 WARN 不动、`FAILED+PUBLISHING` 只告警、`SUCCESS+status=2+PUBLISHING` 对账修复且**必须发 `DocumentEvent(UPDATED)`**、对账重入二次调用不报错不重复发事件（幂等）；**断言补偿查询联表 `rag_document` 取 `publish_status`（缺失行按 NONE 处理）**。
   - `PipelineStatus`：**断言非终态扫描集合 == 全部非终态（含 `PENDING_APPROVAL`）**（锁死 `isTerminal()` 语义，修 W7）。
   - `DocumentPublishService`：非法迁移被拒（§2.4 三条）；`markExpired`；租户不匹配拒绝。
   - `requirePublishable` 新规则：白名单三态放行、三态幂等、`doc_chunk` 为空拒绝。
