@@ -16,14 +16,14 @@
 
 | # | 事实 | 证据 |
 |---|---|---|
-| F1 | `PipelineStatus` 现 7 值，`isTerminal()` 返回 `SUCCESS\|\|FAILED` 但 **Javadoc 写成「非终态为…」语义反了**，且 `isTerminal()` 全仓零调用、无 `switch`/`valueOf`/`values()` 引用 → 新增值不会破坏现有分支 | `company-rag-document/.../pipeline/PipelineStatus.java:27-29` |
+| F1 | `PipelineStatus` 现 7 值，`isTerminal()` 返回 `SUCCESS\|\|FAILED` 但 **Javadoc 写成「非终态为…」语义反了**，且 `isTerminal()` 全仓零调用、无 `switch`/`valueOf`/`values()` 引用 → 新增值不会破坏现有分支 | `company-rag-document/.../pipeline/PipelineStatus.java:26-29`（Javadoc 在 :26，方法体 :27-29） |
 | F2 | `processTask` 的 `flow` 是**方法内局部变量**（`List.of(PARSE,CHUNK,INGEST,VECTORIZE)`），`:95-108` 循环「先 `pushState` 再执行」，`:111` `success`，`:112-115` 捕获 `PipelineNotFoundAfterDelete` 删 state，`:116-119` `fail(FAILED)`，`:121 finally TenantContext.clear()`；**全程无 `@Transactional`、不发事件** | `PipelineStepExecutorTemplate.java:76-123` |
 | F3 | `assertFailClosed` 校验 ThreadLocal schema + `current_schema()` 双等于 `task.getExpectedSchema()`，**仅在循环前调用一次** | `PipelineStepExecutorTemplate.java:90, 131-142` |
 | F4 | `AsyncDocumentPipelineExecutor.submit` 的 `try/catch(Throwable)` 在 **worker lambda 内部**；队列 100 + **AbortPolicy**，`RejectedExecutionException` 由 `executor.submit` **同步**抛给调用方 | `AsyncDocumentPipelineExecutor.java:39-49`、`DocumentPipelineConfig.java:36-44` |
 | F5 | `PipelineTask` 是 `@Data @Builder`，字段：`UUID taskId / Long documentId / Long tenantId / String expectedSchema / String fileRef / String fileName / TenantContextSnapshot tenantSnapshot`；仅 3 处 builder（`DocumentPipelineServiceImpl:84,143`、`DocumentPipelineCompensation:115`） | `PipelineTask.java` |
 | F6 | `retryStep` 只允许 `FAILED`，做法是把 state 改回 `PENDING` + 清 errorStep/errorMsg 后 `executor.submit` → **重放全流程** | `DocumentPipelineServiceImpl.java:118-154`（校验在 `:126`） |
 | F7 | 补偿器 SQL `WHERE status NOT IN ('SUCCESS','FAILED')`，**不读 step、一律全流程重跑**；`finally` 调的是 `TenantContext.clear()`；线程池 `newFixedThreadPool(min(concurrency,tasks.size()))` + `awaitTermination(10, MINUTES)`；是 `ApplicationRunner` | `DocumentPipelineCompensation.java:39, 93-94, 104-117, 129-147` |
-| F8 | `Document.publishStatus` 是**无任何注解**的普通字段，`status` 为 `Integer` | `Document.java:23-24` |
+| F8 | `Document.publishStatus` 是**无任何注解**的普通字段，`status` 为 `Integer` | `Document.java:23-24`（`status` 在 :23，`publishStatus` 在 :24） |
 | F9 | `DocumentPublishService` 用 4 个 `String` 常量（无 `PUBLISHING`/`EXPIRED`）；`requirePublishable` 要求 `status == 2`；`updatePublishStatus` 走 `UpdateWrapper.set` + `WHERE id AND tenant_id`，`rows==0` 抛 `notFound`，**仅 `markPublished` 发 `DocumentEvent(UPDATED)`** | `DocumentPublishService.java:13-38`、`DocumentPublishServiceImpl.java:25,40-42,66-80` |
 | F10 | `DocumentReadyForApprovalEvent` 零生产引用，构造 5 参含 `schema`，**无 `taskId` 字段** | `company-rag-common/.../event/DocumentReadyForApprovalEvent.java` |
 | F11 | web 图为 `START→submit→approvalGate→applyResult→END`，`interruptBefore=[approvalGate]`，`nodeRoles` gate=manager；`DocPublishKeys` 只有 `DOCUMENT_ID`（**无 taskId 键**）；`DocPublishNodes` 有 `SUBMIT/GATE/APPLY` 常量 + `requireDocumentId` | `DocPublishWorkflowConfig.java:50-81`、`DocPublishKeys.java:9`、`DocPublishNodes.java:12-16` |
@@ -82,7 +82,7 @@
 |---|---|---|
 | `…/workflow/domain/model/WorkflowApprovalTask.java` | 修改 | 加 `documentId`、`decisionReason` |
 | `…/workflow/service/WorkflowApprovalService.java` | 修改 | `approve` 按 decision 落态 + `decided_at`；回滚条件扩至 `IN (APPROVED,REJECTED)`；`reject` 独立实现落 reason；`resumeRetry` 复用原 decision；`createTask` 带 `documentId` + 结构化 payload |
-| `…/workflow/domain/repository/WorkflowApprovalTaskMapper.java` | 修改 | 新增 `selectInFlightByDocumentId`、`selectHistoryPage`、`countHistory`（手写分页） |
+| `…/workflow/domain/repository/WorkflowApprovalTaskMapper.java` | 修改 | 新增 `selectHistoryPage`、`countHistory`（手写分页）。**`countInFlightByDocumentId` 不在此处，已提前到阶段① Task 11 Step 0**（Task 11 的幂等去重依赖它） |
 | `…/workflow/controller/WorkflowApprovalController.java` | 修改 | 新增 `GET /api/approvals/history` 返回 `R<T>` + 鉴权收紧 |
 
 **阶段③（增强，Task 16–19）**
@@ -90,10 +90,33 @@
 | 文件 | 动作 | 职责 |
 |---|---|---|
 | `…/document/service/impl/DocumentParseServiceImpl.java` | 修改 | `deleteDocument` 前置 `publish_status` 六态拦截 |
-| `…/workflow/scheduler/WorkflowReconcileJob.java` | 修改 | 置 EXPIRED 后发 `ApprovalExpiredEvent`；阈值改配置项 |
+| `…/workflow/job/WorkflowReconcileJob.java` | 修改 | 置 EXPIRED 后发 `ApprovalExpiredEvent`（需注入 `ApplicationEventPublisher`）；阈值改配置项。**包名是 `workflow/job`** |
 | `…/web/workflow/DocPublishExpiryListener.java` | 新建 | 监听超时事件 → `markExpired` |
 | `documents.html` / `templates/index.html` | 修改 | 发布状态列（六态 + 未知值兜底） |
 | `.gientech/harness/api-contracts.md` | 修改 | 回写审批端点章节（当前完全没有） |
+
+---
+
+## 依赖注入总表（照此逐类补齐，否则按编号顺序实现必然卡编译）
+
+> 计划正文给的多数是「方法体」，本表补齐每个方法体**隐含要求但原文未声明**的字段/接口方法。均为本次实码核验结论。
+
+| # | 类（当前字段） | 需新增 | 出自 Task | 备注 |
+|---|---|---|---|---|
+| 1 | `PipelineStepExecutorTemplate`（`stateMapper`/`recover`/`jdbcTemplate` + 4 Step，`:30-36`） | `DocumentPublishService publishService`、`ApplicationEventPublisher eventPublisher`（均 final）；`boolean approvalEnabled`（`@Value`，**非 final**） | Task 5 | 前置段末端 `markPendingApproval` + 发事件、免审末端 `markPublished` |
+| 2 | `AsyncDocumentPipelineExecutor`（`executor`/`processor`） | `ObjectProvider<DocumentPipelineService> pipelineServiceProvider`；**保留 `processor`** | Task 6 | 破 `Service ↔ Executor` 构造环；后置段真实调用是 `getObject().resumeVectorize(...)`，接口上**没有** `run(...)` |
+| 3 | `DocumentPipelineServiceImpl`（`documentMapper`/`stateMapper`/`executor`，`:32-34`） | `DocumentPipelineProcessor processor`、`DocumentPublishService publishService` | Task 6 / 7 | 前者供 `processPostFlow`，后者供 `retryStep` 分流 |
+| 4 | `DocumentPipelineProcessor`（接口，仅 `processTask`） | **接口新增** `PipelineStatus processPostFlow(PipelineTask task)` | Task 6 | 唯一实现是 `PipelineStepExecutorTemplate`；不加则 `processor.processPostFlow` 找不到符号 |
+| 5 | `DocumentPipelineCompensation`（`jdbcTemplate`/`documentMapper`/`processor`） | `DocumentPublishService publishService`、`DocumentPipelineService pipelineService` | Task 8 | 补偿类是 `ApplicationRunner`，启动时单例已就绪，无构造环 |
+| 6 | `DocumentPublishServiceImpl`（`documentMapper`/`eventPublisher`，`:27-28`） | `DocumentChunkMapper documentChunkMapper`（实体是 `DocumentChunk`，**不是** `DocChunk`；表 `doc_chunk`） | Task 4 | chunk 就绪判据，与 `ChunkStep:56-57` 同源 |
+| 7 | `DocPublishApplyResultNode`（`publishService`，`:23`） | `DocumentPipelineService pipelineService` | Task 10 | `submitVectorize` 投递 |
+| 8 | `DocPublishApprovalController`（`instanceService`，`:31`） | `DocumentPipelineService pipelineService`、`DocPublishSubmitGuard submitGuard` | Task 11 | `findTaskIdByDocumentId` + 走 Guard |
+| 9 | `WorkflowApprovalTaskMapper` | `countInFlightByDocumentId` | **Task 11 Step 0**（不是 Task 14） | Task 11 早于 Task 14，去重依赖它 |
+| 10 | `DocumentParseServiceImpl`（`vectorStore`/`splitters`/`documentMapper`/`chunkMapper`/`jdbcTemplate`/`eventPublisher`，`:48-53`） | `DocumentPublishService publishService` | Task 15 | 只读 `currentPublishStatus` |
+| 11 | `WorkflowReconcileJob`（`tenantService`/`taskMapper`/`instanceMapper`，`:31-34`） | `ApplicationEventPublisher eventPublisher` | Task 16 | 包是 `workflow/job` |
+| 12 | `WorkflowApprovalService`（`mapper` + `@Lazy` setter 注入 `instanceService`，`:22/31`） | 无新增字段 | Task 13 | 已有 `@Lazy` setter 破环，测试用 `setInstanceService(...)` 手动装配 |
+
+**跨 Task 顺序补充**：Task 11 依赖 `document_id` 列（Task 9）**且**依赖 `countInFlightByDocumentId`（已上移至 Task 11 Step 0）；Task 13 的 `createTask` 新参依赖 Task 9 的列，但**新 6 参方法本身不依赖 DB**，可与 Task 9 并行开发、同批上线。
 
 ---
 
@@ -171,15 +194,20 @@ public class ApprovalExpiredEvent extends org.springframework.context.Applicatio
     private final Long tenantId;
     /** 超时的审批任务 ID（workflow_approval_task.id），仅用于日志追溯 */
     private final Long approvalTaskId;
+    /** 租户 schema：监听器据此恢复上下文，不依赖发布线程的 ThreadLocal */
+    private final String schema;
 
-    public ApprovalExpiredEvent(Object source, Long documentId, Long tenantId, Long approvalTaskId) {
+    public ApprovalExpiredEvent(Object source, Long documentId, Long tenantId,
+                                Long approvalTaskId, String schema) {
         super(source);
         this.documentId = documentId;
         this.tenantId = tenantId;
         this.approvalTaskId = approvalTaskId;
+        this.schema = schema;
     }
 }
 ```
+> `schema` 必须一开始就带上：定时线程虽然在 `finally TenantContext.clear()` 之前发布事件，但**跨模块依赖调用方线程的 ThreadLocal 不可靠**，显式携带才能让 web 侧监听器与 `DocPublishApprovalTrigger` 用同一套 `TenantContextSnapshot.of(...).apply()` 纪律。
 
 - [ ] **Step 4: 编译验证（只编 common，不跑全量）**
 
@@ -510,8 +538,8 @@ public Document requirePublishable(Long documentId, Long tenantId) {
         throw new BizException("文档当前发布态不可送审: publish_status=" + status);
     }
     // chunk 就绪判据与 IngestStep 一致：无 chunk 说明前置段未跑完，审批通过后无可向量化的内容
-    Long chunks = docChunkMapper.selectCount(new LambdaQueryWrapper<DocChunk>()
-            .eq(DocChunk::getDocumentId, documentId));
+    Long chunks = documentChunkMapper.selectCount(new LambdaQueryWrapper<DocumentChunk>()
+            .eq(DocumentChunk::getDocumentId, documentId));
     if (chunks == null || chunks == 0) {
         throw new BizException("文档尚未完成切分，不能提交发布审批: " + documentId);
     }
@@ -558,6 +586,20 @@ publish:
 ```
 
 - [ ] **Step 2: 写失败测试**（mock `DocumentPipelineStateMapper`/`DocumentPipelineRecover`/`JdbcTemplate`/四 Step/`DocumentPublishService`/`ApplicationEventPublisher`，`@InjectMocks` 模板；用 `ArgumentCaptor`/`InOrder` 断言顺序）
+
+**先补依赖注入（否则后面所有引用都编译不过）**：`PipelineStepExecutorTemplate` 当前字段只有 `stateMapper/recover/jdbcTemplate` + 四 Step（`PipelineStepExecutorTemplate.java:30-36`），两段分流与后置段收尾需要新增：
+
+```java
+/** 发布态唯一写入口：前置段末端 markPendingApproval / 免审末端 markPublished */
+private final DocumentPublishService publishService;
+/** 前置段就绪事件发布（仅开关开启时发） */
+private final ApplicationEventPublisher eventPublisher;
+
+/** 全局审批开关，见 Step 1 配置 */
+@Value("${publish.approval.enabled:false}")
+private boolean approvalEnabled;
+```
+> 该类用 `@RequiredArgsConstructor`（`PipelineStepExecutorTemplate.java:27` 附近），加 `final` 字段即自动进构造器；`approvalEnabled` **不能是 final**，用 `@Value` 字段注入。
 - 开关 `false`：四步全跑 → `success` → **`markPublished(documentId, tenantId)` 被调用**（修 S3）。
 - 开关 `true`：只跑 PARSE/CHUNK/INGEST，**`vectorizeStep.execute` 零调用**；用 `InOrder` 断言 `pushState(PENDING_APPROVAL,"INGEST")` → `markPendingApproval` → `publishEvent(DocumentChunkReadyEvent)`；断言**未**调用 `success`、**未**调用 `markPublished`。
 - 开关 `true` 且前置段抛异常：走 `fail(FAILED)`，不发事件、不 `markPendingApproval`。
@@ -714,6 +756,54 @@ public void submitPostFlow(UUID taskId, Long tenantId, TenantContextSnapshot sna
 }
 ```
 `postFlowRunner` 用**字段注入的 `ObjectProvider<DocumentPipelineService>`** 或 `@Lazy` setter 注入，避免 `Service → Executor → Service` 构造环；`DocumentPipelineServiceImpl` 已构造器注入 `executor`，故此处**必须**用 `@Lazy`/`ObjectProvider` 破环（实施时若报 circular reference，就是这个原因）。
+
+executor 改造后完整字段与构造（**必须保留 `processor` 供 `submit` 用**，只是新增一个 provider 字段，不得替换掉）：
+
+```java
+private final ThreadPoolTaskExecutor executor;
+private final DocumentPipelineProcessor processor;
+/** 后置段执行入口。用 ObjectProvider 延迟取，破 Service ↔ Executor 构造环 */
+private final ObjectProvider<DocumentPipelineService> pipelineServiceProvider;
+
+public AsyncDocumentPipelineExecutor(
+        @Qualifier("documentPipelineExecutor") ThreadPoolTaskExecutor executor,
+        DocumentPipelineProcessor processor,
+        ObjectProvider<DocumentPipelineService> pipelineServiceProvider) {
+    this.executor = executor;
+    this.processor = processor;
+    this.pipelineServiceProvider = pipelineServiceProvider;
+}
+```
+`submitPostFlow` 内 `postFlowRunner.run(taskId, tenantId)` 那行的真实调用是：
+
+```java
+pipelineServiceProvider.getObject().resumeVectorize(taskId, tenantId);
+```
+（`DocumentPipelineService` 接口上没有 `run(...)` 方法，后置段入口就叫 `resumeVectorize`，见 Step 1。）
+
+**同 Task 必须一起补的注入（否则 Step 4 编译不过）**：`DocumentPipelineServiceImpl` 当前字段只有 `documentMapper/stateMapper/executor`（`DocumentPipelineServiceImpl.java:32-34`），新增三处：
+
+```java
+private final DocumentMapper documentMapper;
+private final DocumentPipelineStateMapper stateMapper;
+private final AsyncDocumentPipelineExecutor executor;
+/** 后置段执行（processPostFlow）。注入接口而非模板类，与 executor 保持同一来源 */
+private final DocumentPipelineProcessor processor;
+/** 发布态唯一写入口（Task 7 的 retryStep 分流也要用） */
+private final DocumentPublishService publishService;
+```
+Step 4 的 `return template.processPostFlow(task);` 相应写成 `return processor.processPostFlow(task);`。
+
+**接口必须扩方法（否则 `processor.processPostFlow` 找不到符号）**：`DocumentPipelineProcessor` 当前只有 `processTask`，需加：
+
+```java
+/**
+ * 执行后置段（审批通过后的向量化）并收尾。
+ * 与 processTask 的区别：不重跑前置段，失败置 FAILED 后异常上抛。
+ */
+PipelineStatus processPostFlow(PipelineTask task);
+```
+（`PipelineStepExecutorTemplate` 是该接口唯一实现，Step 5 即为其实现体。）
 
 - [ ] **Step 3: `submitVectorize` —— afterCommit 投递（§4.5 的核心）**
 
@@ -929,23 +1019,45 @@ String sql = "SELECT s.task_id, s.document_id, s.tenant_id, s.status, s.step, "
 |---|---|---|
 | `PENDING/PARSING/CHUNKING/RAG_INGEST` | 任意 | 重放**前置段**（沿用原 `executor`/`processor.processTask` 路径） |
 | `PENDING_APPROVAL` | `PENDING_APPROVAL` | 不动，`log.warn` + 指标 `approval_state_without_ticket`（R1 可发现性） |
-| `PENDING_APPROVAL` | `PUBLISHING` | **重投后置段**（R14）：`pipelineService.resumeVectorize` 经线程池执行 |
+| `PENDING_APPROVAL` | `PUBLISHING` | **重投后置段**（R14）：补偿线程**直连** `pipelineService.resumeVectorize`，刻意不走 `submitVectorize`/管道队列（见下方 `runPostFlow` 注释） |
 | `PENDING_APPROVAL` | 其他（含 `NONE`） | 不动，`log.warn` + 指标（两步间崩溃残留，可经送审/删除自救） |
 | `VECTORIZING` | 任意 | **自动重放后置段**（`VectorizeStep` 有 `ON CONFLICT DO NOTHING`，重放安全） |
 | `FAILED` | `PUBLISHING` | **不自动重放**，只 `log.warn` + 指标 `approval_publishing_failed` |
 | `SUCCESS` | `PUBLISHING`（且 `doc.status=2`） | `publishService.reconcilePublished(documentId, tenantId)`（R12，**必须走本方法**，内部会发 `DocumentEvent(UPDATED)`）+ `log.warn` |
 
-实现骨架（每个任务一个 `Runnable`，交给既有固定线程池 + `awaitTermination(10, MINUTES)` 不变）：
+**先补依赖注入（否则编译不过）**：补偿类当前字段只有 `jdbcTemplate, documentMapper, processor`，需新增两个：
 
 ```java
-private void dispatch(CompensationRow row, String schema) {
+private final JdbcTemplate jdbcTemplate;
+private final DocumentMapper documentMapper;
+private final DocumentPipelineProcessor processor;
+/** R12 对账入口（内部发 DocumentEvent(UPDATED) 做缓存失效） */
+private final DocumentPublishService publishService;
+/** R14 后置段重投入口。补偿类是 ApplicationRunner，启动时全部单例已就绪，无构造环风险 */
+private final DocumentPipelineService pipelineService;
+```
+
+**行载体**（`collectNonTerminalTasks` 现在返回 `List<PipelineTask>`，分流需要 `status/step/publish_status`，必须换载体）：
+
+```java
+/** 补偿扫描行：state 与 rag_document 联表结果，dispatch 的唯一输入。 */
+private record CompensationRow(UUID taskId, Long documentId, Long tenantId, String schema,
+                               String status, String step, String filePath, String publishStatus) {
+}
+```
+`collectNonTerminalTasks(schema)` 改为 `List<CompensationRow>`（SQL 见 Step 1），`filePath` 直接由联表带出，**可删掉原来逐行 `snapshot.apply() + documentMapper.selectById` 的 N+1 查询**。
+
+**分流实现**（每个 row 一个 `Runnable`，交给既有固定线程池 + `awaitTermination(10, MINUTES)` 不变）：
+
+```java
+private void dispatch(CompensationRow row) {
     PipelineStatus status = PipelineStatus.valueOf(row.status());
     String publishStatus = row.publishStatus() == null ? DocumentPublishService.NONE : row.publishStatus();
     if (status == PipelineStatus.SUCCESS) {
         // R12 对账：向量已写、发布态悬空。reconcilePublished 幂等（并发下 false 即已被他人修好）
         boolean fixed = publishService.reconcilePublished(row.documentId(), row.tenantId());
-        log.warn("启动对账：SUCCESS 但发布态悬空 PUBLISHING | documentId={} | 本次修复={} | 已发缓存失效事件={}",
-                row.documentId(), fixed, fixed);
+        log.warn("启动对账：SUCCESS 但发布态悬空 PUBLISHING | documentId={} | 本次修复={}",
+                row.documentId(), fixed);
         return;
     }
     if (status == PipelineStatus.FAILED) {
@@ -957,7 +1069,7 @@ private void dispatch(CompensationRow row, String schema) {
         if (DocumentPublishService.PUBLISHING.equals(publishStatus)) {
             log.warn("R14 悬空 PUBLISHING：决策已提交但后置段未跑，自动重投 | taskId={} | documentId={}",
                     row.taskId(), row.documentId());
-            submitPostFlow(row, schema);
+            runPostFlow(row);
         } else if (!DocumentPublishService.PENDING_APPROVAL.equals(publishStatus)) {
             log.warn("待审批态但发布态为 {}（可能发事件前崩溃），不自动改状态，请人工送审或删除 | taskId={}",
                     publishStatus, row.taskId());
@@ -967,12 +1079,49 @@ private void dispatch(CompensationRow row, String schema) {
         return;
     }
     if (status == PipelineStatus.VECTORIZING) {
-        submitPostFlow(row, schema);   // 进程崩溃遗留，重放安全
+        runPostFlow(row);   // 进程崩溃遗留，VectorizeStep 有 ON CONFLICT DO NOTHING，重放安全
         return;
     }
-    submitPreFlow(row, schema);        // 前置段未完成，沿用既有全流程重跑
+    runPreFlow(row);        // 前置段未完成，沿用既有全流程重跑
+}
+
+/**
+ * 后置段重投：直连 pipelineService.resumeVectorize，<b>刻意绕过 submitVectorize/线程池队列</b>。
+ *
+ * <p>原因：R14 要修的正是「投递被队列拒绝导致永不重投」。补偿已在自己的固定线程池里，
+ * 再入管道队列等于把同一个失败点（队列满 → RejectedExecutionException）搬回来一次。</p>
+ *
+ * <p>必须先 apply 快照：resumeVectorize 内会取 {@code TenantContext.getSchema()} 组 expectedSchema
+ * 并走 assertFailClosed 双校验，补偿线程不 apply 必抛。</p>
+ */
+private void runPostFlow(CompensationRow row) {
+    TenantContextSnapshot snapshot = TenantContextSnapshot.of(row.tenantId(), row.schema());
+    try {
+        snapshot.apply();
+        pipelineService.resumeVectorize(row.taskId(), row.tenantId());
+    } catch (Exception e) {
+        // 单个文档失败不得中断整轮补偿；发布态停在 PUBLISHING 即人工可发现的标记
+        log.error("补偿重投后置段失败 | taskId={} | documentId={} | error={}",
+                row.taskId(), row.documentId(), e.getMessage(), e);
+    } finally {
+        TenantContext.clear();
+    }
+}
+
+/** 前置段重放：沿用既有 processor.processTask 路径（它自己会 apply 快照并 clear）。 */
+private void runPreFlow(CompensationRow row) {
+    PipelineTask task = PipelineTask.builder()
+            .taskId(row.taskId())
+            .documentId(row.documentId())
+            .tenantId(row.tenantId())
+            .expectedSchema(row.schema())
+            .fileRef(row.filePath())
+            .tenantSnapshot(TenantContextSnapshot.of(row.tenantId(), row.schema()))
+            .build();
+    processor.processTask(task);
 }
 ```
+> `executeWithConcurrency` 的入参类型随之从 `List<PipelineTask>` 改为 `List<CompensationRow>`，池内改为 `dispatch(row)`。
 
 - [ ] **Step 3: 约束落地（§4.6 三条）**
 1. 保持 `ApplicationRunner`（`:39`），**不得改 `@Scheduled`**；在类 Javadoc 写明原因：`PUBLISHING + PENDING_APPROVAL` 是正常运行时的合法瞬态，周期扫描会假阳性；将来若改周期必须加 `state.update_time < now() - N 分钟` 护栏。
@@ -1119,6 +1268,15 @@ public List<WorkflowGraphRegistry.Edge> edges() {
 
 - [ ] **Step 3: `DocPublishApplyResultNode` 改为「只决策分派 + 投递，不做耗时工作」**
 
+**先补依赖注入（否则编译不过）**：该节点当前字段只有 `DocumentPublishService publishService`（`DocPublishApplyResultNode.java:23`），Step 3 用到 `pipelineService`，必须新增：
+
+```java
+private final DocumentPublishService publishService;
+/** 审批通过后投递后置向量化（afterCommit 入队） */
+private final DocumentPipelineService pipelineService;
+```
+（web 已依赖 document 模块，`DocPublishApprovalController` 同样如此，不违反 R1。）
+
 ```java
 @Override
 protected Map<String, Object> doApply(OverAllState state, TenantContextSnapshot snapshot) {
@@ -1164,7 +1322,21 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-web -am -DskipTests compile && mv
 - Create: `company-rag-web/src/main/java/com/company/rag/web/workflow/DocPublishSubmitGuard.java`
 - Create: `company-rag-web/src/main/java/com/company/rag/web/workflow/DocPublishApprovalTrigger.java`
 - Modify: `company-rag-web/src/main/java/com/company/rag/web/controller/DocPublishApprovalController.java`
+- Modify: `company-rag-workflow/src/main/java/com/company/rag/workflow/domain/repository/WorkflowApprovalTaskMapper.java`（**必须在本 Task 加 `countInFlightByDocumentId`**，见 Step 0）
 - Test: `company-rag-web/src/test/java/com/company/rag/web/workflow/DocPublishSubmitGuardTest.java`
+
+- [ ] **Step 0: Mapper 先加在途单计数（否则 Step 1 编译不过）**
+
+`countInFlightByDocumentId` 全仓当前不存在（已 grep 确认为 0 命中），本 Task 早于 Task 14，必须先落：
+
+```java
+/** 在途 PENDING 单计数（§4.7 幂等去重）。表名不带 schema 前缀：search_path 由 TenantSchemaInterceptor 注入。 */
+@Select("SELECT COUNT(*) FROM workflow_approval_task "
+        + "WHERE document_id = #{documentId} AND status = 'PENDING'")
+Long countInFlightByDocumentId(@Param("documentId") Long documentId);
+```
+> 依赖方向确认：`company-rag-web` 已依赖 `company-rag-workflow`（`DocPublishApprovalController` 现就注入 `WorkflowInstanceService`），故 Controller/Guard 直接用 workflow 的 Mapper 不违反 R1。
+> **前置**：本方法依赖 Task 9 的 `document_id` 列，必须在 Task 9 之后实施。
 
 - [ ] **Step 1: 抽公共校验（Controller 与监听器共用，§4.7 末句要求两条路径语义完全一致）**
 
@@ -1268,6 +1440,16 @@ public class DocPublishApprovalTrigger {
 ```
 
 - [ ] **Step 3: Controller 改为走 Guard，返回真实发布态（F13：现在硬编码字符串）**
+
+Controller 当前字段只有 `WorkflowInstanceService instanceService`（`DocPublishApprovalController.java:31`），需新增两个：
+
+```java
+private final WorkflowInstanceService instanceService;
+/** 按 documentId 反查管道任务 ID（后置段续跑键） */
+private final DocumentPipelineService pipelineService;
+/** 送审公共校验（与自动触发监听器共用） */
+private final DocPublishSubmitGuard submitGuard;
+```
 
 ```java
 @PostMapping("/{id}/publish-approval")
@@ -1469,22 +1651,36 @@ public WorkflowApprovalService.ApproveResult resumeRetry(@PathVariable Long id,
 
 - [ ] **Step 4: `createTask` 携带 `documentId` + 结构化 payload（§5.3）**
 
-`WorkflowInstanceService` 两处调用点（`:86` start、`:117` resume）传入业务文档 ID —— `InterruptionMetadata` 拿不到，start 从 `initState.get("documentId")` 取、resume 从 `updates` 拿不到则传 `null`：
+`createTask` 当前签名 5 参、payload 裸存 `im.toString()`（`WorkflowApprovalService.java:43-55`）。调用方**只有** `WorkflowInstanceService` 两处（`:86` start、`:117` resume，已 grep 确认），改法：
 
 ```java
-// start 内：initState 已含 documentId（web 侧 DocPublishKeys.DOCUMENT_ID 的字面量同名约定）
-Long documentId = asLong(initState.get("documentId"));
+// start 内（:86）：initState 已含 documentId（web 侧 DocPublishKeys.DOCUMENT_ID 的字面量同名约定）
+Long documentId = asLong(init.get("documentId"));
 Long taskId = approvalService.createTask(instanceId, node,
         registry.approverRoleOf(graphId, node), im, tenantId, documentId);
 ```
-`createTask` 新签名末尾加 `Long documentId`，**保留原 5 参重载委托 `documentId=null`**（其它图无需传）。先 `grep -rn "createTask(" --include=*.java .` 确认调用方只有 `WorkflowInstanceService`。方法体内：
+`resume` 内（`:117`）传 `asLong(updates.get("documentId"))`，取不到即为 `null` —— 发布审批图只有一个门节点，`resume` 后不再有第二个门，**不会**新建单，故 `null` 是正确语义而非缺陷。
+
+`createTask` 新签名末尾加 `Long documentId`，**保留原 5 参重载委托 `documentId=null`**：
+
+```java
+public Long createTask(Long instanceId, String nodeId, String role,
+                       InterruptionMetadata im, Long tenantId) {
+    return createTask(instanceId, nodeId, role, im, tenantId, null);
+}
+```
+方法体内在 `mapper.insert(t)` 之前加：
 
 ```java
 t.setDocumentId(documentId);
-// payload 只放结构化业务字段：原实现裸存 im.toString()，前端无法渲染。
-// 若需保留 im 原文用于排障，必须做 JSON 转义后再拼，否则会产出非法 JSON。
-t.setPayloadJson(documentId == null ? null : "{\"documentId\":" + documentId + "}");
+// payload 只放结构化业务字段：原实现裸存 im.toString()，前端列表无法渲染。
+// 如需保留 im 原文用于排障，必须做 JSON 转义后再拼，否则会产出非法 JSON。
+t.setPayloadJson(documentId == null ? (im != null ? im.toString() : null)
+                                    : "{\"documentId\":" + documentId + "}");
 ```
+`asLong` 为本类私有工具（`Number`/`String` 两路解析，非法值返回 `null`，**不得抛异常**——payload 解析失败不能让整个流程 start 失败）。
+
+> 命名约定风险：workflow 不能依赖 web 的 `DocPublishKeys`（R1 依赖方向），故用字面量 `"documentId"`。实施时在 `DocPublishKeys.DOCUMENT_ID` 上加一行注释「workflow 侧按同名字面量读取，改名需同步」，并先 `grep -n "DOCUMENT_ID =" company-rag-web/src/main/java/com/company/rag/web/workflow/DocPublishKeys.java` 确认现值确实是 `documentId`；若不等，**以 workflow 读取的字面量为准去改 web 常量值**，并在 PR 描述里写明。
 
 - [ ] **Step 5: 测试**（`WorkflowApprovalDecisionTest`，mock `WorkflowApprovalTaskMapper` + `WorkflowInstanceService`；或复用 `WorkflowInfraIntegrationTest` 的 Testcontainers 装配）
 - 正常：`approve(id, true)` → 落 `APPROVED` + `decided_at` 非空；`reject(id,"内容不合规")` → 落 `REJECTED` + `decision_reason="内容不合规"` + `resume` 收到 `approved=false`（`ArgumentCaptor<Map>`）。
@@ -1533,7 +1729,7 @@ long countHistory(@Param("tenantId") Long tenantId,
                   @Param("status") String status,
                   @Param("documentId") Long documentId);
 
-/** 在途 PENDING 单计数（§4.7 幂等去重，Task 11 依赖） */
+/** 在途 PENDING 单计数（§4.7 幂等去重）—— **已在 Task 11 Step 0 添加，此处仅确认存在，勿重复定义** */
 @Select("SELECT COUNT(*) FROM workflow_approval_task "
         + "WHERE document_id = #{documentId} AND status = 'PENDING'")
 Long countInFlightByDocumentId(@Param("documentId") Long documentId);
@@ -1597,6 +1793,16 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-workflow -Dtest=ApprovalHistoryQu
 - Modify: `company-rag-document/.../service/impl/DocumentParseServiceImpl.java:164`
 - Test: `company-rag-document/src/test/java/com/company/rag/document/DocumentDeleteGuardTest.java`
 
+- [ ] **Step 0: 补依赖注入（否则编译不过）**
+
+`DocumentParseServiceImpl` 当前字段只有 `vectorStore/splitters/documentMapper/chunkMapper/jdbcTemplate/eventPublisher`（`:48-53`），需新增：
+
+```java
+/** 发布态唯一读源（只读 currentPublishStatus，删除保护不写发布态） */
+private final DocumentPublishService publishService;
+```
+> 该类是 `@RequiredArgsConstructor`，加 `final` 即进构造器。注意 `DocumentPublishServiceImpl` 不依赖 `DocumentParseService`，**不会成环**；但 `ChunkStep` 依赖 `DocumentParseService`，实施后若报环，说明有人把 publishService 反向注入了 step，需回退检查。
+
 - [ ] **Step 1: 删除前拦截（只读权威源，不掺 `status`）**
 
 ```java
@@ -1633,20 +1839,31 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=DocumentDeleteGua
 **Files:**
 - Modify: `company-rag-workflow/.../job/WorkflowReconcileJob.java`（注意包名是 `workflow/job`，**不是** `workflow/scheduler`）
 - Create: `company-rag-web/.../workflow/DocPublishExpiryListener.java`
-- Modify: Task 1 的 `ApprovalExpiredEvent`（补 `schema` 字段）
 - Test: `company-rag-workflow/src/test/java/com/company/rag/workflow/job/WorkflowReconcileJobTest.java`
 
-- [ ] **Step 1: `ApprovalExpiredEvent` 带 schema（不依赖发布线程的 ThreadLocal）**
+- [ ] **Step 0: 补依赖注入（否则编译不过）**
 
-构造参数为 `(source, documentId, tenantId, approvalTaskId, schema)`。原因：定时线程虽在 `finally TenantContext.clear()` 之前发布事件，但**跨模块依赖调用方线程的 ThreadLocal 不可靠**；显式带 schema 才能让监听器与 `DocPublishApprovalTrigger` 用同一套 `TenantContextSnapshot.of(...).apply()` 纪律。
+`WorkflowReconcileJob` 当前字段只有 `tenantService/taskMapper/instanceMapper` + `timeoutHours`（`WorkflowReconcileJob.java:31-34`），需新增：
+
+```java
+/** 超时事件发布：workflow 不得依赖 document（R1），经 common 层事件解耦 */
+private final ApplicationEventPublisher eventPublisher;
+```
+> 该类用 `@RequiredArgsConstructor`，加 `final` 即进构造器。`@Scheduled` 定时类新增构造依赖无成环风险（`ApplicationEventPublisher` 由容器内建提供）。
+
+- [ ] **Step 1: `ApprovalExpiredEvent` 的 `schema` 字段**
+
+已在 **Task 1 Step 3** 一并定义（构造参数 `(source, documentId, tenantId, approvalTaskId, schema)`），本 Task 不再改事件类，只确认字段齐备。原因：定时线程虽在 `finally TenantContext.clear()` 之前发布事件，但**跨模块依赖调用方线程的 ThreadLocal 不可靠**，必须显式带 schema。
 
 - [ ] **Step 2: Job 置位成功后发事件（不重复实现置位逻辑）**
 
-在 `reconcile()` 循环内、`instanceMapper.updateById(u)` 之后追加：
+在 `reconcile()` 循环内、`instanceMapper.updateById(u)` 之后追加（`t` 是外层 `Tenant`、`task` 是内层 `WorkflowApprovalTask`，与实码变量名一致）：
 
 ```java
 // 联动回写文档发布态：workflow 不得依赖 document（R1），故经 common 层事件解耦。
 // documentId 为空表示非文档类审批（通用流程），无需回写。
+// schema 取外层 Tenant.getSchemaName()（与 :54 的 TenantContext.setSchema(t.getSchemaName()) 同源），
+// 不要从 WorkflowInstance 取——该实体没有 schemaName 字段。
 if (task.getDocumentId() != null) {
     eventPublisher.publishEvent(new ApprovalExpiredEvent(this, task.getDocumentId(),
             t.getId(), task.getId(), t.getSchemaName()));
