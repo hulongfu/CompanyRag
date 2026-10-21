@@ -1,6 +1,7 @@
 package com.company.rag.workflow.job;
 
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.company.rag.common.event.ApprovalExpiredEvent;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.model.Tenant;
 import com.company.rag.tenant.service.TenantService;
@@ -9,6 +10,8 @@ import com.company.rag.workflow.domain.model.WorkflowInstance;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -31,16 +34,22 @@ public class WorkflowReconcileJob {
     private final TenantService tenantService;
     private final WorkflowApprovalTaskMapper taskMapper;
     private final WorkflowInstanceMapper instanceMapper;
+    /** 超时事件发布：workflow 不得依赖 document（R1），经 common 层事件解耦 */
+    private final ApplicationEventPublisher eventPublisher;
     private volatile long timeoutHours = DEFAULT_TIMEOUT_HOURS;
 
     public WorkflowReconcileJob(TenantService tenantService,
                                 WorkflowApprovalTaskMapper taskMapper,
-                                WorkflowInstanceMapper instanceMapper) {
+                                WorkflowInstanceMapper instanceMapper,
+                                ApplicationEventPublisher eventPublisher) {
         this.tenantService = tenantService;
         this.taskMapper = taskMapper;
         this.instanceMapper = instanceMapper;
+        this.eventPublisher = eventPublisher;
     }
 
+    /** 超时阈值（小时）：默认 24 与既有常量一致，本期仅新增配置入口（§6.3） */
+    @Value("${publish.approval.timeout-hours:24}")
     public void setTimeoutHours(long timeoutHours) {
         this.timeoutHours = timeoutHours;
     }
@@ -61,6 +70,14 @@ public class WorkflowReconcileJob {
                     u.setStatus("EXPIRED");
                     u.setUpdatedAt(LocalDateTime.now());
                     instanceMapper.updateById(u);
+                    // 联动回写文档发布态：workflow 不得依赖 document（R1），故经 common 层事件解耦。
+                    // documentId 为空表示非文档类审批（通用流程），无需回写。
+                    // schema 取外层 Tenant.getSchemaName()，与上面 TenantContext.setSchema 同源；
+                    // WorkflowInstance 没有 schemaName 字段，不能从它取。
+                    if (task.getDocumentId() != null) {
+                        eventPublisher.publishEvent(new ApprovalExpiredEvent(this, task.getDocumentId(),
+                                t.getId(), task.getId(), t.getSchemaName()));
+                    }
                 }
                 if (!expired.isEmpty()) {
                     log.info("workflow reconcile: tenant={} expiredTasks={}", t.getId(), expired.size());
