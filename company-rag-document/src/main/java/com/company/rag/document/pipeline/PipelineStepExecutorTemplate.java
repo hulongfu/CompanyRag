@@ -167,6 +167,44 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         }
     }
 
+    /**
+     * 执行后置段（审批通过后的向量化）并收尾。
+     *
+     * <p>与 {@link #processTask} 的差异：不重跑前置段；成功后置 SUCCESS 并 markPublished；
+     * <b>失败时置 FAILED 后向上抛</b>（调用方是异步线程，异常落管道线程日志；
+     * publish_status 停在 PUBLISHING 即「生效失败」的可观测标记，人工走 retryStep 恢复）。</p>
+     */
+    @Override
+    public PipelineStatus processPostFlow(PipelineTask task) {
+        UUID taskId = task.getTaskId();
+        String[] lastStep = new String[1];
+        try {
+            TenantContextSnapshot snapshot = task.getTenantSnapshot();
+            if (snapshot == null) {
+                throw new IllegalStateException("任务缺少租户上下文快照");
+            }
+            snapshot.apply();
+            assertFailClosed(task);
+            ensureState(task);
+            runSteps(task, List.of(new Step(vectorizeStep, PipelineStatus.VECTORIZING)), lastStep);
+            success(task, taskId);
+            publishService.markPublished(task.getDocumentId(), task.getTenantId());
+            return PipelineStatus.SUCCESS;
+        } catch (PipelineNotFoundAfterDelete e) {
+            log.warn("文档已删除，清理管道状态（后置段） | taskId={} | reason={}", taskId, e.getMessage());
+            stateMapper.deleteById(taskId);
+            return null;
+        } catch (Exception e) {
+            log.error("后置段失败 | taskId={} | documentId={} | error={}",
+                    taskId, task.getDocumentId(), e.getMessage(), e);
+            fail(task, taskId, lastStep[0], e);
+            throw e instanceof RuntimeException re ? re : new IllegalStateException(e);
+        } finally {
+            // 与 submitPostFlow 的 finally 重复但无害（clear() 幂等）；保留是为了让本方法被同步调用（测试/补偿）时同样安全
+            TenantContext.clear();
+        }
+    }
+
     // ---------------- 横切工具方法 ----------------
 
     /**

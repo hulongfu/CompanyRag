@@ -3,12 +3,15 @@ package com.company.rag.document.pipeline;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.company.rag.document.entity.Document;
 import com.company.rag.document.mapper.DocumentMapper;
+import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
@@ -16,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -32,6 +36,10 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
     private final DocumentMapper documentMapper;
     private final DocumentPipelineStateMapper stateMapper;
     private final AsyncDocumentPipelineExecutor executor;
+    /** 后置段执行（processPostFlow）。注入接口而非模板类，与 executor 保持同一来源 */
+    private final DocumentPipelineProcessor processor;
+    /** 发布态唯一写入口（retryStep 分流时要按失败步骤回写发布态） */
+    private final DocumentPublishService publishService;
 
     @Value("${document.pipeline.file-temp-dir:./data/uploads}")
     private String fileTempDir;
@@ -151,6 +159,67 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
                 .build();
         executor.submit(task);
         log.info("文档管道任务补跑已提交 | taskId={} | documentId={}", taskId, state.getDocumentId());
+    }
+
+    @Override
+    public PipelineStatus resumeVectorize(UUID taskId, Long tenantId) {
+        DocumentPipelineState state = stateMapper.selectOne(
+                new LambdaQueryWrapper<DocumentPipelineState>()
+                        .eq(DocumentPipelineState::getTaskId, taskId)
+                        .eq(DocumentPipelineState::getTenantId, tenantId));
+        if (state == null) {
+            throw new IllegalStateException("管道任务不存在或不属于当前租户: " + taskId);
+        }
+        // 准入判据只有 state.status：投递发生在 approve 事务内，pipeline 线程可能先于事务提交开跑，
+        // 此时 markPublishing 尚不可见，校验 publish_status 会必然误失败（§4.3 R13）
+        if (!PipelineStatus.PENDING_APPROVAL.name().equals(state.getStatus())
+                && !PipelineStatus.VECTORIZING.name().equals(state.getStatus())) {
+            throw new IllegalStateException("仅待审批/向量化中的任务可续跑后置段，当前状态=" + state.getStatus());
+        }
+        Document doc = documentMapper.selectById(state.getDocumentId());
+        if (doc == null) {
+            throw new IllegalStateException("文档不存在，无法续跑后置段: " + state.getDocumentId());
+        }
+        TenantContextSnapshot snapshot = TenantContextSnapshot.captureNow();
+        String schema = snapshot.getSchema() != null ? snapshot.getSchema() : TenantContext.getSchema();
+        PipelineTask task = PipelineTask.builder()
+                .taskId(taskId)
+                .documentId(state.getDocumentId())
+                .tenantId(tenantId)
+                .expectedSchema(schema)
+                .fileRef(doc.getFilePath())
+                .fileName(doc.getFileName())
+                .tenantSnapshot(snapshot)
+                .build();
+        return processor.processPostFlow(task);
+    }
+
+    @Override
+    public void submitVectorize(UUID taskId, Long tenantId) {
+        // 快照必须在调用线程捕获（此时租户上下文有效），worker 线程内再 apply
+        TenantContextSnapshot snapshot = TenantContextSnapshot.captureNow();
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            executor.submitPostFlow(taskId, tenantId, snapshot);   // 无事务：直接投递
+            return;
+        }
+        // 必须在 approve 事务提交后投递：事务内投递会让 pipeline 线程读到未提交的发布态，
+        // 重则 pipeline 先提交 PUBLISHED、approve 随后提交 PUBLISHING，把状态永久覆盖回「生效中」（§4.5 R13）
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                executor.submitPostFlow(taskId, tenantId, snapshot);   // 拒绝异常原样上抛 → R10 不回滚，交启动补偿 R14
+            }
+        });
+    }
+
+    @Override
+    public UUID findTaskIdByDocumentId(Long documentId, Long tenantId) {
+        List<DocumentPipelineState> list = stateMapper.selectList(
+                new LambdaQueryWrapper<DocumentPipelineState>()
+                        .eq(DocumentPipelineState::getDocumentId, documentId)
+                        .eq(DocumentPipelineState::getTenantId, tenantId)
+                        .orderByDesc(DocumentPipelineState::getCreateTime));
+        return list.isEmpty() ? null : list.get(0).getTaskId();
     }
 
     private String suffixOf(String fileName) {

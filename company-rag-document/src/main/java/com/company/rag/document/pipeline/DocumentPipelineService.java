@@ -29,4 +29,23 @@ public interface DocumentPipelineService {
      * @throws IllegalStateException 非 FAILED 或不属于当前租户时
      */
     void retryStep(UUID taskId, Long tenantId);
+
+    /**
+     * 后置段入口：审批通过后执行向量化并收尾为已发布。
+     *
+     * @param tenantId 显式租户收敛（异步线程无请求上下文）
+     * @throws IllegalStateException state 不存在、租户不符或 status ∉ {PENDING_APPROVAL, VECTORIZING}
+     */
+    PipelineStatus resumeVectorize(UUID taskId, Long tenantId);
+
+    /**
+     * 投递后置段：注册到当前事务的 afterCommit，提交后才真正入队管道线程池。
+     * 无事务上下文时直接投递（兜底，便于测试与非事务调用方）。
+     *
+     * @throws java.util.concurrent.RejectedExecutionException afterCommit 阶段线程池队列满时向上抛（不得吞，见 §4.5）
+     */
+    void submitVectorize(UUID taskId, Long tenantId);
+
+    /** 按 documentId 找最新管道任务 ID（送审入口需要 taskId 才能续跑后置段）；无记录返回 null。 */
+    UUID findTaskIdByDocumentId(Long documentId, Long tenantId);
 }
