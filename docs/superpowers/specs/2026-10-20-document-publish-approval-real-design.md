@@ -240,10 +240,10 @@ WorkflowReconcileJob                     ② DocPublishExpiryListener(@EventList
 
 - **免审（默认）**：`FULL_FLOW = PARSE→CHUNK→INGEST→VECTORIZE`，成功后 `success(task)` **并调 `publishService.markPublished(documentId, tenantId)`**（修 S3：默认模式也必须写权威发布态）。
 - **需审批**：
-  - **前置段** `PRE_FLOW = PARSE→CHUNK→INGEST`，结束后：
-    1. `publishService.markPendingApproval(documentId, tenantId)`（写权威发布态）；
-    2. `pushState(task, taskId, PENDING_APPROVAL, "INGEST")`（写执行进度）；
-    3. `publishEvent(new DocumentChunkReadyEvent(...))`；
+  - **前置段** `PRE_FLOW = PARSE→CHUNK→INGEST`，结束后按 **state → publish_status → 事件** 顺序执行：
+    1. `pushState(task, taskId, PENDING_APPROVAL, "INGEST")`（先落执行进度）；
+    2. `publishService.markPendingApproval(documentId, tenantId)`（再写权威发布态）；
+    3. `publishEvent(new DocumentChunkReadyEvent(...))`（最后发通知）；
     4. 返回（不置 SUCCESS/FAILED）。
   - **后置段** `POST_FLOW = VECTORIZE`，由新增 `resumeVectorize` 执行，成功后 `success(task)` **并调 `markPublished`**（D9：生效落点从 `applyResult` 移到这里）。
 
