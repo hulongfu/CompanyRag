@@ -146,6 +146,7 @@ data:
         title VARCHAR(256),
         chunk_count INTEGER DEFAULT 0,
         status INTEGER DEFAULT 0,            -- -1 失败 0 待处理 1 已切分 2 已向量化
+        publish_status VARCHAR(32) NOT NULL DEFAULT 'NONE',  -- 发布审批状态 NONE/PENDING_APPROVAL/PUBLISHING/PUBLISHED/REJECTED/EXPIRED
         error_msg TEXT,
         create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -203,6 +204,61 @@ data:
     CREATE INDEX idx_session_feedback ON rag_session(tenant_id, feedback);
     CREATE INDEX idx_chunk_content_trgm ON doc_chunk USING gin (content gin_trgm_ops);
     CREATE INDEX idx_document_title_trgm ON rag_document USING gin (title gin_trgm_ops);
+
+    -- 通用审批工作流表（发布审批依赖）
+    -- 单一 DDL 源：company-rag-common 模块 constant.WorkflowDdl
+    -- 新建租户由 TenantServiceImpl.buildWorkflowTableSql 渲染，存量租户由
+    -- SchemaMigrationConfig.migrateWorkflowTables 启动兜底，此处仅为结构存档
+    CREATE TABLE workflow_instance (
+        id BIGSERIAL PRIMARY KEY,
+        tenant_id BIGINT NOT NULL,
+        graph_id VARCHAR(128) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        current_node VARCHAR(128),
+        interrupted_at VARCHAR(128),
+        thread_id VARCHAR(256) NOT NULL,
+        created_by VARCHAR(64),
+        created_at TIMESTAMP DEFAULT now(),
+        updated_at TIMESTAMP DEFAULT now()
+    );
+
+    CREATE TABLE workflow_approval_task (
+        id BIGSERIAL PRIMARY KEY,
+        tenant_id BIGINT NOT NULL,
+        instance_id BIGINT NOT NULL,
+        node_id VARCHAR(128) NOT NULL,
+        approver_role VARCHAR(64) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        payload_json TEXT,
+        decision_reason VARCHAR(512) NULL,
+        document_id BIGINT NULL,
+        decided_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT now()
+    );
+
+    CREATE INDEX idx_wf_inst_status ON workflow_instance (tenant_id, status);
+    CREATE INDEX idx_wf_task_tenant_status ON workflow_approval_task (tenant_id, status);
+    CREATE INDEX idx_wf_task_instance ON workflow_approval_task (instance_id);
+    -- 并发去重的唯一可靠防线：同一文档只允许一张待审批单（全仓无 RLock，「查后插」必然有竞态）
+    CREATE UNIQUE INDEX idx_wf_task_pending_doc ON workflow_approval_task (document_id)
+        WHERE status = 'PENDING' AND document_id IS NOT NULL;
+
+    ALTER TABLE workflow_instance ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE workflow_instance FORCE ROW LEVEL SECURITY;
+    ALTER TABLE workflow_approval_task ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE workflow_approval_task FORCE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS tenant_isolation_wf_instance ON workflow_instance;
+    CREATE POLICY tenant_isolation_wf_instance ON workflow_instance
+        FOR ALL
+        TO company_rag_app
+        USING (tenant_id = current_tenant_id())
+        WITH CHECK (tenant_id = current_tenant_id());
+    DROP POLICY IF EXISTS tenant_isolation_wf_task ON workflow_approval_task;
+    CREATE POLICY tenant_isolation_wf_task ON workflow_approval_task
+        FOR ALL
+        TO company_rag_app
+        USING (tenant_id = current_tenant_id())
+        WITH CHECK (tenant_id = current_tenant_id());
 
     -- 行级安全策略（移除 postgres 后门，增加 WITH CHECK + FORCE RLS）
     -- 注意：vector_store 表不使用 RLS，仅通过 Schema 隔离

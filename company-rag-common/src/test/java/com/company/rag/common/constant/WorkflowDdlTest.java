@@ -1,0 +1,87 @@
+package com.company.rag.common.constant;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.junit.jupiter.api.Test;
+
+/**
+ * {@link WorkflowDdl} 单元测试。
+ *
+ * <p>该模板是三处结构的单一来源（新建租户 TenantServiceImpl、存量租户启动 runner、
+ * V6 手动迁移），一旦占位符展开出错，会让存量租户与新租户结构静默漂移，故重点验证
+ * 「schema 渲染到每一个限定名」与「无残留占位符」。</p>
+ */
+class WorkflowDdlTest {
+
+    private static final Pattern PLACEHOLDER = Pattern.compile("%(?:\\d+\\$)?s");
+
+    @Test
+    void build_containsBothTablesAndKeyParts() {
+        String ddl = WorkflowDdl.build("tenant_a");
+
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.workflow_instance"));
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.workflow_approval_task"));
+        assertTrue(ddl.contains("idx_tenant_a_wf_inst_status"));
+        assertTrue(ddl.contains("idx_tenant_a_wf_task_tenant_status"));
+        assertTrue(ddl.contains("idx_tenant_a_wf_task_instance"));
+        assertTrue(ddl.contains("ENABLE ROW LEVEL SECURITY"));
+        assertTrue(ddl.contains("FORCE ROW LEVEL SECURITY"));
+        assertTrue(ddl.contains("tenant_isolation_wf_instance"));
+        assertTrue(ddl.contains("tenant_isolation_wf_task"));
+        assertTrue(ddl.contains("current_tenant_id()"));
+        assertTrue(ddl.contains("GRANT USAGE, SELECT ON SEQUENCE tenant_a.workflow_instance_id_seq"));
+        assertTrue(ddl.contains("GRANT USAGE, SELECT ON SEQUENCE tenant_a.workflow_approval_task_id_seq"));
+    }
+
+    @Test
+    void build_containsApprovalReadabilityColumnsAndPartialUniqueIndex() {
+        String ddl = WorkflowDdl.build("tenant_a");
+
+        // 审批可读性两列（decision_reason 供列表页直接展示理由，document_id 供去重与反查）
+        assertTrue(ddl.contains("decision_reason VARCHAR(512) NULL"));
+        assertTrue(ddl.contains("document_id BIGINT NULL"));
+        // 并发去重唯一防线：部分唯一索引必须带 WHERE 条件，否则会禁掉同一文档的历史审批记录
+        assertTrue(ddl.contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_tenant_a_wf_task_pending_doc "
+                + "ON tenant_a.workflow_approval_task (document_id)"));
+        assertTrue(ddl.contains("WHERE status = 'PENDING' AND document_id IS NOT NULL"));
+    }
+
+    @Test
+    void build_leavesNoUnrenderedPlaceholder() {
+        String ddl = WorkflowDdl.build("tenant_abc_123");
+        Matcher matcher = PLACEHOLDER.matcher(ddl);
+        assertFalse(matcher.find(), "模板存在未渲染的占位符：索引式 %1$s 被误改为普通 %s 时只会填第一个");
+    }
+
+    @Test
+    void build_rendersSchemaIntoEverySchemaQualifiedName() {
+        String schema = "tenant_7";
+        String ddl = WorkflowDdl.build(schema);
+        // 每张表/索引/策略/grant 都必须落在指定 schema 下，漏一处会建到 public 造成跨租户可见
+        int occurrences = ddl.split(schema, -1).length - 1;
+        assertTrue(occurrences >= 20, "schema 名出现次数异常，疑似有未限定 schema 的对象：" + occurrences);
+        assertFalse(ddl.contains(" public.workflow"));
+    }
+
+    @Test
+    void build_isIdempotentReplaySafe() {
+        // 启动 runner 每次启动都会重放，模板内不得出现无 IF NOT EXISTS 的 CREATE / 裸 DROP
+        String ddl = WorkflowDdl.build("tenant_a");
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS"));
+        assertTrue(ddl.contains("CREATE INDEX IF NOT EXISTS"));
+        assertTrue(ddl.contains("CREATE UNIQUE INDEX IF NOT EXISTS"));
+        assertTrue(ddl.contains("DROP POLICY IF EXISTS"));
+        assertEquals(2, ddl.split("CREATE TABLE IF NOT EXISTS", -1).length - 1);
+    }
+
+    @Test
+    void build_doesNotValidateSchemaName() {
+        // 校验责任归属明确：本类只做渲染，schema 名白名单校验在 TenantServiceImpl.buildWorkflowTableSql
+        // 与 SchemaMigrationConfig.forAllTenantSchemas 各自完成，故这里固化「不校验」的行为
+        assertTrue(WorkflowDdl.build("bad; DROP TABLE x").contains("bad; DROP TABLE x.workflow_instance"));
+    }
+}

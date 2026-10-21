@@ -2,6 +2,7 @@ package com.company.rag.tenant.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.company.rag.common.constant.EvalRegressionReportDdl;
+import com.company.rag.common.constant.WorkflowDdl;
 import com.company.rag.common.exception.BizException;
 import com.company.rag.common.security.SecurityUser;
 import com.company.rag.common.service.AuditLogService;
@@ -193,6 +194,7 @@ public class TenantServiceImpl implements TenantService {
                 title VARCHAR(256),
                 chunk_count INTEGER DEFAULT 0,
                 status INTEGER DEFAULT 0,
+                publish_status VARCHAR(32) NOT NULL DEFAULT 'NONE',
                 error_msg TEXT,
                 create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -330,53 +332,15 @@ public class TenantServiceImpl implements TenantService {
      *
      * <p>表结构与 design spec §5.1 一致：保留 {@code tenant_id} 列供审计；id 用 BIGSERIAL 以配合
      * 实体 {@code IdType.AUTO} 自增。RLS 与既有业务表同构，policy 基于 {@code current_tenant_id()}。</p>
+     *
+     * <p>DDL 文本取自 {@link WorkflowDdl} 单一来源：存量租户的启动兜底 runner
+     * （bootstrap SchemaMigrationConfig）渲染同一份模板，避免两处结构漂移。</p>
      */
     String buildWorkflowTableSql(String schemaName) {
         if (schemaName == null || !schemaName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
             throw new BizException("非法Schema名称: " + schemaName);
         }
-        String inst = schemaName + ".workflow_instance";
-        String task = schemaName + ".workflow_approval_task";
-        return ""
-                + "CREATE TABLE IF NOT EXISTS " + inst + " ("
-                + "  id BIGSERIAL PRIMARY KEY,"
-                + "  tenant_id BIGINT NOT NULL,"
-                + "  graph_id VARCHAR(128) NOT NULL,"
-                + "  status VARCHAR(32) NOT NULL,"
-                + "  current_node VARCHAR(128),"
-                + "  interrupted_at VARCHAR(128),"
-                + "  thread_id VARCHAR(256) NOT NULL,"
-                + "  created_by VARCHAR(64),"
-                + "  created_at TIMESTAMP DEFAULT now(),"
-                + "  updated_at TIMESTAMP DEFAULT now()"
-                + ");"
-                + "CREATE INDEX IF NOT EXISTS idx_" + schemaName + "_wf_inst_status ON " + inst + " (tenant_id, status);"
-                + "CREATE TABLE IF NOT EXISTS " + task + " ("
-                + "  id BIGSERIAL PRIMARY KEY,"
-                + "  tenant_id BIGINT NOT NULL,"
-                + "  instance_id BIGINT NOT NULL,"
-                + "  node_id VARCHAR(128) NOT NULL,"
-                + "  approver_role VARCHAR(64) NOT NULL,"
-                + "  status VARCHAR(32) NOT NULL,"
-                + "  payload_json TEXT,"
-                + "  decided_at TIMESTAMP,"
-                + "  created_at TIMESTAMP DEFAULT now()"
-                + ");"
-                + "CREATE INDEX IF NOT EXISTS idx_" + schemaName + "_wf_task_tenant_status ON " + task + " (tenant_id, status);"
-                + "CREATE INDEX IF NOT EXISTS idx_" + schemaName + "_wf_task_instance ON " + task + " (instance_id);"
-                // RLS：与既有业务表同构的租户行级隔离（深度防御）
-                + "ALTER TABLE " + inst + " ENABLE ROW LEVEL SECURITY;"
-                + "ALTER TABLE " + inst + " FORCE ROW LEVEL SECURITY;"
-                + "ALTER TABLE " + task + " ENABLE ROW LEVEL SECURITY;"
-                + "ALTER TABLE " + task + " FORCE ROW LEVEL SECURITY;"
-                + "DROP POLICY IF EXISTS tenant_isolation_wf_instance ON " + inst + ";"
-                + "CREATE POLICY tenant_isolation_wf_instance ON " + inst + " "
-                + "  FOR ALL TO company_rag_app "
-                + "  USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());"
-                + "DROP POLICY IF EXISTS tenant_isolation_wf_task ON " + task + ";"
-                + "CREATE POLICY tenant_isolation_wf_task ON " + task + " "
-                + "  FOR ALL TO company_rag_app "
-                + "  USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());";
+        return WorkflowDdl.build(schemaName);
     }
 
     /**

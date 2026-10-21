@@ -1396,3 +1396,48 @@ $ git rev-parse HEAD
 - remote_head_check_command: git ls-remote gitee main; git ls-remote origin main
 - remote_head:            5c45a32fbc7f84e3b56dc75e5bbc284c766a3dff（gitee，与本地 main 一致）/ 5c45a32fbc7f84e3b56dc75e5bbc284c766a3dff（origin/github，与本地 main 一致），两端均与本地 HEAD 一致
 - result:                推送证据完整：本次修复 McpSecurityFilter 用 /mcp 前缀误拦截管理页面 /mcp-status 导致 401（收紧为仅匹配 /mcp 与 /mcp/**），并将 mcp-status 页面返回按钮由「返回管理后台」改为「返回首页」。gitee 与 github(origin) 两端 main 均推送成功，ls-remote 实测远端 HEAD 均为 5c45a32，与本地一致。本次为静态页面与过滤器逻辑修复，未涉及行为性编译验证之外的测试（此前批次 E2E 已验证通过）。本记录仅为 Git Push 证据，不构成发布/部署证据。未跟踪项 data/（运行期上传占位目录）未纳入提交。
+
+### Git Push #24
+
+- record_no:              24
+- push_time:              2026-10-16T17:24:39+08:00
+- commit_type:            BugFix
+- task_id:                0000
+- task_name:              public认证表误启RLS致登录失败
+- commit_hash:            8d98efe459f8b6ea42c23dd72ab461e88537af1a
+- branch:                 feat/deploy-hardening
+- remote:                 gitee + origin(github)
+- staged_files:
+    - company-rag-bootstrap/src/main/java/com/company/rag/bootstrap/SchemaMigrationConfig.java
+    - company-rag-bootstrap/src/main/resources/db/migration/V1__fix_tenant_isolation_security.sql
+    - sql/migrations/V1__fix_tenant_isolation_security.sql
+- commit_message:         BugFix:0000_public认证表误启RLS致登录失败：关闭 public 认证/共享表 RLS 并将启动期无属主 DDL 失败降级为 warn
+- commit_command:         git commit -m "BugFix:0000_public认证表误启RLS致登录失败：关闭 public 认证/共享表 RLS 并将启动期无属主 DDL 失败降级为 warn"
+- commit_exit_code:       0（3 files changed, 104 insertions(+), 9 deletions(-)）
+- push_command:           git push -u gitee feat/deploy-hardening; git push -u origin feat/deploy-hardening
+- push_exit_code:         gitee=0（新建远端分支 feat/deploy-hardening）；github(origin)=FAILED（exit=128，Failed to connect to github.com port 443，连接超时）
+- remote_head_check_command: git ls-remote gitee feat/deploy-hardening; git rev-parse HEAD
+- remote_head:            8d98efe459f8b6ea42c23dd72ab461e88537af1a（gitee，与本地 HEAD 一致）/ github(origin) 无法访问（连接超时，未能核验，本次提交未同步）
+- result:                推送证据部分完整：本次修复「以生产身份 company_rag_app 启动后登录报『用户不存在：admin』」——根因是 public.sys_user 处于「RLS 启用 + 零策略」状态，非属主且无 BYPASSRLS 的应用用户被 RLS 过滤掉全部行（与 vector_store 同类静默陷阱）。改动含两部分：(1) 两份 V1 迁移新增 2.1 段，对 public.sys_user/sys_tenant/sys_user_tenant_rel 显式 DISABLE + NO FORCE ROW LEVEL SECURITY 并补 audit_log 授权，由 superuser 执行且幂等；(2) SchemaMigrationConfig 新增 isOwnerPrivilegeError 私有辅助，将 7 处启动期兜底 DDL runner 的「must be owner / permission denied」类失败由 error 降级为 warn，保留真正建表失败的 error 可见性。验证为窄范围实跑：SchemaMigrationConfig 所在 bootstrap 模块编译通过；关键词召回相关单测 26 例（KeywordExtractorTest 8 / FullTextRetrieverBuildTsQueryTest 8 / FullTextRetrieverSqlTest 5 / FuzzyRetrieverSqlTest 5）全绿；bootstrap 全量上下文真库 IT KeywordRetrievalWiringIT 在注入 RAG_APP_DB_USER/RAG_APP_DB_PASSWORD 后 8 用例全部执行且 0 失败 0 错误 0 跳过（含以 company_rag_app 身份实读 vector_store 可见数据）；未跑全量套件。数据库侧已用 superuser 对当前容器执行 ALTER ... DISABLE ROW LEVEL SECURITY 并以 company_rag_app 实测可读到 admin 及其 8 条租户关联。gitee 端 feat/deploy-hardening 推送成功且 ls-remote 实测与本地一致；github(origin) 因网络无法连接推送失败，待网络恢复后补推。本记录仅为 Git Push 证据，不构成发布/部署证据。
+
+## 部署依赖（2026-10-20 文档发布审批闭环上线清单）
+
+发布审批闭环（设计 `docs/superpowers/specs/2026-10-20-document-publish-approval-real-design.md`）上线时必须满足以下两条，否则功能不可用或行为与上线前不一致：
+
+1. **生产环境必须由 DBA 以 superuser 执行 `sql/migrations/V6__document_approval_readability.sql`。**
+   - 原因：Flyway 已在 bootstrap 中被 exclude，V6 不会自动执行；应用侧兜底是
+     `SchemaMigrationConfig.migrateWorkflowTables` / `migratePublishStatusBackfill` 两个启动 runner，
+     但 production 以非属主 `company_rag_app` 连接时，`CREATE TABLE / ALTER TABLE / CREATE POLICY`
+     会因 `must be owner` 被 `isOwnerPrivilegeError` 降级为 **warn 并跳过**，结构不会落地。
+   - 后果（不执行时）：启动日志只有 warn，审批入口点进去直接报 `relation "tenant_xxx.workflow_instance" does not exist`。
+   - V6 内容：workflow 两表兜底建表 + `decision_reason`/`document_id` 两列 +
+     `idx_<schema>_wf_task_pending_doc` 部分唯一索引（并发去重唯一可靠防线）+ RLS/policy/grant +
+     免审历史数据回填（`status=2 AND publish_status='NONE'` → `PUBLISHED`）。
+   - 结构单一来源：`company-rag-common` 模块 `constant.WorkflowDdl`（`TenantServiceImpl.buildWorkflowTableSql`
+     与启动 runner 都渲染它，V6 与其逐字段一致）。
+   - 注意：回填 UPDATE 是 DML，启动 runner 用 `company_rag_app` 也能生效；DDL 部分才依赖 superuser。
+
+2. **`PUBLISH_APPROVAL_ENABLED` 默认 `false`（免审模式），行为与上线前完全一致。**
+   - 免审模式下前置段跑完继续向量化并直接 `markPublished`，不创建审批单、不进入 `PENDING_APPROVAL`。
+   - 开启审批（置 `true`）前必须确认第 1 条已落地，且知悉：开启后新上传文档在审批通过前**不会**进入向量库、
+     对检索不可见；审批通过后由后置段异步向量化，生效有秒级延迟（发布态 `PUBLISHING` → `PUBLISHED`）。

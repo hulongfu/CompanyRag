@@ -1,6 +1,7 @@
 package com.company.rag.bootstrap;
 
 import com.company.rag.common.constant.EvalRegressionReportDdl;
+import com.company.rag.common.constant.WorkflowDdl;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.ApplicationRunner;
@@ -442,6 +443,70 @@ public class SchemaMigrationConfig {
                 }
             });
             log.info("vector_store 关闭 RLS 迁移完成：处理 {} 个 schema", processed[0]);
+        };
+    }
+
+    /**
+     * 存量租户补齐工作流两张表（含审批可读性两列与并发去重索引）。
+     *
+     * <p>workflow 两表此前只在新建租户时创建（TenantServiceImpl.buildWorkflowTableSql 仅在
+     * createTenantSchema 调用），V4/V5 均未建，存量租户点审批会直接 relation does not exist。
+     * 本 runner 是存量环境的实际生效路径（Flyway 已 exclude，V6 只是 DBA 手动通道）。</p>
+     *
+     * <p>DDL 与新建租户走同一来源 {@link WorkflowDdl}，故已含 decision_reason / document_id 两列
+     * 与 {@code idx_<schema>_wf_task_pending_doc} 部分唯一索引；对已建表 schema 重放全部为
+     * IF NOT EXISTS / DROP+CREATE POLICY，幂等。</p>
+     */
+    @Bean
+    public ApplicationRunner migrateWorkflowTables() {
+        return args -> {
+            log.info("开始执行 workflow 表迁移...");
+            int[] processed = {0};
+            forAllTenantSchemas(schemaName -> {
+                try {
+                    jdbcTemplate.execute(WorkflowDdl.build(schemaName));
+                    processed[0]++;
+                } catch (Exception e) {
+                    if (isOwnerPrivilegeError(e)) {
+                        log.warn("Schema [{}] 的 workflow 表迁移跳过（无表属主 DDL 权限，需 DBA 以 superuser 执行 V6）：{}",
+                                schemaName, e.getMessage());
+                    } else {
+                        // 建表失败的可见性必须保留：缺表会让该租户点审批直接报错
+                        log.error("Schema [{}] 的 workflow 表迁移失败：{}", schemaName, e.getMessage());
+                    }
+                }
+            });
+            log.info("workflow 表迁移完成：处理 {} 个 schema", processed[0]);
+        };
+    }
+
+    /**
+     * 免审模式历史数据回填：已向量化但发布态停留在 NONE → 收敛为 PUBLISHED。
+     *
+     * <p>publish_status 列上线前的存量已入库文档（status=2）语义上就是「已发布可检索」，
+     * 不回填会让它们在新发布态判定下变成「未发布」，检索可见性发生倒退。</p>
+     */
+    @Bean
+    public ApplicationRunner migratePublishStatusBackfill() {
+        return args -> {
+            log.info("开始执行 rag_document.publish_status 回填...");
+            int[] processed = {0};
+            forAllTenantSchemas(schemaName -> {
+                try {
+                    // UPDATE 是 DML 不是 DDL，company_rag_app 有权限，生产也能真正生效
+                    int updated = jdbcTemplate.update("UPDATE " + schemaName
+                            + ".rag_document SET publish_status = 'PUBLISHED' "
+                            + "WHERE status = 2 AND publish_status = 'NONE'");
+                    if (updated > 0) {
+                        log.info("Schema [{}] 回填 publish_status=PUBLISHED 共 {} 行", schemaName, updated);
+                    }
+                    processed[0]++;
+                } catch (Exception e) {
+                    // 缺列（V5 未执行）或缺表属环境问题，记录后继续下一个 schema，不中断启动
+                    log.warn("Schema [{}] 的 publish_status 回填跳过：{}", schemaName, e.getMessage());
+                }
+            });
+            log.info("rag_document.publish_status 回填完成：处理 {} 个 schema", processed[0]);
         };
     }
 
