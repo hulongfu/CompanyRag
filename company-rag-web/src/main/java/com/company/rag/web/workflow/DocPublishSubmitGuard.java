@@ -38,13 +38,14 @@ public class DocPublishSubmitGuard {
      * @return 送审结果（started=true 表示新起了一个实例；false 表示命中幂等，携带当前发布态）
      */
     public SubmitOutcome submit(Long documentId, Long tenantId, UUID pipelineTaskId) {
-        // 1) 幂等：已在流程中/已上架 → 直接返回当前态，不报错（避免重复点击 409 噪音与状态倒退）
-        if (!publishService.shouldStartApproval(documentId, tenantId)) {
+        // 1) 幂等：仅「生效中 / 已上架」是真重复。待审批<b>不能</b>算命中——审批模式下前置段会先把
+        //    发布态置为 PENDING_APPROVAL 再触发送审，若据此返回则流程永不启动，形成无单死档。
+        if (publishService.isInFlightOrPublished(documentId, tenantId)) {
             return SubmitOutcome.idempotent(publishService.currentPublishStatus(documentId, tenantId));
         }
         // 2) 硬校验：存在 + 租户 + 送审白名单 + chunk 就绪（不通过直接抛 BizException）
         publishService.requirePublishable(documentId, tenantId);
-        // 3) 在途单去重：同一文档只允许一张 PENDING 单
+        // 3) 在途单去重：同一文档只允许一张 PENDING 单，这是幂等的真正判据
         Long inFlight = taskMapper.countInFlightByDocumentId(documentId);
         if (inFlight != null && inFlight > 0) {
             // 有单但发布态还停在白名单内（上次起单后崩溃未落状态），对齐为待审批即可，不重复起流程

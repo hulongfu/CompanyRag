@@ -232,15 +232,24 @@ class DocumentPublishServiceImplTest {
     }
 
     @Test
-    void requirePublishableShouldRejectStatesAlreadyInTheLoop() {
-        for (String status : new String[]{DocumentPublishService.PENDING_APPROVAL,
-                DocumentPublishService.PUBLISHING, DocumentPublishService.PUBLISHED}) {
+    void requirePublishableShouldRejectStatesAlreadyEffective() {
+        // PENDING_APPROVAL 不在此列：审批模式下前置段先置该态再送审，拒绝会让补送审 100% 失败
+        for (String status : new String[]{DocumentPublishService.PUBLISHING,
+                DocumentPublishService.PUBLISHED}) {
             when(documentMapper.selectById(DOC_ID)).thenReturn(doc(status));
 
             assertThatThrownBy(() -> service().requirePublishable(DOC_ID, TENANT_ID))
                     .isInstanceOf(BizException.class)
                     .hasMessageContaining("不可送审");
         }
+    }
+
+    @Test
+    void requirePublishableShouldAllowPendingApproval_forManualResubmit() {
+        when(documentMapper.selectById(DOC_ID)).thenReturn(doc(DocumentPublishService.PENDING_APPROVAL));
+        when(documentChunkMapper.selectCount(any())).thenReturn(3L);
+
+        assertThat(service().requirePublishable(DOC_ID, TENANT_ID).getId()).isEqualTo(DOC_ID);
     }
 
     @Test
@@ -271,19 +280,40 @@ class DocumentPublishServiceImplTest {
                 .hasMessageContaining("不属于当前租户");
     }
 
-    // ---------- shouldStartApproval（自动触发路径的幂等判定） ----------
+    // ---------- isInFlightOrPublished（送审入口的幂等判据） ----------
 
     @Test
-    void shouldStartApprovalShouldBeTrueForWhitelist() {
-        when(documentMapper.selectById(DOC_ID)).thenReturn(doc(DocumentPublishService.EXPIRED));
+    void isInFlightOrPublishedShouldBeFalseForPendingApproval() {
+        // 关键回归：前置段已置 PENDING_APPROVAL，此处必须放行，否则审批流程永不启动
+        when(documentMapper.selectById(DOC_ID)).thenReturn(doc(DocumentPublishService.PENDING_APPROVAL));
 
-        assertThat(service().shouldStartApproval(DOC_ID, TENANT_ID)).isTrue();
+        assertThat(service().isInFlightOrPublished(DOC_ID, TENANT_ID)).isFalse();
     }
 
     @Test
-    void shouldStartApprovalShouldBeFalseWhenAlreadyInProgress() {
-        when(documentMapper.selectById(DOC_ID)).thenReturn(doc(DocumentPublishService.PUBLISHING));
+    void isInFlightOrPublishedShouldBeFalseForResubmittableStates() {
+        for (String status : new String[]{DocumentPublishService.NONE,
+                DocumentPublishService.REJECTED, DocumentPublishService.EXPIRED}) {
+            when(documentMapper.selectById(DOC_ID)).thenReturn(doc(status));
 
-        assertThat(service().shouldStartApproval(DOC_ID, TENANT_ID)).isFalse();
+            assertThat(service().isInFlightOrPublished(DOC_ID, TENANT_ID)).isFalse();
+        }
+    }
+
+    @Test
+    void isInFlightOrPublishedShouldBeTrueWhenEffectiveOrPublished() {
+        for (String status : new String[]{DocumentPublishService.PUBLISHING,
+                DocumentPublishService.PUBLISHED}) {
+            when(documentMapper.selectById(DOC_ID)).thenReturn(doc(status));
+
+            assertThat(service().isInFlightOrPublished(DOC_ID, TENANT_ID)).isTrue();
+        }
+    }
+
+    @Test
+    void isInFlightOrPublishedShouldBeFalseWhenDocumentMissing() {
+        when(documentMapper.selectById(DOC_ID)).thenReturn(null);
+
+        assertThat(service().isInFlightOrPublished(DOC_ID, TENANT_ID)).isFalse();
     }
 }

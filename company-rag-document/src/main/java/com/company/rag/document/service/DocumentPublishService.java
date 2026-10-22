@@ -41,13 +41,15 @@ public interface DocumentPublishService {
     Document requirePublishable(Long documentId, Long tenantId);
 
     /**
-     * 送审入口幂等判定（§4.7）：白名单内返回 true（应继续送审）；
-     * 已处于 PENDING_APPROVAL/PUBLISHING/PUBLISHED 返回 false（应幂等返回当前状态，不报错）。
+     * 送审入口幂等判定（§4.7）：仅 PUBLISHING / PUBLISHED 返回 true（应幂等返回当前状态，不报错）。
      *
-     * <p>与 {@link #requirePublishable} 的分工：自动触发路径（事件监听）用本方法静默跳过，
-     * 手动补送审路径用 requirePublishable 明确报错。</p>
+     * <p><b>为什么 PENDING_APPROVAL 不算幂等命中</b>：审批模式下前置段末端会先
+     * {@code markPendingApproval} 再发 {@code DocumentChunkReadyEvent}，自动送审与手动补送看到的
+     * 第一个状态必然是 PENDING_APPROVAL。若据此判幂等，{@code instanceService.start} 永远不会执行，
+     * 文档将永久停在「待审批但无审批单」的死档态。故幂等判据只能是<b>在途审批单是否存在</b>
+     * （见 {@code DocPublishSubmitGuard}），发布态只用于排除「已在生效中 / 已上架」两种真重复。</p>
      */
-    boolean shouldStartApproval(Long documentId, Long tenantId);
+    boolean isInFlightOrPublished(Long documentId, Long tenantId);
 
     /** 读当前发布态（权威源）；文档不存在或租户不符返回 null。 */
     String currentPublishStatus(Long documentId, Long tenantId);

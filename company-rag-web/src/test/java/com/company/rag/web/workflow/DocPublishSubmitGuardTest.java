@@ -51,7 +51,7 @@ class DocPublishSubmitGuardTest {
     @SuppressWarnings("unchecked")
     void happyPath_marksPendingApprovalThenStartsGraph_withDocumentAndTaskId() {
         UUID taskId = UUID.randomUUID();
-        when(publishService.shouldStartApproval(DOCUMENT_ID, TENANT_ID)).thenReturn(true);
+        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
         when(taskMapper.countInFlightByDocumentId(DOCUMENT_ID)).thenReturn(0L);
         when(instanceService.start(eq(DocPublishWorkflowConfig.GRAPH_ID), any(Map.class)))
                 .thenReturn(WorkflowResult.interrupted(555L, DocPublishNodes.GATE, 999L));
@@ -77,7 +77,7 @@ class DocPublishSubmitGuardTest {
 
     @Test
     void alreadyInFlight_returnsIdempotent_andNeverStartsGraph() {
-        when(publishService.shouldStartApproval(DOCUMENT_ID, TENANT_ID)).thenReturn(true);
+        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
         when(taskMapper.countInFlightByDocumentId(DOCUMENT_ID)).thenReturn(1L);
 
         DocPublishSubmitGuard.SubmitOutcome outcome =
@@ -93,7 +93,7 @@ class DocPublishSubmitGuardTest {
     @Test
     void inFlightCountNull_isTreatedAsNoTicket_andStartsGraph() {
         UUID taskId = UUID.randomUUID();
-        when(publishService.shouldStartApproval(DOCUMENT_ID, TENANT_ID)).thenReturn(true);
+        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
         when(taskMapper.countInFlightByDocumentId(DOCUMENT_ID)).thenReturn(null);
         when(instanceService.start(anyString(), any(Map.class)))
                 .thenReturn(WorkflowResult.interrupted(1L, DocPublishNodes.GATE, 2L));
@@ -105,8 +105,8 @@ class DocPublishSubmitGuardTest {
     }
 
     @Test
-    void shouldNotStart_returnsCurrentStatus_andTouchesNothingElse() {
-        when(publishService.shouldStartApproval(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
+    void alreadyEffective_returnsCurrentStatus_andTouchesNothingElse() {
+        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(true);
         when(publishService.currentPublishStatus(DOCUMENT_ID, TENANT_ID))
                 .thenReturn(DocumentPublishService.PUBLISHED);
 
@@ -123,7 +123,7 @@ class DocPublishSubmitGuardTest {
 
     @Test
     void requirePublishableFails_propagatesAndNeverStartsGraph() {
-        when(publishService.shouldStartApproval(DOCUMENT_ID, TENANT_ID)).thenReturn(true);
+        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
         when(publishService.requirePublishable(DOCUMENT_ID, TENANT_ID))
                 .thenThrow(new BizException("chunk 未就绪"));
 
@@ -138,7 +138,7 @@ class DocPublishSubmitGuardTest {
 
     @Test
     void graphStartFails_leavesPendingApprovalStatusForCompensation() {
-        when(publishService.shouldStartApproval(DOCUMENT_ID, TENANT_ID)).thenReturn(true);
+        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
         when(taskMapper.countInFlightByDocumentId(DOCUMENT_ID)).thenReturn(0L);
         when(instanceService.start(anyString(), any(Map.class)))
                 .thenThrow(new IllegalStateException("graph not compiled"));

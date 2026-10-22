@@ -29,8 +29,17 @@ import java.util.Set;
 @RequiredArgsConstructor
 public class DocumentPublishServiceImpl implements DocumentPublishService {
 
-    /** 可送审的发布态白名单（设计 §4.7 / D11）：未送审、被拒、超时三种 */
-    private static final Set<String> SUBMITTABLE = Set.of(NONE, REJECTED, EXPIRED);
+    /**
+     * 可送审的发布态白名单（设计 §4.7 / D11）。
+     *
+     * <p>PENDING_APPROVAL 必须在白名单内：审批模式下前置段会先置该态再触发送审，
+     * 手动补送看到的正是这个态。真正的重复送审由「在途审批单」判定拦截，不靠发布态。</p>
+     */
+    private static final Set<String> SUBMITTABLE =
+            Set.of(NONE, REJECTED, EXPIRED, PENDING_APPROVAL);
+
+    /** 已在生效中或已上架：再次送审属于真重复，幂等返回当前态 */
+    private static final Set<String> ALREADY_EFFECTIVE = Set.of(PUBLISHING, PUBLISHED);
 
     private final DocumentMapper documentMapper;
     private final DocumentChunkMapper documentChunkMapper;
@@ -61,10 +70,10 @@ public class DocumentPublishServiceImpl implements DocumentPublishService {
     }
 
     @Override
-    public boolean shouldStartApproval(Long documentId, Long tenantId) {
+    public boolean isInFlightOrPublished(Long documentId, Long tenantId) {
         String status = currentPublishStatus(documentId, tenantId);
         // 文档不存在/越权返回 null，交由调用方处理，此处不静默放行
-        return status == null || SUBMITTABLE.contains(status);
+        return status != null && ALREADY_EFFECTIVE.contains(status);
     }
 
     @Override
