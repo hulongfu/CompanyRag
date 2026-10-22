@@ -77,6 +77,24 @@ class DocPublishApplyResultNodeTest {
     }
 
     @Test
+    void approvedWithCheckpointShapedSnapshotMap_stillResolvesTenantAndPublishes() throws Exception {
+        // 跨进程 resume：checkpoint 把 tenantContext 序列化成 JSON，反序列化后是普通 Map 而非快照对象。
+        // 若不还原，审批通过的文档会永久卡在 PENDING_APPROVAL（真机端到端实测踩过）。
+        UUID taskId = UUID.randomUUID();
+        Map<String, Object> data = new HashMap<>();
+        data.put(DocPublishKeys.DOCUMENT_ID, DOCUMENT_ID);
+        data.put(WorkflowKeys.TENANT_CONTEXT,
+                Map.of("tenantId", TENANT_ID.intValue(), "schema", "tenant_7"));
+        data.put(WorkflowKeys.APPROVED, true);
+        data.put(DocPublishKeys.TASK_ID, taskId.toString());
+
+        node.apply(new OverAllState(data));
+
+        verify(publishService).markPublishing(DOCUMENT_ID, TENANT_ID);
+        verify(pipelineService).submitVectorize(taskId, TENANT_ID);
+    }
+
+    @Test
     void approved_marksPublishingBeforeSubmittingVectorize() throws Exception {
         UUID taskId = UUID.randomUUID();
         // 投递时发布态必须已经是 PUBLISHING，否则崩溃窗口内补偿无法按 §4.6 分流识别「生效阶段失败」

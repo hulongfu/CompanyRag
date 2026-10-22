@@ -78,6 +78,50 @@ public final class TenantContextSnapshot {
     }
 
     /**
+     * 从 Map 还原快照（供工作流 checkpoint 反序列化后重建）。
+     *
+     * <p>graph-core 的 PostgresSaver 会把图 state 序列化成 JSON 落库，审批 resume 时
+     * {@code tenantContext} 取回的是普通 Map 而非本类型。若不还原，跨进程重启的审批会在
+     * 节点入口 fail-closed，文档永久卡在待审批。tenantId 缺失即返回 null，交由调用方
+     * fail-fast，绝不带着不完整上下文去写数据。</p>
+     *
+     * @param map checkpoint 中的租户上下文，键名与本类字段一致
+     * @return 还原出的快照；map 为空或无 tenantId 时返回 null
+     */
+    public static TenantContextSnapshot fromMap(java.util.Map<String, Object> map) {
+        Long tenantId = asLong(map == null ? null : map.get("tenantId"));
+        if (tenantId == null) {
+            return null;
+        }
+        return new TenantContextSnapshot(tenantId,
+                asString(map.get("tenantCode")),
+                asLong(map.get("userId")),
+                asString(map.get("schema")),
+                asString(map.get("sessionId")),
+                asString(map.get("traceId")),
+                asString(map.get("spanId")));
+    }
+
+    /** JSON 数字可能是 Integer/Long/Double，宽松取值，解析不出即视为缺失。 */
+    private static Long asLong(Object value) {
+        if (value instanceof Number n) {
+            return n.longValue();
+        }
+        if (value instanceof String s && !s.isBlank()) {
+            try {
+                return Long.parseLong(s.trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static String asString(Object value) {
+        return value == null ? null : String.valueOf(value);
+    }
+
+    /**
      * 将快照写回当前线程的 TenantContext 与日志 MDC。
      *
      * <p>仅写回非空字段，避免覆盖线程中可能存在的其他上下文。

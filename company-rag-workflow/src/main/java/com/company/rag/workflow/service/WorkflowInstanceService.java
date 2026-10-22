@@ -42,7 +42,10 @@ public class WorkflowInstanceService {
 
     /**
      * 启动工作流。要求当前线程已有 TenantContext（schema + tenantId，R1 惰性构造需要）。
-     * 实例 id 由数据库 BIGSERIAL 自增生成（先插入再回填 threadId）。
+     *
+     * <p>实例 id 由 BIGSERIAL 序列<b>预取</b>后显式赋值：thread_id 依赖实例 id
+     * （{@code wf:{tenantId}:{instanceId}}）且列上 NOT NULL，「先插空再回填」会在第一条 INSERT
+     * 就违反约束。预取后一次插入即完整，也省掉一次 updateById 往返。</p>
      */
     public WorkflowResult start(String graphId, Map<String, Object> initState) {
         Long tenantId = TenantContext.getTenantId();
@@ -50,18 +53,17 @@ public class WorkflowInstanceService {
             throw new IllegalStateException("tenantId required for workflow start (WorkflowInstanceService)");
         }
 
-        // 先插入一行以拿到自增主键（BIGSERIAL + IdType.AUTO）
+        Long instanceId = instanceMapper.nextInstanceId();
+        String threadId = "wf:" + String.valueOf(tenantId) + ":" + instanceId;
         WorkflowInstance inst = new WorkflowInstance();
+        inst.setId(instanceId);
         inst.setTenantId(tenantId);
         inst.setGraphId(graphId);
         inst.setStatus("RUNNING");
+        inst.setThreadId(threadId);
         inst.setCreatedAt(LocalDateTime.now());
         inst.setUpdatedAt(LocalDateTime.now());
         instanceMapper.insert(inst);
-        Long instanceId = inst.getId();
-        String threadId = "wf:" + String.valueOf(tenantId) + ":" + instanceId;
-        inst.setThreadId(threadId);
-        instanceMapper.updateById(inst);
 
         // 惰性编译并缓存单例图（S1'）+ 绑定 saver（R1：需租户上下文）
         CompiledGraph cg = registry.getOrCompile(graphId);
@@ -110,7 +112,7 @@ public class WorkflowInstanceService {
                 .addStateUpdate(updates)
                 .build();
         try {
-            NodeOutput out = cg.invokeAndGetOutput(new OverAllState(new HashMap<>()), rc).orElse(null);
+            NodeOutput out = cg.invokeAndGetOutput(resumeState(cg, inst.getGraphId(), rc, updates), rc).orElse(null);
 
             if (out instanceof InterruptionMetadata im) {
                 String node = resolveInterruptedNode(im);
@@ -125,6 +127,34 @@ public class WorkflowInstanceService {
         } catch (Exception e) {
             throw new RuntimeException("workflow resume failed", e);
         }
+    }
+
+    /**
+     * 构造 resume 用的 OverAllState：把 checkpoint 里的业务字段 + 本次审批决策显式带进去。
+     *
+     * <p>框架的 {@code initializeFromResume} 是拿<b>调用方传入的</b> OverAllState 调
+     * {@code input(checkpoint.getState())}，而 {@code input()} 只合并 {@code keyStrategies}
+     * 里登记过的键，其余静默丢弃。图定义没有声明 KeyStrategy，所以直接传空 state 会让
+     * checkpoint 里的 documentId / tenantContext 全部丢失，resume 后的节点只能看到空状态。
+     * 这里改为：自己读 checkpoint，把「checkpoint 状态 + 本次 updates」作为初始 data，并给
+     * 每个键登记 ReplaceStrategy，保证一个键都不会被过滤掉。</p>
+     *
+     * <p>同时 updates 必须并入 data：框架的 {@code STATE_UPDATE} 通道只在目标节点实现
+     * {@code InterruptableAction} 时才生效，本项目的审批门节点是普通 NodeAction，不走那条路。</p>
+     */
+    private OverAllState resumeState(CompiledGraph cg, String graphId, RunnableConfig rc,
+                                     Map<String, Object> updates) throws Exception {
+        Map<String, Object> data = new HashMap<>();
+        registry.getSaver(graphId).get(rc)
+                .ifPresent(cp -> data.putAll(cp.getState()));
+        data.putAll(updates);
+
+        Map<String, com.alibaba.cloud.ai.graph.KeyStrategy> strategies = new HashMap<>();
+        data.keySet().forEach(k ->
+                strategies.put(k, new com.alibaba.cloud.ai.graph.state.strategy.ReplaceStrategy()));
+        strategies.putAll(cg.getKeyStrategyMap());
+
+        return new OverAllState(data).registerKeyAndStrategy(strategies);
     }
 
     /**

@@ -20,8 +20,8 @@ public abstract class TenantAwareNodeAction implements NodeAction {
 
     @Override
     public final Map<String, Object> apply(OverAllState state) throws Exception {
-        Object snapshotObj = state.data().get(WorkflowKeys.TENANT_CONTEXT);
-        if (!(snapshotObj instanceof TenantContextSnapshot snapshot)) {
+        TenantContextSnapshot snapshot = resolveSnapshot(state.data().get(WorkflowKeys.TENANT_CONTEXT));
+        if (snapshot == null) {
             // 缺失快照说明该实例不是经 WorkflowInstanceService.start 启动的，直接失败比静默走默认 schema 安全
             throw new IllegalStateException("missing tenant context snapshot in workflow state, node=" + nodeId());
         }
@@ -43,6 +43,28 @@ public abstract class TenantAwareNodeAction implements NodeAction {
                 TenantContext.clear();
             }
         }
+    }
+
+    /**
+     * 解析 state 中的租户快照：同进程 start 拿到的是快照对象，跨进程 resume 经 checkpoint
+     * JSON 反序列化后是 Map，两种形态都要还原，否则审批通过后节点会 fail-closed 卡死文档。
+     *
+     * @return 还原出的快照；既不是快照对象也不是合法 Map（缺 tenantId）时返回 null
+     */
+    private static TenantContextSnapshot resolveSnapshot(Object snapshotObj) {
+        if (snapshotObj instanceof TenantContextSnapshot snapshot) {
+            return snapshot;
+        }
+        if (snapshotObj instanceof Map<?, ?> map) {
+            Map<String, Object> typed = new java.util.HashMap<>();
+            map.forEach((k, v) -> {
+                if (k instanceof String key) {
+                    typed.put(key, v);
+                }
+            });
+            return TenantContextSnapshot.fromMap(typed);
+        }
+        return null;
     }
 
     /** 在已恢复租户上下文的线程内执行真实业务动作。 */

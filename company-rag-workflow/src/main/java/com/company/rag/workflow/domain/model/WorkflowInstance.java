@@ -11,7 +11,8 @@ import java.time.LocalDateTime;
 @TableName("workflow_instance")
 public class WorkflowInstance {
 
-    @TableId(type = IdType.AUTO)
+    /** 主键由 {@code WorkflowInstanceMapper.nextInstanceId()} 预取序列后显式赋值（见 IdType 说明） */
+    @TableId(type = IdType.INPUT)
     private Long id;
 
     private Long tenantId;

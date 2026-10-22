@@ -59,6 +59,14 @@ class WorkflowInfraIntegrationTest {
     static WorkflowInstanceService instanceService;
     static WorkflowApprovalService approvalService;
 
+    /** resume 后 gateA 实际看到的 checkpoint 业务字段（探针，用于验证 checkpoint 状态是否真的恢复） */
+    static final java.util.concurrent.atomic.AtomicReference<Object> RESUMED_DOCUMENT_ID =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    static final java.util.concurrent.atomic.AtomicReference<Object> RESUMED_TENANT_SNAPSHOT =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    static final java.util.concurrent.atomic.AtomicReference<Object> RESUMED_APPROVED =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
     @BeforeAll
     static void setUp() throws Exception {
         pg = new PostgreSQLContainer<>("postgres:16-alpine");
@@ -75,9 +83,11 @@ class WorkflowInfraIntegrationTest {
         try (Statement st = hikari.getConnection().createStatement()) {
             for (String schema : List.of("tenant_1", "tenant_2")) {
                 st.execute("CREATE SCHEMA IF NOT EXISTS " + schema);
+                // 列定义必须与 WorkflowDdl 保持一致（含 NOT NULL），否则 start() 的
+                // 「thread_id 依赖自增 id」这条约束在测试库里永远不会被触发。
                 st.execute("CREATE TABLE IF NOT EXISTS " + schema + ".workflow_instance ("
-                        + "id BIGSERIAL PRIMARY KEY, tenant_id BIGINT, graph_id VARCHAR(128), status VARCHAR(32), "
-                        + "current_node VARCHAR(128), interrupted_at VARCHAR(128), thread_id VARCHAR(256), "
+                        + "id BIGSERIAL PRIMARY KEY, tenant_id BIGINT NOT NULL, graph_id VARCHAR(128) NOT NULL, status VARCHAR(32) NOT NULL, "
+                        + "current_node VARCHAR(128), interrupted_at VARCHAR(128), thread_id VARCHAR(256) NOT NULL, "
                         + "created_by VARCHAR(64), created_at TIMESTAMP DEFAULT now(), updated_at TIMESTAMP DEFAULT now())");
                 st.execute("CREATE TABLE IF NOT EXISTS " + schema + ".workflow_approval_task ("
                         + "id BIGSERIAL PRIMARY KEY, tenant_id BIGINT, instance_id BIGINT, node_id VARCHAR(128), "
@@ -146,6 +156,11 @@ class WorkflowInfraIntegrationTest {
 
                     @Override
                     public Map<String, Object> apply(OverAllState s) {
+                        // gateA 是 interruptBefore 节点：start 时不执行，只在 resume 后执行一次，
+                        // 因此这里捕获的就是「resume 从 checkpoint 恢复出来的状态」。
+                        RESUMED_DOCUMENT_ID.compareAndSet(null, s.data().get("documentId"));
+                        RESUMED_TENANT_SNAPSHOT.compareAndSet(null, s.data().get(WorkflowKeys.TENANT_CONTEXT));
+                        RESUMED_APPROVED.compareAndSet(null, s.data().get(WorkflowKeys.APPROVED));
                         boolean approved = s.value(WorkflowKeys.APPROVED, Boolean.class).orElse(false);
                         return Map.of("result", approved ? "approved" : "rejected");
                     }
@@ -261,6 +276,34 @@ class WorkflowInfraIntegrationTest {
         } finally {
             approvalService.setInstanceService(instanceService);
         }
+    }
+
+    /**
+     * resume 必须把 start 写入的业务字段从 checkpoint 恢复回 state，并把审批决策注入进去。
+     * 业务图（doc-publish-approval）的生效节点强依赖这三项：documentId 缺失直接抛
+     * BizException，租户快照缺失则 TenantAwareNodeAction fail-closed，approved 缺失按拒绝处理。
+     */
+    @Test
+    @Order(5)
+    void resume_restores_checkpoint_state_and_injected_decision() {
+        ctx(1L, "tenant_1");
+        RESUMED_DOCUMENT_ID.set(null);
+        RESUMED_TENANT_SNAPSHOT.set(null);
+        RESUMED_APPROVED.set(null);
+
+        WorkflowResult r = instanceService.start("demo-approval", Map.of("documentId", 42L));
+        assertTrue(r.interrupted(), "start 应中断在 gateA");
+
+        WorkflowApprovalService.ApproveResult ar = approvalService.approve(r.taskId(), true);
+        assertTrue(ar.ok, "approve 应成功驱动 resume");
+
+        assertAll(
+                () -> assertEquals(42L, RESUMED_DOCUMENT_ID.get(),
+                        "🔴 resume 后节点必须能看到 start 写入的 documentId（checkpoint 状态恢复）"),
+                () -> assertNotNull(RESUMED_TENANT_SNAPSHOT.get(),
+                        "🔴 resume 后节点必须能看到租户快照，否则 TenantAwareNodeAction 直接 fail-closed"),
+                () -> assertEquals(Boolean.TRUE, RESUMED_APPROVED.get(),
+                        "🔴 approve(true) 注入的 approved 必须进入 state"));
     }
 
     /** 注入一次 resume 失败，用于验证 Q9 补偿+重试。 */
