@@ -70,6 +70,36 @@ public final class WorkflowDdl {
             GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.workflow_approval_task TO company_rag_app;
             GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_instance_id_seq TO company_rag_app;
             GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_approval_task_id_seq TO company_rag_app;
+
+            -- checkpoint 表：结构必须与 graph-core 的 PostgresSaver 内置 DDL 逐字段一致
+            -- （表名/列名/类型不可改，saver 按未限定名读写，落点由 search_path 决定）。
+            -- 必须在此预建：应用身份对租户 schema 只有 USAGE 无 CREATE，saver 自建必然 42501。
+            -- 无 tenant_id 列，隔离完全依赖 schema（对齐 workflow-infra 设计 §5.2）。
+            CREATE TABLE IF NOT EXISTS %1$s.GraphThread (
+                thread_id UUID PRIMARY KEY,
+                thread_name VARCHAR(255),
+                is_released BOOLEAN DEFAULT FALSE NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS %1$s.GraphCheckpoint (
+                checkpoint_id UUID PRIMARY KEY,
+                parent_checkpoint_id UUID,
+                thread_id UUID NOT NULL,
+                node_id VARCHAR(255),
+                next_node_id VARCHAR(255),
+                state_data JSONB NOT NULL,
+                state_content_type VARCHAR(100) NOT NULL,
+                saved_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT fk_thread FOREIGN KEY (thread_id)
+                    REFERENCES %1$s.GraphThread (thread_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_%1$s_lg4jcheckpoint_thread_id
+                ON %1$s.GraphCheckpoint (thread_id);
+            CREATE INDEX IF NOT EXISTS idx_%1$s_lg4jcheckpoint_thread_id_saved_at_desc
+                ON %1$s.GraphCheckpoint (thread_id, saved_at DESC);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_%1$s_unique_lg4jthread_thread_name_unreleased
+                ON %1$s.GraphThread (thread_name) WHERE is_released = FALSE;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.GraphThread TO company_rag_app;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.GraphCheckpoint TO company_rag_app;
             """;
 
     /** 渲染指定 schema 的 workflow 两表 DDL（建表 + 索引 + RLS + policy）。 */

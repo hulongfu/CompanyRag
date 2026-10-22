@@ -51,6 +51,29 @@ class WorkflowDdlTest {
     }
 
     @Test
+    void build_containsCheckpointTablesMatchingFrameworkSaverSchema() {
+        String ddl = WorkflowDdl.build("tenant_a");
+
+        // checkpoint 表由 graph-core 的 PostgresSaver 读写：表名/列名必须与其内置 DDL 一致，
+        // 且必须用裸名（不加引号）—— PG 折叠为小写，加引号会让 saver 按裸名查不到表。
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.GraphThread"));
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.GraphCheckpoint"));
+        assertTrue(ddl.contains("thread_id UUID PRIMARY KEY"));
+        assertTrue(ddl.contains("is_released BOOLEAN DEFAULT FALSE NOT NULL"));
+        assertTrue(ddl.contains("state_data JSONB NOT NULL"));
+        assertTrue(ddl.contains("state_content_type VARCHAR(100) NOT NULL"));
+        assertTrue(ddl.contains("REFERENCES tenant_a.GraphThread (thread_id) ON DELETE CASCADE"));
+        assertTrue(ddl.contains("idx_tenant_a_lg4jcheckpoint_thread_id_saved_at_desc"));
+        assertTrue(ddl.contains("idx_tenant_a_unique_lg4jthread_thread_name_unreleased"));
+        // 应用身份必须拿到 DML 权限，否则 saver 读写 checkpoint 直接 42501
+        assertTrue(ddl.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_a.GraphThread"));
+        assertTrue(ddl.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_a.GraphCheckpoint"));
+        // 无 tenant_id 列 → 严禁套 RLS，否则策略条件引用不存在的列会让该租户完全读不到
+        assertEquals(2, ddl.split("ENABLE ROW LEVEL SECURITY", -1).length - 1,
+                "RLS 只能套在两张带 tenant_id 的 workflow 表上，checkpoint 表加了会完全读不到");
+    }
+
+    @Test
     void build_leavesNoUnrenderedPlaceholder() {
         String ddl = WorkflowDdl.build("tenant_abc_123");
         Matcher matcher = PLACEHOLDER.matcher(ddl);
@@ -75,7 +98,8 @@ class WorkflowDdlTest {
         assertTrue(ddl.contains("CREATE INDEX IF NOT EXISTS"));
         assertTrue(ddl.contains("CREATE UNIQUE INDEX IF NOT EXISTS"));
         assertTrue(ddl.contains("DROP POLICY IF EXISTS"));
-        assertEquals(2, ddl.split("CREATE TABLE IF NOT EXISTS", -1).length - 1);
+        // workflow 两表 + checkpoint 两表
+        assertEquals(4, ddl.split("CREATE TABLE IF NOT EXISTS", -1).length - 1);
     }
 
     @Test

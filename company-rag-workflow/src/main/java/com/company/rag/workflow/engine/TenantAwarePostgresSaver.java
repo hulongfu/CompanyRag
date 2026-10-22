@@ -65,6 +65,12 @@ public class TenantAwarePostgresSaver extends PostgresSaver {
      * 导致 graphthread 表从未建出（relation does not exist）；已由集成测试抓出并修正。</p>
      * 多实例并发 CREATE TABLE 已在框架 DDL（IF NOT EXISTS）幂等基础上，由调用方 try/catch
      * SQLState=42P07 容错。按租户去重，重复调用直接跳过。
+     *
+     * <p><b>42501（权限不足）同样必须忽略</b>：checkpoint 表由迁移脚本以 superuser 预建
+     * （见 {@code WorkflowDdl}），而 {@code CREATE TABLE IF NOT EXISTS} 即使表已存在，
+     * PG 仍会先做 schema 的 CREATE 权限校验——应用身份对租户 schema 只有 USAGE，必然抛 42501。
+     * 若不吞掉，每个租户首次 start 都会失败。表真缺失时错误会在后续 saver 读写时以
+     * relation does not exist 暴露，不会静默。</p>
      */
     public void ensureTablesForCurrentTenant(boolean dropFirst) throws Exception {
         Long tid = com.company.rag.tenant.context.TenantContext.getTenantId();
@@ -73,12 +79,17 @@ public class TenantAwarePostgresSaver extends PostgresSaver {
                 initTable(dropFirst, true);   // (dropFirst, createTables=true)
             } catch (SQLException e) {
                 // 多实例并发 CREATE TABLE：已存在即忽略（SQLState 42P07）
-                if (!"42P07".equals(e.getSQLState()) && !containsAlreadyExists(e.getMessage())) {
+                // 表已由 superuser 预建：无 schema CREATE 权限即忽略（SQLState 42501）
+                if (!isAlreadyExists(e) && !"42501".equals(e.getSQLState())) {
                     ensuredTenants.remove(tid); // 允许重试
                     throw e;
                 }
             }
         }
+    }
+
+    private static boolean isAlreadyExists(SQLException e) {
+        return "42P07".equals(e.getSQLState()) || containsAlreadyExists(e.getMessage());
     }
 
     private static boolean containsAlreadyExists(String msg) {

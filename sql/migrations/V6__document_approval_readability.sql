@@ -114,6 +114,49 @@ BEGIN
         EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %1$I.workflow_approval_task_id_seq TO company_rag_app',
             schema_record.schema_name);
 
+        -- 6. checkpoint 表（graph-core PostgresSaver 内置结构）。
+        --    ⚠ 表名必须【不加引号】书写：框架 DDL 用的是裸 GraphThread，PG 会折叠成小写 graphthread；
+        --      若这里用 %I 生成带引号的 "GraphThread"，saver 之后按裸名（折叠小写）将找不到表。
+        --      因此 schema 用 %1$I 转义、表名裸写。
+        --    必须由 superuser 预建：应用身份对租户 schema 只有 USAGE 无 CREATE，saver 自建必然 42501。
+        --    无 tenant_id 列 → 不加 RLS（加了反而完全读不到），隔离完全依赖 schema。
+        EXECUTE format('
+            CREATE TABLE IF NOT EXISTS %1$s.GraphThread (
+                thread_id UUID PRIMARY KEY,
+                thread_name VARCHAR(255),
+                is_released BOOLEAN DEFAULT FALSE NOT NULL
+            )
+        ', schema_record.schema_name);
+        EXECUTE format('
+            CREATE TABLE IF NOT EXISTS %1$s.GraphCheckpoint (
+                checkpoint_id UUID PRIMARY KEY,
+                parent_checkpoint_id UUID,
+                thread_id UUID NOT NULL,
+                node_id VARCHAR(255),
+                next_node_id VARCHAR(255),
+                state_data JSONB NOT NULL,
+                state_content_type VARCHAR(100) NOT NULL,
+                saved_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT fk_thread FOREIGN KEY (thread_id)
+                    REFERENCES %1$s.GraphThread (thread_id) ON DELETE CASCADE
+            )
+        ', schema_record.schema_name);
+        EXECUTE format(
+            'CREATE INDEX IF NOT EXISTS idx_%1$s_lg4jcheckpoint_thread_id ON %1$s.GraphCheckpoint (thread_id)',
+            schema_record.schema_name);
+        EXECUTE format(
+            'CREATE INDEX IF NOT EXISTS idx_%1$s_lg4jcheckpoint_thread_id_saved_at_desc '
+            || 'ON %1$s.GraphCheckpoint (thread_id, saved_at DESC)',
+            schema_record.schema_name);
+        EXECUTE format(
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_%1$s_unique_lg4jthread_thread_name_unreleased '
+            || 'ON %1$s.GraphThread (thread_name) WHERE is_released = FALSE',
+            schema_record.schema_name);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.GraphThread TO company_rag_app',
+            schema_record.schema_name);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.GraphCheckpoint TO company_rag_app',
+            schema_record.schema_name);
+
         -- 5. 免审模式历史数据一次性回填：已向量化但发布态停留在 NONE → 收敛为 PUBLISHED。
         --    不回填会让存量已入库文档在新发布态判定下变成「未发布」，检索可见性倒退。
         EXECUTE format(
