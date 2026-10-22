@@ -2100,11 +2100,11 @@ Task 18 (契约)   Task 19 (验收)                            [收尾]
 > `company-rag-web` 必须带 `-am`：不带时会取本地仓库旧 snapshot，表现为跨模块「找不到符号」。
 > `-am` 会连带在 `company-rag-common` 等上游模块跑 surefire，因无同名用例直接失败，需再加 `-Dsurefire.failIfNoSpecifiedTests=false`。
 
-**Task 19 Step 4 手工端到端：未执行。** 原因：本机 8080 端口被另一进程占用（`GET /` 返回 `Spring is here!`，`/api/document/list`、`/api/rag/search`、`/documents` 全 404），CompanyRag 应用并未在该端口运行，无法在不干扰用户既有进程的前提下起 `PUBLISH_APPROVAL_ENABLED=true` 的实例。上表 10 步端到端待应用可用时由人工执行，**不得**以单测/编译通过替代。
+**Task 19 Step 4 手工端到端：已于 2026-10-22 实跑完成，10 步全部通过**（见下方「端到端实跑记录」）。此前因 8080 被占未执行，本次改用 **8081** 端口（管理端口 9081）起 `PUBLISH_APPROVAL_ENABLED=true` 实例。
 
 **Task 17 计划路径修正**：前端实码在 `company-rag-web/src/main/resources/templates/`（Thymeleaf 目录，非 `static/`），列表用 Element Plus `<el-table-column>` 而非手写 `<th>/<td>`，故 Step 2 的「表头/表体同步加列」在实码中表现为新增一个 `el-table-column`，不存在整表错位风险。前端无自动化测试基设，验证为 `grep -c publishStatus`（documents.html=6 / index.html=3）+ `node vm.Script` 内联脚本语法校验通过。
 
-**遗留清理项**：`company-rag-common/.../event/DocumentReadyForApprovalEvent.java` 为改名后残留的旧类，全仓零引用、不影响编译，需人工删除。
+**遗留清理项**：`company-rag-common/.../event/DocumentReadyForApprovalEvent.java` 为改名后残留的旧类，全仓零引用、不影响编译，需人工删除。（2026-10-22 复核：该文件已不在工作区，`git status` 干净，此项关闭。）
 
 ### 补交记录（验收后追加）
 
@@ -2114,3 +2114,39 @@ Task 18 (契约)   Task 19 (验收)                            [收尾]
 | `67efc9c` | 根 `pom.xml` + `company-rag-web/pom.xml` 补 `company-rag-workflow` 依赖；`CompanyRagApplication` 的 `@MapperScan` 由 `com.company.rag.workflow.mapper` 改为 `com.company.rag.workflow.domain.repository`；workflow README 补业务接入参考 | **HEAD 原本编译不过**：web 模块源码 import 了 `com.company.rag.workflow.*`，但没有任何 pom 声明该依赖，此前一直被本地仓库旧 snapshot 掩盖；`mapper` 包根本不存在，漏扫会导致审批 Mapper 无 Bean、启动即失败 |
 
 补交后复跑 `mvn -o -DskipTests compile` 仍为 BUILD SUCCESS。README 的图结构描述按实码写为 `approvalGate → applyResult`（Task 10 已把入口校验移出图内），不再写 `submit` 节点。
+
+---
+
+## 端到端实跑记录（2026-10-22，Task 19 Step 4 十步全通过）
+
+实例：`PUBLISH_APPROVAL_ENABLED=true`，业务端口 8081 / 管理端口 9081，日志 `./logs/company-rag.log`（logback 写，禁止 shell 重定向）。登录 `POST /api/auth/login`，请求带 `Authorization: Bearer $TOKEN` 与 `X-Tenant-Id: 1`（**Long 值，不是 `default`**）。
+
+| 步 | 验收项 | 实测证据 |
+|---|---|---|
+| 1 | 检索可见性 | `POST /api/rag/search` 命中不含未发布文档；doc50（PENDING_APPROVAL、0 向量）不出现在结果中 |
+| 2 | 审批列表 | `GET /api/approvals` 见 doc51 的 PENDING 单，`documentId=51` 非空 |
+| 3 | approve 秒回 | 0.65s 返回 `{"instanceId":3,"ok":true}`，doc51 转 `PUBLISHING`（修复前此处必抛 BizException） |
+| 4 | 后置段收敛 | doc51 → `status=2/PUBLISHED/198 chunks`，`vector_store` 198 行，实例 `COMPLETED` |
+| 5/5c | 驳回 + 历史 | doc50 reject 带理由，`publish_status=REJECTED`、`decision_reason` 落库，`GET /api/approvals/history` total 正确 |
+| 6 | 送审幂等 | 无单时补送审 `started=true`；重复送审 `started=false`；REJECTED 后再送审 `started=true` |
+| 7 | 已发布再送审 | 幂等返回 `started=false, publishStatus=PUBLISHED` |
+| 8 | 删除保护 | `PUBLISHED` 与 `PENDING_APPROVAL` 删除均 409；reject 转 `REJECTED` 后删除 200 |
+| 9 | 补偿 R14 | 造崩溃态（state=`PENDING_APPROVAL` + `publish_status=PUBLISHING`）→ 重启自动重投 → doc52 收敛 `PUBLISHED`/8 向量/state=`SUCCESS` |
+| 10 | 免审模式 | `PUBLISH_APPROVAL_ENABLED=false` 下 doc53 直发 `PUBLISHED`/11 chunks，审批单 0 条 |
+
+### 实跑期间修出的 4 个缺陷（单测/编译均无法暴露）
+
+| commit | 缺陷 | 为什么必须端到端才暴露 |
+|---|---|---|
+| `d2a1302` | `resume` 传空 state 给 `initializeFromResume`，框架 `input()` 只合并已登记 `keyStrategies` 的键，项目图零注册 → checkpoint 里 `documentId/tenantContext/approved` 整份静默丢弃，审批通过后 applyResult 抛 BizException、文档永久卡死 | 需真实 checkpoint 往返；单测用内存 state 掩盖了它 |
+| `52f6b90` | checkpoint 两表由 saver 在租户 schema 内自建，应用身份只有 USAGE 无 CREATE，`CREATE TABLE IF NOT EXISTS` 即使表存在也先做权限校验必抛 42501 | 只有真实租户 schema + 非属主身份才触发；测试库用 superuser |
+| `2a5a2ed` | 送审幂等把 `PENDING_APPROVAL` 判为「已送审」，而审批模式前置段先置该态再送审 → 流程永不启动，形成无单死档 | 需真实上传→前置段→送审的完整时序 |
+| `962d083` | **崩溃补偿扫描被 RLS 全量过滤，静默失效**。补偿走 `JdbcTemplate` 直连、不经 `TenantSchemaInterceptor`，连接上 `app.tenant_id` 为空使 `current_tenant_id()` 落到 0，而两张表均启用 RLS，扫描恒为 `rows=0`，R12/R14 对账与重投从未执行且无任何报错 | 补偿日志「成功」且 `rows=0` 看起来完全正常；Step 9 造出已知崩溃态后仍不修复才暴露 |
+
+`962d083` 的修复要点：schema 列表改从 `public.sys_tenant` 取（带出 `tenant_id`，该表无 RLS）；扫描 SQL 改走 `ConnectionCallback`，在**同一连接**上 `SET app.tenant_id` 后再查，`finally` 里 `RESET`（连接归还池前必须清，否则租户身份随连接泄漏给后续请求）。修复前后重启日志由 `rows=0` 变为 `rows=2` 且 R14 分支真实触发；`DocumentPipelineCompensationTest` 12/12 绿，并做过红灯验证（注释掉 `SET` 即失败）。
+
+### 遗留观察（既有行为，不在本次范围）
+
+- 删除文档未级联清理 `document_pipeline_state` 行，每次启动补偿会对已删文档打一条「发布态为 NONE，请人工处理」warn。
+- `/actuator/health` 在业务端口被 `GlobalExceptionHandler` 转成 500（`NoResourceFoundException`），管理端口 9081 正常返回 `UP`。
+- **生产部署红线不变**：V5/V6 必须由 DBA 以 superuser 执行（含 checkpoint 两表），否则应用侧只会降为 warn 并在首次送审时报缺表。
