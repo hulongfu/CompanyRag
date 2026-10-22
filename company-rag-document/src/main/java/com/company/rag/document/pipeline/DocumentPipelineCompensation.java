@@ -9,11 +9,18 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.AbstractMap;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -64,16 +71,17 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
         log.info("启动文档管道崩溃补偿扫描");
         long started = System.currentTimeMillis();
 
-        List<String> schemas = listTenantSchemas();
+        Map<String, Long> schemas = listTenantSchemas();
         int total = 0;
-        for (String schema : schemas) {
+        for (Map.Entry<String, Long> entry : schemas.entrySet()) {
+            String schema = entry.getKey();
             // 部分 tenant schema（如测试遗留 schema、V4 迁移后新建的 schema）可能尚无 document_pipeline_state 表，
             // 只对已建表的 schema 执行崩溃补偿，缺失表时跳过，避免整体启动失败。
             if (!hasPipelineTable(schema)) {
                 log.info("跳过崩溃补偿 schema={}：无 document_pipeline_state 表", schema);
                 continue;
             }
-            List<CompensationRow> rows = collectRows(schema);
+            List<CompensationRow> rows = collectRows(schema, entry.getValue());
             total += rows.size();
             executeWithConcurrency(rows);
         }
@@ -82,15 +90,26 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                 schemas.size(), total, System.currentTimeMillis() - started);
     }
 
-    private List<String> listTenantSchemas() {
+    /**
+     * 列出待补偿的租户 schema 及其租户 ID。
+     *
+     * <p>必须从 {@code public.sys_tenant} 取而不是扫 information_schema：rag_document 与
+     * document_pipeline_state 都开了 RLS（策略 {@code tenant_id = current_tenant_id()}），
+     * 补偿走 JdbcTemplate 直连、不经过 MyBatis 的 TenantSchemaInterceptor，连接上的
+     * {@code app.tenant_id} 为空会让 current_tenant_id() 落到 0，把每一行都过滤掉——
+     * 扫描恒为 rows=0，崩溃补偿静默失效。因此扫描必须以「schema + 该 schema 所属 tenant_id」
+     * 为最小单位，未登记在 sys_tenant 的遗留 schema 无租户身份可用，直接跳过。</p>
+     */
+    private Map<String, Long> listTenantSchemas() {
         // 注意：信息模式扫描不允许参数化占位符在此重载下被绑定，故用转义字面量匹配（_ 为 LIKE 单字符通配需转义 \_）
         return jdbcTemplate.query(
-                        "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'tenant\\_%'",
-                        (rs, i) -> rs.getString(1))
+                        "SELECT schema_name, id FROM public.sys_tenant WHERE schema_name LIKE 'tenant\\_%'",
+                        (rs, i) -> new AbstractMap.SimpleEntry<>(rs.getString(1), rs.getLong(2)))
                 .stream()
                 // schema 名白名单校验后才允许拼进 SQL（防注入）
-                .filter(s -> s != null && s.startsWith("tenant_"))
-                .toList();
+                .filter(e -> e.getKey() != null && e.getKey().startsWith("tenant_"))
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, (a, b) -> a,
+                        LinkedHashMap::new));
     }
 
     /**
@@ -111,7 +130,7 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                 .collect(Collectors.joining(","));
     }
 
-    private List<CompensationRow> collectRows(String schema) {
+    private List<CompensationRow> collectRows(String schema, Long tenantId) {
         // 联表 rag_document 取 publish_status：§4.6 的所有分流分支都依赖它，不联表则分流无法实现。
         // 联表同时带出 file_path，消掉原先逐行 selectById 的 N+1 查询。
         // UNION ALL 显式带出两类终态对账行（R12 的 SUCCESS+status=2+PUBLISHING、FAILED+PUBLISHING 告警行），
@@ -134,15 +153,36 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                 + "FROM " + schema + ".document_pipeline_state s "
                 + "JOIN " + schema + ".rag_document d ON d.id = s.document_id "
                 + "WHERE s.status = 'FAILED' AND d.publish_status = 'PUBLISHING'";
-        return jdbcTemplate.query(sql, (rs, i) -> new CompensationRow(
-                (UUID) rs.getObject("task_id"),
-                rs.getLong("document_id"),
-                rs.getLong("tenant_id"),
-                schema,
-                rs.getString("status"),
-                rs.getString("step"),
-                rs.getString("file_path"),
-                rs.getString("publish_status")));
+        // SET app.tenant_id 与查询必须在同一连接上执行（ConnectionCallback），否则 SET 落到池里另一条连接，
+        // 扫描仍被 RLS 全量过滤；finally 里 RESET 是必须的：连接归还池后会带着租户身份被复用，
+        // 残留值会让后续别的租户请求读到错误数据。tenantId 是 long，不存在注入面。
+        return jdbcTemplate.execute((ConnectionCallback<List<CompensationRow>>) conn -> {
+            try (Statement stmt = conn.createStatement()) {
+                stmt.execute("SET app.tenant_id = " + tenantId);
+            }
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery(sql)) {
+                List<CompensationRow> rows = new java.util.ArrayList<>();
+                while (rs.next()) {
+                    rows.add(new CompensationRow(
+                            (UUID) rs.getObject("task_id"),
+                            rs.getLong("document_id"),
+                            rs.getLong("tenant_id"),
+                            schema,
+                            rs.getString("status"),
+                            rs.getString("step"),
+                            rs.getString("file_path"),
+                            rs.getString("publish_status")));
+                }
+                return rows;
+            } finally {
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.execute("RESET app.tenant_id");
+                } catch (SQLException e) {
+                    log.warn("补偿连接 RESET app.tenant_id 失败，连接可能带着租户身份回到连接池 | schema={}", schema, e);
+                }
+            }
+        });
     }
 
     /** 以固定并发上限执行补偿行，等待全部结束后返回（run() 同步语义，避免启动初始化时后台任务与补偿并发）。 */

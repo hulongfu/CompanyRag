@@ -10,9 +10,14 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.AbstractMap;
 import java.util.List;
 import java.util.UUID;
 
@@ -20,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -71,19 +77,34 @@ class DocumentPipelineCompensationTest {
     }
 
     @Test
-    void collectRowsShouldJoinDocumentForPublishStatus() {
-        // 第 1 次 query 返回 schema 列表，第 2 次是 collectRows（返回空行）
+    void collectRowsShouldSetTenantIdOnSameConnectionAndJoinDocument() throws Exception {
+        // 第 1 次 query 返回「schema + tenantId」，扫描 SQL 改走 ConnectionCallback 以复用同一连接
         when(jdbcTemplate.query(anyString(), any(RowMapper.class)))
-                .thenReturn(List.of(SCHEMA))
-                .thenReturn(List.of());
+                .thenReturn(List.of(new AbstractMap.SimpleEntry<>(SCHEMA, TENANT_ID)));
         when(jdbcTemplate.queryForObject(anyString(), eq(Integer.class), any())).thenReturn(1);
+
+        Connection conn = mock(Connection.class);
+        Statement stmt = mock(Statement.class);
+        ResultSet rs = mock(ResultSet.class);
+        when(conn.createStatement()).thenReturn(stmt);
+        when(stmt.executeQuery(anyString())).thenReturn(rs);
+        when(rs.next()).thenReturn(false);
+        when(jdbcTemplate.execute(any(ConnectionCallback.class))).thenAnswer(inv ->
+                ((ConnectionCallback<?>) inv.getArgument(0)).doInConnection(conn));
 
         compensation.run(new org.springframework.boot.DefaultApplicationArguments());
 
-        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
-        verify(jdbcTemplate, org.mockito.Mockito.atLeastOnce()).query(sql.capture(), any(RowMapper.class));
+        // RLS 修复：扫描前必须在同一连接上设置 app.tenant_id，否则 current_tenant_id()=0 会过滤掉全部行
+        ArgumentCaptor<String> executeSql = ArgumentCaptor.forClass(String.class);
+        verify(stmt, org.mockito.Mockito.atLeastOnce()).execute(executeSql.capture());
+        assertThat(executeSql.getAllValues()).contains("SET app.tenant_id = " + TENANT_ID);
+        // 连接归还池前必须 RESET，否则租户身份随连接泄漏给后续请求
+        assertThat(executeSql.getAllValues()).contains("RESET app.tenant_id");
+
         // §4.6 约束：分流依赖 publish_status，必须联表带出
-        assertThat(sql.getAllValues()).anySatisfy(s ->
+        ArgumentCaptor<String> querySql = ArgumentCaptor.forClass(String.class);
+        verify(stmt, org.mockito.Mockito.atLeastOnce()).executeQuery(querySql.capture());
+        assertThat(querySql.getAllValues()).anySatisfy(s ->
                 assertThat(s).contains("rag_document").contains("publish_status"));
     }
 
