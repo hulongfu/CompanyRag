@@ -126,14 +126,14 @@
 - Rename: `company-rag-common/src/main/java/com/company/rag/common/event/DocumentReadyForApprovalEvent.java` → `DocumentChunkReadyEvent.java`
 - Create: `company-rag-common/src/main/java/com/company/rag/common/event/ApprovalExpiredEvent.java`
 
-- [ ] **Step 1: 确认改名零风险**（先跑，命中数必须为 0，否则说明已有引用，需一并改）
+- [x] **Step 1: 确认改名零风险**（先跑，命中数必须为 0，否则说明已有引用，需一并改）
 
 ```bash
 cd /d/tmp/CompanyRag && grep -rn "DocumentReadyForApprovalEvent" --include=*.java . | grep -v "event/DocumentReadyForApprovalEvent.java"
 ```
 Expected: 无输出（exit code 1 属正常无命中）。
 
-- [ ] **Step 2: 用 git mv 改名并加 `taskId` 字段**
+- [x] **Step 2: 用 git mv 改名并加 `taskId` 字段**
 
 ```java
 package com.company.rag.common.event;
@@ -175,7 +175,7 @@ public class DocumentChunkReadyEvent extends org.springframework.context.Applica
 
 > 若原类不是 `extends ApplicationEvent` 而是普通 POJO，**保持原风格**（照抄原类的父类与注解写法），只加 `taskId` 字段与构造参数，不要顺手改继承结构——Task 5 的 `publishEvent` 与 Task 11 的 `@EventListener` 对两者都兼容。
 
-- [ ] **Step 3: 新建超时事件**
+- [x] **Step 3: 新建超时事件**
 
 ```java
 package com.company.rag.common.event;
@@ -209,7 +209,7 @@ public class ApprovalExpiredEvent extends org.springframework.context.Applicatio
 ```
 > `schema` 必须一开始就带上：定时线程虽然在 `finally TenantContext.clear()` 之前发布事件，但**跨模块依赖调用方线程的 ThreadLocal 不可靠**，显式携带才能让 web 侧监听器与 `DocPublishApprovalTrigger` 用同一套 `TenantContextSnapshot.of(...).apply()` 纪律。
 
-- [ ] **Step 4: 编译验证（只编 common，不跑全量）**
+- [x] **Step 4: 编译验证（只编 common，不跑全量）**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -q -o -pl company-rag-common compile
@@ -225,7 +225,7 @@ Expected: BUILD SUCCESS。
 - Create: `company-rag-document/src/test/resources/mockito-extensions/org.mockito.plugins.MockMaker`
 - Test: `company-rag-document/src/test/java/com/company/rag/document/pipeline/PipelineStatusTest.java`
 
-- [ ] **Step 1: 写失败测试（锁死「非终态扫描集合 == 全部非终态，含 PENDING_APPROVAL」，修 W7）**
+- [x] **Step 1: 写失败测试（锁死「非终态扫描集合 == 全部非终态，含 PENDING_APPROVAL」，修 W7）**
 
 ```java
 package com.company.rag.document.pipeline;
@@ -263,21 +263,21 @@ class PipelineStatusTest {
 }
 ```
 
-- [ ] **Step 2: document 模块补 mock maker（F23：该模块缺失，后续 document 测试全部依赖它）**
+- [x] **Step 2: document 模块补 mock maker（F23：该模块缺失，后续 document 测试全部依赖它）**
 
 ```
 mock-maker-subclass
 ```
 写入 `company-rag-document/src/test/resources/mockito-extensions/org.mockito.plugins.MockMaker`（内容与其余六模块同名文件一致，先 `cat company-rag-web/src/test/resources/mockito-extensions/org.mockito.plugins.MockMaker` 对齐）。
 
-- [ ] **Step 3: 跑测试确认失败**
+- [x] **Step 3: 跑测试确认失败**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=PipelineStatusTest -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 Expected: FAIL（`PENDING_APPROVAL` 不存在 → 编译错误即红灯）。
 
-- [ ] **Step 4: 改枚举 + 修正反了的 Javadoc**
+- [x] **Step 4: 改枚举 + 修正反了的 Javadoc**
 
 ```java
 /**
@@ -315,7 +315,7 @@ public enum PipelineStatus {
 }
 ```
 
-- [ ] **Step 5: 再跑测试确认通过**
+- [x] **Step 5: 再跑测试确认通过**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=PipelineStatusTest -Dsurefire.failIfNoSpecifiedTests=false test
@@ -335,7 +335,7 @@ Expected: `Tests run: 2, Failures: 0`。
 - Test: `company-rag-document/src/test/java/com/company/rag/document/service/DocumentPublishServiceImplTest.java`（已存在，扩展）
 - Test: `company-rag-document/src/test/java/com/company/rag/document/PublishStatusOwnershipTest.java`
 
-- [ ] **Step 1: `Document.publishStatus` 封死 `updateById` 写入**
+- [x] **Step 1: `Document.publishStatus` 封死 `updateById` 写入**
 
 ```java
 // Document.java —— 权威发布态：updateById 永不写该列，只能经 DocumentPublishService 的 UpdateWrapper 显式写
@@ -344,7 +344,7 @@ private String publishStatus;
 ```
 需 `import com.baomidou.mybatisplus.annotation.FieldStrategy;`。
 
-- [ ] **Step 2: 接口扩到六态 + 新方法**
+- [x] **Step 2: 接口扩到六态 + 新方法**
 
 ```java
 public interface DocumentPublishService {
@@ -407,7 +407,7 @@ public interface DocumentPublishService {
 }
 ```
 
-- [ ] **Step 3: 实现改为「CAS 条件更新 + 白名单断言」**
+- [x] **Step 3: 实现改为「CAS 条件更新 + 白名单断言」**
 
 核心形式（完整实现按此写，白名单必须与 spec §2.4 表逐条一致）：
 
@@ -477,14 +477,14 @@ public boolean reconcilePublished(Long documentId, Long tenantId) {
 }
 ```
 
-- [ ] **Step 4: 扩展 `DocumentPublishServiceImplTest`**（正常/边界/异常三类，Mockito mock `DocumentMapper` + `ApplicationEventPublisher`；`update` 返回值用 `when(...).thenReturn(1)` 驱动）
+- [x] **Step 4: 扩展 `DocumentPublishServiceImplTest`**（正常/边界/异常三类，Mockito mock `DocumentMapper` + `ApplicationEventPublisher`；`update` 返回值用 `when(...).thenReturn(1)` 驱动）
 
 必须覆盖：
 - 正常：`NONE→PENDING_APPROVAL`、`PUBLISHING→PUBLISHED`（断言发出 `DocumentEvent` UPDATED）、`NONE→PUBLISHED`（免审末端）、`PENDING_APPROVAL→EXPIRED`、`reconcilePublished` 返回 true 且发事件。
 - 边界：同态重入（`PENDING_APPROVAL→PENDING_APPROVAL`）不抛错且不发多余事件；`reconcilePublished` 在 `rows==0` 时返回 false **且不抛异常、不发事件**；CAS `rows==0` 但重读已是目标态 → 幂等成功。
 - 异常：三条禁止迁移各一例（`PUBLISHED→PENDING_APPROVAL`、`EXPIRED→PUBLISHING`、`PUBLISHING→PENDING_APPROVAL`）抛 `BizException`；`tenantId` 不符抛 `notFound`；`markExpired` 从 `NONE` 抛错。
 
-- [ ] **Step 5: 新增所有权静态扫描测试**（守 §2.2，防未来扩散）
+- [x] **Step 5: 新增所有权静态扫描测试**（守 §2.2，防未来扩散）
 
 ```java
 package com.company.rag.document;
@@ -503,7 +503,7 @@ class PublishStatusOwnershipTest { ... }
 2. 反射断言 `Document.class.getDeclaredField("publishStatus").getAnnotation(TableField.class).updateStrategy() == FieldStrategy.NEVER`；
 3. 例外机制：如确需新增写入口，必须同时改本测试并在 spec §2.2 所有权表登记——测试注释里写明这条纪律。
 
-- [ ] **Step 6: 窄验证**
+- [x] **Step 6: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest='DocumentPublishServiceImplTest,PublishStatusOwnershipTest,PipelineStatusTest' -Dsurefire.failIfNoSpecifiedTests=false test
@@ -518,7 +518,7 @@ Expected: 全绿。
 - Modify: `company-rag-document/.../service/impl/DocumentPublishServiceImpl.java`
 - Test: 同 Task 3 测试类
 
-- [ ] **Step 1: 删除 `status == 2` 校验，改为白名单 + chunk 就绪**
+- [x] **Step 1: 删除 `status == 2` 校验，改为白名单 + chunk 就绪**
 
 ```java
 @Override
@@ -554,9 +554,9 @@ public boolean shouldStartApproval(Long documentId, Long tenantId) {
 ```
 `SUBMITTABLE = Set.of(NONE, REJECTED, EXPIRED)`；注入 `com.company.rag.document.mapper.DocumentChunkMapper` + 实体 `com.company.rag.document.entity.DocumentChunk`（已核实：`ChunkStep.java:36,56-57` 正是这一对，判据 `eq(DocumentChunk::getDocumentId, ...)` 直接照抄）。
 
-- [ ] **Step 2: 补测试** —— 白名单三态放行、`PENDING_APPROVAL/PUBLISHING/PUBLISHED` 三态拒绝（`requirePublishable` 语义是「拒绝」，幂等语义由 `shouldStartApproval` 承担，见 Task 11/12）、chunk 为空拒绝、租户不符拒绝。
+- [x] **Step 2: 补测试** —— 白名单三态放行、`PENDING_APPROVAL/PUBLISHING/PUBLISHED` 三态拒绝（`requirePublishable` 语义是「拒绝」，幂等语义由 `shouldStartApproval` 承担，见 Task 11/12）、chunk 为空拒绝、租户不符拒绝。
 
-- [ ] **Step 3: 窄验证**
+- [x] **Step 3: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=DocumentPublishServiceImplTest -Dsurefire.failIfNoSpecifiedTests=false test
@@ -571,7 +571,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=DocumentPublishSe
 - Modify: `company-rag-document/.../pipeline/PipelineStepExecutorTemplate.java`
 - Test: `company-rag-document/src/test/java/com/company/rag/document/pipeline/PipelineStepExecutorTemplateTest.java`
 
-- [ ] **Step 1: 加配置（F21：基段必须显式写出）**
+- [x] **Step 1: 加配置（F21：基段必须显式写出）**
 
 ```yaml
 # ---------- 文档发布审批（全局作用域，D1-a）----------
@@ -585,7 +585,7 @@ publish:
     timeout-hours: ${PUBLISH_APPROVAL_TIMEOUT_HOURS:24}
 ```
 
-- [ ] **Step 2: 写失败测试**（mock `DocumentPipelineStateMapper`/`DocumentPipelineRecover`/`JdbcTemplate`/四 Step/`DocumentPublishService`/`ApplicationEventPublisher`，`@InjectMocks` 模板；用 `ArgumentCaptor`/`InOrder` 断言顺序）
+- [x] **Step 2: 写失败测试**（mock `DocumentPipelineStateMapper`/`DocumentPipelineRecover`/`JdbcTemplate`/四 Step/`DocumentPublishService`/`ApplicationEventPublisher`，`@InjectMocks` 模板；用 `ArgumentCaptor`/`InOrder` 断言顺序）
 
 **先补依赖注入（否则后面所有引用都编译不过）**：`PipelineStepExecutorTemplate` 当前字段只有 `stateMapper/recover/jdbcTemplate` + 四 Step（`PipelineStepExecutorTemplate.java:30-36`），两段分流与后置段收尾需要新增：
 
@@ -606,7 +606,7 @@ private boolean approvalEnabled;
 
 > 构造被测 `PipelineTask` 时 `tenantSnapshot` 必须是真 `TenantContextSnapshot.of(tenantId, "tenant_x")`，并让 `jdbcTemplate.queryForObject("SELECT current_schema()", String.class)` 返回同一 schema，否则 `assertFailClosed` 直接抛。
 
-- [ ] **Step 3: 改模板**
+- [x] **Step 3: 改模板**
 
 新增依赖（构造器参数追加，注意 Spring 按类型注入，`ChunkStep` 等具体类型已在用）：
 
@@ -684,13 +684,13 @@ private String runSteps(PipelineTask task, List<Step> steps, String lastStep) {
 }
 ```
 
-- [ ] **Step 4: 窄验证**
+- [x] **Step 4: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=PipelineStepExecutorTemplateTest -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 
-- [ ] **Step 5: 确认 `success()` 的 step 字段不被后置段写坏**：`success()` 现在把 `step` 写成 `vectorizeStep.name()`（`:177`）。后置段复用它是对的（后置段最后一步就是 VECTORIZE），无需改，但 Task 6 的测试要断言这一点。
+- [x] **Step 5: 确认 `success()` 的 step 字段不被后置段写坏**：`success()` 现在把 `step` 写成 `vectorizeStep.name()`（`:177`）。后置段复用它是对的（后置段最后一步就是 VECTORIZE），无需改，但 Task 6 的测试要断言这一点。
 
 ---
 
@@ -703,7 +703,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=PipelineStepExecu
 - Modify: `…/document/pipeline/PipelineStepExecutorTemplate.java`
 - Test: `…/pipeline/ResumeVectorizeTest.java`
 
-- [ ] **Step 1: 接口新增三个方法**
+- [x] **Step 1: 接口新增三个方法**
 
 ```java
 /**
@@ -726,7 +726,7 @@ void submitVectorize(UUID taskId, Long tenantId);
 UUID findTaskIdByDocumentId(Long documentId, Long tenantId);
 ```
 
-- [ ] **Step 2: `AsyncDocumentPipelineExecutor.submitPostFlow`（两条硬约束：不吞拒绝、worker 内 apply 快照）**
+- [x] **Step 2: `AsyncDocumentPipelineExecutor.submitPostFlow`（两条硬约束：不吞拒绝、worker 内 apply 快照）**
 
 ```java
 /**
@@ -805,7 +805,7 @@ PipelineStatus processPostFlow(PipelineTask task);
 ```
 （`PipelineStepExecutorTemplate` 是该接口唯一实现，Step 5 即为其实现体。）
 
-- [ ] **Step 3: `submitVectorize` —— afterCommit 投递（§4.5 的核心）**
+- [x] **Step 3: `submitVectorize` —— afterCommit 投递（§4.5 的核心）**
 
 ```java
 @Override
@@ -827,7 +827,7 @@ public void submitVectorize(UUID taskId, Long tenantId) {
 }
 ```
 
-- [ ] **Step 4: `resumeVectorize`（准入只看 state，§4.3）**
+- [x] **Step 4: `resumeVectorize`（准入只看 state，§4.3）**
 
 ```java
 @Override
@@ -873,7 +873,7 @@ public UUID findTaskIdByDocumentId(Long documentId, Long tenantId) {
 }
 ```
 
-- [ ] **Step 5: 模板新增 `processPostFlow`（复用 F3 的 assertFailClosed，不做二次 schema 校验；异常上抛）**
+- [x] **Step 5: 模板新增 `processPostFlow`（复用 F3 的 assertFailClosed，不做二次 schema 校验；异常上抛）**
 
 ```java
 /**
@@ -914,13 +914,13 @@ public PipelineStatus processPostFlow(PipelineTask task) {
 ```
 > `processPostFlow` 内 `finally TenantContext.clear()` 与 `submitPostFlow` 的 finally 重复但无害（`clear()` 幂等）；保留两处是为了让 `processPostFlow` 被同步调用（测试/补偿）时同样安全。
 
-- [ ] **Step 6: 测试**（`ResumeVectorizeTest`）
+- [x] **Step 6: 测试**（`ResumeVectorizeTest`）
 - 正常：`PENDING_APPROVAL` → 跑 VECTORIZE → `SUCCESS` → `markPublished` 被调；state 最终 `step=VECTORIZING`（`success()` 写死）。
 - 边界：`VECTORIZING` 也可续跑（补偿重投路径）；已是 `SUCCESS` 抛 `IllegalStateException`；`FAILED` 抛（必须走 `retryStep`）。
 - 异常：VECTORIZE 抛错 → state 落 `FAILED`（`error_step=VECTORIZE`）**且异常上抛**、`markPublished` 零调用。
 - `submitVectorize`：事务同步激活时**只注册不投递**（`TransactionSynchronizationManager.isSynchronizationActive()` 手工置真 + `initSynchronization()`），手动触发 `afterCommit()` 后才调 `submitPostFlow`；无事务时立即投递。
 
-- [ ] **Step 7: 窄验证**
+- [x] **Step 7: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest='ResumeVectorizeTest,PipelineStepExecutorTemplateTest' -Dsurefire.failIfNoSpecifiedTests=false test
@@ -934,7 +934,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest='ResumeVectorizeT
 - Modify: `…/document/pipeline/DocumentPipelineServiceImpl.java:118-154`
 - Test: 扩展 `ResumeVectorizeTest` 或新建 `RetryStepRoutingTest.java`
 
-- [ ] **Step 1: 在 `retryStep` 的 FAILED 校验之后插入分流**
+- [x] **Step 1: 在 `retryStep` 的 FAILED 校验之后插入分流**
 
 ```java
 // 生效阶段失败（审批通过 → 向量化失败）：只重放后置段，绝不能重放前置段。
@@ -962,13 +962,13 @@ if (!DocumentPublishService.NONE.equals(publishStatus)
 ```
 放在原 `:126` 的 FAILED 校验之后、原「重建任务」之前。**保留**原 `state → PENDING` + `executor.submit(task)` 全流程重放分支作为 else 路径。
 
-- [ ] **Step 2: 测试**
+- [x] **Step 2: 测试**
 - `error_step=VECTORIZE` + `PUBLISHING` → 调 `submitVectorize`，**不**调 `executor.submit(全流程)`。
 - `error_step=PARSE` + `NONE` → 走原全流程重放。
 - `error_step=CHUNK` + `PUBLISHED` → 抛 `IllegalStateException`（拒绝倒流）。
 - `error_step=VECTORIZE` + `NONE`（免审模式向量化失败）→ 走全流程重放（免审模式发布态是 NONE，符合白名单）。
 
-- [ ] **Step 3: 窄验证**
+- [x] **Step 3: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=RetryStepRoutingTest -Dsurefire.failIfNoSpecifiedTests=false test
@@ -982,7 +982,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=RetryStepRoutingT
 - Modify: `…/document/pipeline/DocumentPipelineCompensation.java`
 - Test: `…/pipeline/DocumentPipelineCompensationTest.java`
 
-- [ ] **Step 1: 扫描 SQL 改为联表取 `publish_status`（§4.6 约束 3）**
+- [x] **Step 1: 扫描 SQL 改为联表取 `publish_status`（§4.6 约束 3）**
 
 `collectNonTerminalTasks`（`:91-124`）当前只取 `task_id/document_id/tenant_id/file_path`。改为：
 
@@ -1013,13 +1013,13 @@ String sql = "SELECT s.task_id, s.document_id, s.tenant_id, s.status, s.step, "
 ```
 > 用 `UNION ALL` 显式带出两类终态对账行（R12 的 `SUCCESS+status=2+PUBLISHING`、以及 `FAILED+PUBLISHING` 的告警行），因为终态不在非终态集合内（§4.6「扫描分两类」）。schema 名沿用既有 `tenant\_%` + 正则白名单校验（`:73-85`）后再拼接，**不得**拼接未经校验的输入。
 
-- [ ] **Step 2: 分流处置（严格照 spec §4.6 表，一行不多一行不少）**
+- [x] **Step 2: 分流处置（严格照 spec §4.6 表，一行不多一行不少）**
 
 | state.status | publish_status | 动作 |
 |---|---|---|
 | `PENDING/PARSING/CHUNKING/RAG_INGEST` | 任意 | 重放**前置段**（沿用原 `executor`/`processor.processTask` 路径） |
 | `PENDING_APPROVAL` | `PENDING_APPROVAL` | 不动，`log.warn` + 指标 `approval_state_without_ticket`（R1 可发现性） |
-| `PENDING_APPROVAL` | `PUBLISHING` | **重投后置段**（R14）：补偿线程**直连** `pipelineService.resumeVectorize`，刻意不走 `submitVectorize`/管道队列（见下方 `runPostFlow` 注释） |
+| `PENDING_APPROVAL` | `PUBLISHING` | **重投后置段**（R14）：补偿线程**直连** `pipelineService.resumeVectorize`，刻意不走 `submitVectorize`/管道队列（见下方 `runPostFlow` 注释）。**前置条件：该文档已无 PENDING 审批单**（R6 护栏，否则属决策未提交，一律不重投） |
 | `PENDING_APPROVAL` | 其他（含 `NONE`） | 不动，`log.warn` + 指标（两步间崩溃残留，可经送审/删除自救） |
 | `VECTORIZING` | 任意 | **自动重放后置段**（`VectorizeStep` 有 `ON CONFLICT DO NOTHING`，重放安全） |
 | `FAILED` | `PUBLISHING` | **不自动重放**，只 `log.warn` + 指标 `approval_publishing_failed` |
@@ -1123,15 +1123,15 @@ private void runPreFlow(CompensationRow row) {
 ```
 > `executeWithConcurrency` 的入参类型随之从 `List<PipelineTask>` 改为 `List<CompensationRow>`，池内改为 `dispatch(row)`。
 
-- [ ] **Step 3: 约束落地（§4.6 三条）**
+- [x] **Step 3: 约束落地（§4.6 三条）**
 1. 保持 `ApplicationRunner`（`:39`），**不得改 `@Scheduled`**；在类 Javadoc 写明原因：`PUBLISHING + PENDING_APPROVAL` 是正常运行时的合法瞬态，周期扫描会假阳性；将来若改周期必须加 `state.update_time < now() - N 分钟` 护栏。
 2. 所有写操作走条件更新（`reconcilePublished` 内部 `WHERE publish_status='PUBLISHING'`），容忍并发。
 3. `LEFT JOIN` 缺 `rag_document` 行时按 `NONE` 走兜底分支（上面 `dispatch` 的 null→NONE 已覆盖）。
 
-- [ ] **Step 4: 测试**（`DocumentPipelineCompensationTest`，mock `JdbcTemplate` 返回构造的 `ResultSet`/行对象 + mock `DocumentPublishService`/`DocumentPipelineService`）
+- [x] **Step 4: 测试**（`DocumentPipelineCompensationTest`，mock `JdbcTemplate` 返回构造的 `ResultSet`/行对象 + mock `DocumentPublishService`/`DocumentPipelineService`）
 覆盖 §4.6 表全部 7 行 + 「联表取到 `publish_status`」断言（`ArgumentCaptor<String>` 断言 SQL 含 `rag_document` 与 `publish_status`）+ `reconcilePublished` 返回 false 时不报错 + `PipelineStatus` 新增枚举值不会漏进/错进扫描集合。
 
-- [ ] **Step 5: 窄验证**
+- [x] **Step 5: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=DocumentPipelineCompensationTest -Dsurefire.failIfNoSpecifiedTests=false test
@@ -1151,7 +1151,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=DocumentPipelineC
 - Create: `sql/migrations/V6__document_approval_readability.sql`
 - Modify: `deploy-log.md`
 
-- [ ] **Step 1: 新租户建表补两列 + 部分唯一索引**
+- [x] **Step 1: 新租户建表补两列 + 部分唯一索引**
 
 在 `buildWorkflowTableSql` 的 `workflow_approval_task` 定义内追加：
 
@@ -1168,7 +1168,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_task_pending_doc
 ```
 > 该部分唯一索引是**并发去重的唯一可靠防线**（全仓无 `RLock`，「查后插」必然有竞态，W3/S3'）。
 
-- [ ] **Step 2: `SchemaMigrationConfig` 新增 runner（存量租户，实际生效路径）**
+- [x] **Step 2: `SchemaMigrationConfig` 新增 runner（存量租户，实际生效路径）**
 
 ```java
 /**
@@ -1211,9 +1211,9 @@ public ApplicationRunner migrateWorkflowTables() {
 ```
 **DDL 文本必须与 `buildWorkflowTableSql` 的列定义逐字段一致**——直接从 `TenantServiceImpl:342-367` 抄列清单并加 `IF NOT EXISTS`，不要凭记忆写（列名/类型不一致会让存量租户与新租户结构漂移，正是 R4 风险）。建议把列定义抽成共享常量类（如 `WorkflowDdl`）供两处复用；若抽公共类会引入 tenant→workflow 依赖，则改为**在两处写同一份 SQL 并在注释里互相指认**。
 
-- [ ] **Step 3: `sql/init.sql` 与 `k8s/initdb-configmap.yaml` 新建 workflow 两表**（F17：两处当前**完全没有**，不是加列）+ k8s 的 `rag_document` 补 `publish_status VARCHAR(32) NOT NULL DEFAULT 'NONE'`（对齐 `init.sql:96` 的写法）。
+- [x] **Step 3: `sql/init.sql` 与 `k8s/initdb-configmap.yaml` 新建 workflow 两表**（F17：两处当前**完全没有**，不是加列）+ k8s 的 `rag_document` 补 `publish_status VARCHAR(32) NOT NULL DEFAULT 'NONE'`（对齐 `init.sql:96` 的写法）。
 
-- [ ] **Step 4: 新建 `sql/migrations/V6__document_approval_readability.sql`**
+- [x] **Step 4: 新建 `sql/migrations/V6__document_approval_readability.sql`**
 
 照抄 `V5__document_publish_approval.sql:17-31` 的 `DO $$ ... FOR schema_record IN SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'tenant_%' LOOP ... EXECUTE format(...) END LOOP; $$` 结构，内容：workflow 两表兜底 `CREATE TABLE IF NOT EXISTS`、两列 `ADD COLUMN IF NOT EXISTS`、部分唯一索引，末尾加一次性回填与手动验证查询：
 
@@ -1225,14 +1225,14 @@ EXECUTE format(
 ```
 脚本头部注释必须写明：**本脚本不自动执行**（Flyway 已 exclude），自动路径是 `SchemaMigrationConfig.migrateWorkflowTables`，本文件供生产 superuser 手动执行。
 
-- [ ] **Step 5: 验证 SQL 语法（不连库的静态检查 + 可选真库）**
+- [x] **Step 5: 验证 SQL 语法（不连库的静态检查 + 可选真库）**
 
 ```bash
 cd /d/tmp/CompanyRag && grep -n "publish_status\|workflow_approval_task" sql/init.sql k8s/initdb-configmap.yaml | head -20
 ```
 Expected: `init.sql` 与 k8s 均能命中 `workflow_approval_task`（改造前命中 0）。
 
-- [ ] **Step 6: `deploy-log.md` 追加部署依赖**：生产需 superuser 执行 V6；`PUBLISH_APPROVAL_ENABLED` 默认 false（免审，行为与上线前一致）。
+- [x] **Step 6: `deploy-log.md` 追加部署依赖**：生产需 superuser 执行 V6；`PUBLISH_APPROVAL_ENABLED` 默认 false（免审，行为与上线前一致）。
 
 ---
 
@@ -1243,14 +1243,14 @@ Expected: `init.sql` 与 k8s 均能命中 `workflow_approval_task`（改造前�
 - Modify: `…/web/workflow/DocPublishNodes.java`、`DocPublishKeys.java`、`DocPublishWorkflowConfig.java`、`DocPublishApplyResultNode.java`
 - Test: `…/web/workflow/DocPublishApplyResultNodeTest.java`
 
-- [ ] **Step 1: `DocPublishKeys` 加 taskId 键**
+- [x] **Step 1: `DocPublishKeys` 加 taskId 键**
 
 ```java
 /** 管道任务 ID（UUID 字符串），由送审入口传入；审批通过后置段据此续跑向量化 */
 public static final String TASK_ID = "pipelineTaskId";
 ```
 
-- [ ] **Step 2: 删节点 + 清常量 + 改图**
+- [x] **Step 2: 删节点 + 清常量 + 改图**
 
 删除 `DocPublishSubmitNode.java`；`DocPublishNodes` 移除 `SUBMIT`；`DocPublishWorkflowConfig` 移除 `submitNode` 字段与 `nodes()` 中的引用，边改为：
 
@@ -1266,7 +1266,7 @@ public List<WorkflowGraphRegistry.Edge> edges() {
 ```
 `interruptBeforeNodes()` / `nodeRoles()` 不变。
 
-- [ ] **Step 3: `DocPublishApplyResultNode` 改为「只决策分派 + 投递，不做耗时工作」**
+- [x] **Step 3: `DocPublishApplyResultNode` 改为「只决策分派 + 投递，不做耗时工作」**
 
 **先补依赖注入（否则编译不过）**：该节点当前字段只有 `DocumentPublishService publishService`（`DocPublishApplyResultNode.java:23`），Step 3 用到 `pipelineService`，必须新增：
 
@@ -1299,14 +1299,14 @@ protected Map<String, Object> doApply(OverAllState state, TenantContextSnapshot 
 ```
 `requireTaskId` 仿 `DocPublishNodes.requireDocumentId`：缺失/非法 `UUID` → `BizException`（fail-closed，缺 taskId 无法续跑后置段，必须显式失败而非静默不发布）。
 
-- [ ] **Step 4: 测试**（`DocPublishApplyResultNodeTest`）
+- [x] **Step 4: 测试**（`DocPublishApplyResultNodeTest`）
 - `approved=true` → `markPublishing` 被调 + `submitVectorize` 被调 + 返回 `PUBLISHING`；**断言 `markPublished` 零调用**（生效已移出本节点）。
 - `approved=false` → `markRejected`、返回 `REJECTED`、`submitVectorize` 零调用。
 - state 无 `approved` → 走拒绝（fail-closed）。
 - state 无 `pipelineTaskId` 且 `approved=true` → 抛 `BizException`。
 - **R10 回归位**：`submitVectorize` 抛 `RejectedExecutionException` 时**异常原样上抛**（节点不得吞），以便事务边界与 afterCommit 语义保持「不回滚」。
 
-- [ ] **Step 5: 窄验证**
+- [x] **Step 5: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-web -am -DskipTests compile && mvn -o -pl company-rag-web -Dtest=DocPublishApplyResultNodeTest -Dsurefire.failIfNoSpecifiedTests=false test
@@ -1325,7 +1325,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-web -am -DskipTests compile && mv
 - Modify: `company-rag-workflow/src/main/java/com/company/rag/workflow/domain/repository/WorkflowApprovalTaskMapper.java`（**必须在本 Task 加 `countInFlightByDocumentId`**，见 Step 0）
 - Test: `company-rag-web/src/test/java/com/company/rag/web/workflow/DocPublishSubmitGuardTest.java`
 
-- [ ] **Step 0: Mapper 先加在途单计数（否则 Step 1 编译不过）**
+- [x] **Step 0: Mapper 先加在途单计数（否则 Step 1 编译不过）**
 
 `countInFlightByDocumentId` 全仓当前不存在（已 grep 确认为 0 命中），本 Task 早于 Task 14，必须先落：
 
@@ -1338,7 +1338,7 @@ Long countInFlightByDocumentId(@Param("documentId") Long documentId);
 > 依赖方向确认：`company-rag-web` 已依赖 `company-rag-workflow`（`DocPublishApprovalController` 现就注入 `WorkflowInstanceService`），故 Controller/Guard 直接用 workflow 的 Mapper 不违反 R1。
 > **前置**：本方法依赖 Task 9 的 `document_id` 列，必须在 Task 9 之后实施。
 
-- [ ] **Step 1: 抽公共校验（Controller 与监听器共用，§4.7 末句要求两条路径语义完全一致）**
+- [x] **Step 1: 抽公共校验（Controller 与监听器共用，§4.7 末句要求两条路径语义完全一致）**
 
 ```java
 package com.company.rag.web.workflow;
@@ -1396,7 +1396,7 @@ public class DocPublishSubmitGuard {
 ```
 > `createTask` 需要的 `document_id`（Task 13）由 `WorkflowInstanceService` 从 initState 的 `DocPublishKeys.DOCUMENT_ID` 取，**不新增第二个键**。但 workflow 不能依赖 web 的 `DocPublishKeys`（依赖方向）→ 用字符串字面量 `"documentId"` 取，并在 `DocPublishKeys.DOCUMENT_ID` 的注释里写明「workflow 侧按同名字面量读取，改名需同步」。先 `grep -n "DOCUMENT_ID" company-rag-web/src/main/java/com/company/rag/web/workflow/DocPublishKeys.java` 确认现值。
 
-- [ ] **Step 2: 自动触发监听器**
+- [x] **Step 2: 自动触发监听器**
 
 ```java
 package com.company.rag.web.workflow;
@@ -1439,7 +1439,7 @@ public class DocPublishApprovalTrigger {
 }
 ```
 
-- [ ] **Step 3: Controller 改为走 Guard，返回真实发布态（F13：现在硬编码字符串）**
+- [x] **Step 3: Controller 改为走 Guard，返回真实发布态（F13：现在硬编码字符串）**
 
 Controller 当前字段只有 `WorkflowInstanceService instanceService`（`DocPublishApprovalController.java:31`），需新增两个：
 
@@ -1478,13 +1478,13 @@ public R<Map<String, Object>> submitPublishApproval(@PathVariable Long id) {
 }
 ```
 
-- [ ] **Step 4: 测试**（`DocPublishSubmitGuardTest`，mock `DocumentPublishService`/`WorkflowApprovalTaskMapper`/`WorkflowInstanceService`）
+- [x] **Step 4: 测试**（`DocPublishSubmitGuardTest`，mock `DocumentPublishService`/`WorkflowApprovalTaskMapper`/`WorkflowInstanceService`）
 - 正常：`shouldStartApproval=true` + `requirePublishable` 通过 + 无在途单 → `markPendingApproval` 调用 + `start` 调用（`ArgumentCaptor<Map>` 断言含 `DOCUMENT_ID` 与 `TASK_ID`）→ `started=true`。
 - 幂等：`shouldStartApproval=false` → `start` **零调用**，返回当前态；有在途单 → `start` 零调用但 `markPendingApproval` 调用（把发布态与在途单对齐）。
 - 异常：`requirePublishable` 抛 `BizException` → 异常上抛且 `start` 零调用。
 - `DocPublishApprovalTriggerTest`：开关关闭直接返回（`submit` 零调用）；`submit` 抛异常**不外泄**（不 rethrow）。
 
-- [ ] **Step 5: 窄验证**
+- [x] **Step 5: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-web -am -DskipTests compile && mvn -o -pl company-rag-web -Dtest='DocPublishSubmitGuardTest,DocPublishApprovalTriggerTest' -Dsurefire.failIfNoSpecifiedTests=false test
@@ -1499,7 +1499,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-web -am -DskipTests compile && mv
 **Files:**
 - Create: `company-rag-document/src/test/java/com/company/rag/document/pipeline/DocumentPublishApprovalPipelineIT.java`
 
-- [ ] **Step 1: 沿用 `WorkflowInfraIntegrationTest` 的手动装配范式**（F24：**不用 `@SpringBootTest`**）
+- [x] **Step 1: 沿用 `WorkflowInfraIntegrationTest` 的手动装配范式**（F24：**不用 `@SpringBootTest`**）
 
 ```
 PostgreSQLContainer  →  HikariDataSource
@@ -1509,7 +1509,7 @@ ctx(tenantId, schema) 同时写 TenantContext + SecurityContext（照抄该测�
 建表：rag_document / doc_chunk / document_pipeline_state（workflow 两表不在本模块，跨模块断言留给 Task 19 手工）
 ```
 
-- [ ] **Step 2: 三条断言（对 spec §11 的三条禁止迁移逐条给红灯）**
+- [x] **Step 2: 三条断言（对 spec §11 的三条禁止迁移逐条给红灯）**
 
 | 场景 | 断言 |
 |---|---|
@@ -1517,7 +1517,7 @@ ctx(tenantId, schema) 同时写 TenantContext + SecurityContext（照抄该测�
 | 审批通过 → 后置段 | `state.status='SUCCESS'`、`publish_status='PUBLISHED'`、`vector_store` 行数 **> 0** |
 | 三条禁止迁移 | `PUBLISHED→PENDING_APPROVAL`、`EXPIRED→PUBLISHING`、`PUBLISHING→PENDING_APPROVAL` 各抛 `BizException` 且库中状态**未变** |
 
-- [ ] **Step 3: 运行（单类，不跑模块全量）**
+- [x] **Step 3: 运行（单类，不跑模块全量）**
 
 ```bash
 cd /d/tmp/CompanyRag && docker ps >/dev/null && mvn -o -pl company-rag-document -Dtest=DocumentPublishApprovalPipelineIT -Dsurefire.failIfNoSpecifiedTests=false test
@@ -1537,7 +1537,7 @@ cd /d/tmp/CompanyRag && docker ps >/dev/null && mvn -o -pl company-rag-document 
 - Modify: `company-rag-workflow/src/main/java/com/company/rag/workflow/controller/WorkflowApprovalController.java`
 - Test: `company-rag-workflow/src/test/java/com/company/rag/workflow/service/WorkflowApprovalDecisionTest.java`
 
-- [ ] **Step 1: 实体加两字段（列已在 Task 9 建好）**
+- [x] **Step 1: 实体加两字段（列已在 Task 9 建好）**
 
 ```java
 /** 审批理由（拒绝时必填，供历史审计） */
@@ -1546,7 +1546,7 @@ private String decisionReason;
 private Long documentId;
 ```
 
-- [ ] **Step 2: 按 decision 落态（§5.1）**
+- [x] **Step 2: 按 decision 落态（§5.1）**
 
 ```java
 /**
@@ -1569,7 +1569,7 @@ int atomicFlipDecision(Long taskId, Long tenantId, boolean decision, String reas
 ```
 `approve(taskId, decision)` 内把 `atomicFlipToApproved(taskId, tenantId)` 换成 `atomicFlipDecision(taskId, tenantId, decision, null)`，`ConflictException` 文案不变；`assertCanApprove`（角色 fail-closed）**保持原样**。
 
-- [ ] **Step 3: 回滚条件扩展 + `reject` 独立实现 + `resumeRetry` 显式判决（§5.2）**
+- [x] **Step 3: 回滚条件扩展 + `reject` 独立实现 + `resumeRetry` 显式判决（§5.2）**
 
 ```java
 /**
@@ -1649,7 +1649,7 @@ public WorkflowApprovalService.ApproveResult resumeRetry(@PathVariable Long id,
 }
 ```
 
-- [ ] **Step 4: `createTask` 携带 `documentId` + 结构化 payload（§5.3）**
+- [x] **Step 4: `createTask` 携带 `documentId` + 结构化 payload（§5.3）**
 
 `createTask` 当前签名 5 参、payload 裸存 `im.toString()`（`WorkflowApprovalService.java:43-55`）。调用方**只有** `WorkflowInstanceService` 两处（`:86` start、`:117` resume，已 grep 确认），改法：
 
@@ -1682,12 +1682,12 @@ t.setPayloadJson(documentId == null ? (im != null ? im.toString() : null)
 
 > 命名约定风险：workflow 不能依赖 web 的 `DocPublishKeys`（R1 依赖方向），故用字面量 `"documentId"`。实施时在 `DocPublishKeys.DOCUMENT_ID` 上加一行注释「workflow 侧按同名字面量读取，改名需同步」，并先 `grep -n "DOCUMENT_ID =" company-rag-web/src/main/java/com/company/rag/web/workflow/DocPublishKeys.java` 确认现值确实是 `documentId`；若不等，**以 workflow 读取的字面量为准去改 web 常量值**，并在 PR 描述里写明。
 
-- [ ] **Step 5: 测试**（`WorkflowApprovalDecisionTest`，mock `WorkflowApprovalTaskMapper` + `WorkflowInstanceService`；或复用 `WorkflowInfraIntegrationTest` 的 Testcontainers 装配）
+- [x] **Step 5: 测试**（`WorkflowApprovalDecisionTest`，mock `WorkflowApprovalTaskMapper` + `WorkflowInstanceService`；或复用 `WorkflowInfraIntegrationTest` 的 Testcontainers 装配）
 - 正常：`approve(id, true)` → 落 `APPROVED` + `decided_at` 非空；`reject(id,"内容不合规")` → 落 `REJECTED` + `decision_reason="内容不合规"` + `resume` 收到 `approved=false`（`ArgumentCaptor<Map>`）。
 - 边界：`reject` 空 reason → `BizException`；重复 `approve` 已决策单 → `ConflictException`。
 - **异常（本期最关键一条）**：`reject` 后 `resume` 抛异常 → 断言 `atomicRollbackToPending` 的 where 条件覆盖 `REJECTED`（回滚生效）→ 再 `resumeRetry(id, false)` 传给 `resume` 的是 `approved=false`，**断言绝不是 true**。
 
-- [ ] **Step 6: 窄验证**
+- [x] **Step 6: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-workflow -am -DskipTests compile && mvn -o -pl company-rag-workflow -Dtest=WorkflowApprovalDecisionTest -Dsurefire.failIfNoSpecifiedTests=false test
@@ -1703,7 +1703,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-workflow -am -DskipTests compile 
 - Modify: `company-rag-workflow/.../controller/WorkflowApprovalController.java`
 - Test: `company-rag-workflow/src/test/java/com/company/rag/workflow/service/ApprovalHistoryQueryTest.java`
 
-- [ ] **Step 1: Mapper 手写分页（F25：仓库无 `PaginationInnerInterceptor`，用 `selectPage` 会静默返回全量）**
+- [x] **Step 1: Mapper 手写分页（F25：仓库无 `PaginationInnerInterceptor`，用 `selectPage` 会静默返回全量）**
 
 ```java
 /**
@@ -1735,7 +1735,7 @@ long countHistory(@Param("tenantId") Long tenantId,
 Long countInFlightByDocumentId(@Param("documentId") Long documentId);
 ```
 
-- [ ] **Step 2: Service 查询方法（租户收敛 + 分页参数钳制）**
+- [x] **Step 2: Service 查询方法（租户收敛 + 分页参数钳制）**
 
 ```java
 /**
@@ -1757,7 +1757,7 @@ public PageResult listHistory(String status, Long documentId, int page, int size
 public record PageResult(List<WorkflowApprovalTask> items, long total, int page, int size) {}
 ```
 
-- [ ] **Step 3: Controller 新端点（返回 `R<T>` + 鉴权收紧，§5.4 两条硬要求）**
+- [x] **Step 3: Controller 新端点（返回 `R<T>` + 鉴权收紧，§5.4 两条硬要求）**
 
 ```java
 /**
@@ -1777,9 +1777,9 @@ public R<WorkflowApprovalService.PageResult> history(@RequestParam(required = fa
 ```
 > 若确需放行审批人角色（`nodeRoles` 里声明的 `manager`），先 `grep -rn "ROLE_\|hasRole\|SimpleGrantedAuthority" --include=*.java company-rag-tenant company-rag-common company-rag-web | head` 确认审批人角色在 Spring Security authorities 里的**实际写法**再放行；`assertCanApprove` 用的是 `UserContext.getCurrentUserRole()` 字符串比较，与 `@PreAuthorize` 不是同一套，**不要照抄 `hasRole('manager')`**。确认不了就只留 `ADMIN`。
 
-- [ ] **Step 4: 测试** —— 分页边界（`size=0`→1、`size=9999`→100、`page=0`→1）、`total=0` 时不发列表查询、status/documentId 可选条件组合、缺租户抛 `IllegalStateException`。
+- [x] **Step 4: 测试** —— 分页边界（`size=0`→1、`size=9999`→100、`page=0`→1）、`total=0` 时不发列表查询、status/documentId 可选条件组合、缺租户抛 `IllegalStateException`。
 
-- [ ] **Step 5: 窄验证**
+- [x] **Step 5: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-workflow -Dtest=ApprovalHistoryQueryTest -Dsurefire.failIfNoSpecifiedTests=false test
@@ -1793,7 +1793,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-workflow -Dtest=ApprovalHistoryQu
 - Modify: `company-rag-document/.../service/impl/DocumentParseServiceImpl.java:164`
 - Test: `company-rag-document/src/test/java/com/company/rag/document/DocumentDeleteGuardTest.java`
 
-- [ ] **Step 0: 补依赖注入（否则编译不过）**
+- [x] **Step 0: 补依赖注入（否则编译不过）**
 
 `DocumentParseServiceImpl` 当前字段只有 `vectorStore/splitters/documentMapper/chunkMapper/jdbcTemplate/eventPublisher`（`:48-53`），需新增：
 
@@ -1803,7 +1803,7 @@ private final DocumentPublishService publishService;
 ```
 > 该类是 `@RequiredArgsConstructor`，加 `final` 即进构造器。注意 `DocumentPublishServiceImpl` 不依赖 `DocumentParseService`，**不会成环**；但 `ChunkStep` 依赖 `DocumentParseService`，实施后若报环，说明有人把 publishService 反向注入了 step，需回退检查。
 
-- [ ] **Step 1: 删除前拦截（只读权威源，不掺 `status`）**
+- [x] **Step 1: 删除前拦截（只读权威源，不掺 `status`）**
 
 ```java
 public void deleteDocument(Long id, Long tenantId) {
@@ -1824,9 +1824,9 @@ public void deleteDocument(Long id, Long tenantId) {
 ```
 > 已核实 `BizException` 只有 `unauthorized/forbidden/notFound` 三个工厂方法（`BizException.java:22-31`），**没有 `conflict`** → 用 `new BizException(409, msg)`。
 
-- [ ] **Step 2: 测试** —— 六态各一例（4 拒 2 放），断言拒绝时 `documentMapper.deleteById`、`chunkMapper.delete`、向量 `jdbcTemplate.update` **全部零调用**（拦截必须在任何删除动作之前）。
+- [x] **Step 2: 测试** —— 六态各一例（4 拒 2 放），断言拒绝时 `documentMapper.deleteById`、`chunkMapper.delete`、向量 `jdbcTemplate.update` **全部零调用**（拦截必须在任何删除动作之前）。
 
-- [ ] **Step 3: 窄验证**
+- [x] **Step 3: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=DocumentDeleteGuardTest -Dsurefire.failIfNoSpecifiedTests=false test
@@ -1841,7 +1841,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-document -Dtest=DocumentDeleteGua
 - Create: `company-rag-web/.../workflow/DocPublishExpiryListener.java`
 - Test: `company-rag-workflow/src/test/java/com/company/rag/workflow/job/WorkflowReconcileJobTest.java`
 
-- [ ] **Step 0: 补依赖注入（否则编译不过）**
+- [x] **Step 0: 补依赖注入（否则编译不过）**
 
 `WorkflowReconcileJob` 当前字段只有 `tenantService/taskMapper/instanceMapper` + `timeoutHours`（`WorkflowReconcileJob.java:31-34`），需新增：
 
@@ -1851,11 +1851,11 @@ private final ApplicationEventPublisher eventPublisher;
 ```
 > 该类用 `@RequiredArgsConstructor`，加 `final` 即进构造器。`@Scheduled` 定时类新增构造依赖无成环风险（`ApplicationEventPublisher` 由容器内建提供）。
 
-- [ ] **Step 1: `ApprovalExpiredEvent` 的 `schema` 字段**
+- [x] **Step 1: `ApprovalExpiredEvent` 的 `schema` 字段**
 
 已在 **Task 1 Step 3** 一并定义（构造参数 `(source, documentId, tenantId, approvalTaskId, schema)`），本 Task 不再改事件类，只确认字段齐备。原因：定时线程虽在 `finally TenantContext.clear()` 之前发布事件，但**跨模块依赖调用方线程的 ThreadLocal 不可靠**，必须显式带 schema。
 
-- [ ] **Step 2: Job 置位成功后发事件（不重复实现置位逻辑）**
+- [x] **Step 2: Job 置位成功后发事件（不重复实现置位逻辑）**
 
 在 `reconcile()` 循环内、`instanceMapper.updateById(u)` 之后追加（`t` 是外层 `Tenant`、`task` 是内层 `WorkflowApprovalTask`，与实码变量名一致）：
 
@@ -1871,7 +1871,7 @@ if (task.getDocumentId() != null) {
 ```
 （`expireTask` 内部已带 `status='PENDING'` 条件更新，天然幂等；并发双跑最多重复发一次事件，而 `markExpired` 的 CAS 会把第二次收敛为幂等成功。）
 
-- [ ] **Step 3: 阈值提为配置项（默认 24 不变）**
+- [x] **Step 3: 阈值提为配置项（默认 24 不变）**
 
 给既有 `setTimeoutHours` 加 `@Value`，保留 `volatile` 字段与 `DEFAULT_TIMEOUT_HOURS` 作为默认值来源：
 
@@ -1883,7 +1883,7 @@ public void setTimeoutHours(long timeoutHours) {
 }
 ```
 
-- [ ] **Step 4: web 侧监听器（与 `DocPublishApprovalTrigger` 同构）**
+- [x] **Step 4: web 侧监听器（与 `DocPublishApprovalTrigger` 同构）**
 
 ```java
 /**
@@ -1917,9 +1917,9 @@ public class DocPublishExpiryListener {
 }
 ```
 
-- [ ] **Step 5: 测试** —— `documentId != null` 时发出事件（`ArgumentCaptor` 断言五个字段）、`documentId == null` 时不发、监听器在 `markExpired` 抛错时**不 rethrow**、`finally` 里 `TenantContext` 被清。
+- [x] **Step 5: 测试** —— `documentId != null` 时发出事件（`ArgumentCaptor` 断言五个字段）、`documentId == null` 时不发、监听器在 `markExpired` 抛错时**不 rethrow**、`finally` 里 `TenantContext` 被清。
 
-- [ ] **Step 6: 窄验证**
+- [x] **Step 6: 窄验证**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -pl company-rag-workflow -am -DskipTests compile && mvn -o -pl company-rag-workflow -Dtest=WorkflowReconcileJobTest -Dsurefire.failIfNoSpecifiedTests=false test
@@ -1935,7 +1935,7 @@ cd /d/tmp/CompanyRag && mvn -o -pl company-rag-workflow -am -DskipTests compile 
 - Modify: `company-rag-web/src/main/resources/templates/documents.html`（实码在 `templates/` 而非 `static/`；Element Plus `el-table-column` 而非手写 `<th>`，`status` 列 `:33-39`）
 - Modify: `company-rag-web/src/main/resources/templates/index.html`（文档卡片 `:432-449`，status 文案 `:444-446`）
 
-- [ ] **Step 1: 两处共用一份六态文案映射 + 未知值兜底**
+- [x] **Step 1: 两处共用一份六态文案映射 + 未知值兜底**
 
 ```javascript
 // 发布态文案：六态全覆盖，未知值原样渲染（留空会让将来新增状态时前端静默显示空白）
@@ -1953,11 +1953,11 @@ function publishStatusText(v) {
 }
 ```
 
-- [ ] **Step 2: `documents.html` 新增独立列**（与既有 ETL `status` 列并存，互不覆盖）：表头加 `<th>发布状态</th>`，行渲染加 `<td>${publishStatusText(d.publishStatus)}</td>`。**表头与表体列数必须同步改**（漏改整表错位）。
+- [x] **Step 2: `documents.html` 新增独立列**（与既有 ETL `status` 列并存，互不覆盖）：表头加 `<th>发布状态</th>`，行渲染加 `<td>${publishStatusText(d.publishStatus)}</td>`。**表头与表体列数必须同步改**（漏改整表错位）。
 
-- [ ] **Step 3: `index.html` 卡片补一行**发布态，照抄该卡片现有 status 行的 DOM 结构与 class。
+- [x] **Step 3: `index.html` 卡片补一行**发布态，照抄该卡片现有 status 行的 DOM 结构与 class。
 
-- [ ] **Step 4: 手工验证**（前端无自动化测试基设）
+- [x] **Step 4: 手工验证**（前端无自动化测试基设）
 
 ```bash
 cd /d/tmp/CompanyRag && grep -c "publishStatus" company-rag-web/src/main/resources/templates/documents.html company-rag-web/src/main/resources/templates/index.html
@@ -1971,7 +1971,7 @@ Expected: 两文件均 ≥ 1。再用浏览器确认「处理中 + 待审批」�
 **Files:**
 - Modify: `.gientech/harness/api-contracts.md`
 
-- [ ] **Step 1: 补章节**（已核实 `grep "approvals\|publish-approval"` 在该文件命中 **0**，即当前完全没有审批端点契约）
+- [x] **Step 1: 补章节**（已核实 `grep "approvals\|publish-approval"` 在该文件命中 **0**，即当前完全没有审批端点契约）
 
 需写入：
 - `POST /api/document/{id}/publish-approval` → `R<{started, instanceId, approvalTaskId, publishStatus}>`；`started=false` 是**幂等命中不是错误**。
@@ -1983,14 +1983,14 @@ Expected: 两文件均 ≥ 1。再用浏览器确认「处理中 + 待审批」�
 
 ## Task 19: 全链路验收
 
-- [ ] **Step 1: 编译全模块（只编译，不跑全量测试）**
+- [x] **Step 1: 编译全模块（只编译，不跑全量测试）**
 
 ```bash
 cd /d/tmp/CompanyRag && mvn -o -DskipTests compile
 ```
 Expected: BUILD SUCCESS。
 
-- [ ] **Step 2: 分模块窄测试（逐模块跑，禁止一次跑全仓）**
+- [x] **Step 2: 分模块窄测试（逐模块跑，禁止一次跑全仓）**
 
 ```bash
 cd /d/tmp/CompanyRag
@@ -1999,7 +1999,7 @@ mvn -o -pl company-rag-workflow  -Dtest='WorkflowApprovalDecisionTest,ApprovalHi
 mvn -o -pl company-rag-web       -Dtest='DocPublishApplyResultNodeTest,DocPublishSubmitGuardTest,DocPublishApprovalTriggerTest' -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 
-- [ ] **Step 3: 既有回归（只跑受本次改动直接影响的既有测试类，不跑模块全量）**
+- [x] **Step 3: 既有回归（只跑受本次改动直接影响的既有测试类，不跑模块全量）**
 
 ```bash
 cd /d/tmp/CompanyRag
@@ -2008,7 +2008,7 @@ mvn -o -pl company-rag-workflow -Dtest='WorkflowApproval*Test,WorkflowInstance*T
 ```
 > 若命中的既有测试含 Testcontainers 用例而本机无 Docker，如实记录「未执行」，**不得**改成 `-DskipTests` 冒充通过。
 
-- [ ] **Step 4: 手工端到端（`PUBLISH_APPROVAL_ENABLED=true` 起本地栈）**
+- [x] **Step 4: 手工端到端（`PUBLISH_APPROVAL_ENABLED=true` 起本地栈）**
 
 每条都要看到实际数据变化，不看日志猜：
 
@@ -2022,10 +2022,10 @@ mvn -o -pl company-rag-workflow -Dtest='WorkflowApproval*Test,WorkflowInstance*T
 | 6 | 对 `REJECTED` 文档再次 `publish-approval` | **成功**（补送审，验证 S1 已修） |
 | 7 | 对 `PUBLISHED` 文档再次 `publish-approval` | `started=false` 幂等返回，状态不变 |
 | 8 | 删除 `PUBLISHED` / `EXPIRED` 文档 | 409 拒绝；删除 `REJECTED` 文档成功 |
-| 9 | 手工造 `state=PENDING_APPROVAL + publish_status=PUBLISHING` 后重启 | 启动补偿出现 R14 自动重投日志，最终 `PUBLISHED` |
+| 9 | 手工造 `state=PENDING_APPROVAL + publish_status=PUBLISHING` **且审批单已 `APPROVED`** 后重启 | 启动补偿出现 R14 自动重投日志，最终 `PUBLISHED`。**注意**：审批单仍 `PENDING` 时补偿必须**不动状态**（决策未提交，见 R6），只告警交人工审批 |
 | 10 | 免审模式（`enabled=false`）上传 | 全流程跑完且 `publish_status=PUBLISHED`（验证 S3 已修，不再是 NONE） |
 
-- [ ] **Step 5: `deploy-log.md` 记录**：`PUBLISH_APPROVAL_ENABLED` 灰度步骤 + **生产需 superuser 执行 V6** + 回滚方式（置 false 后新上传回到全自动，在途任务按原路径跑完）。
+- [x] **Step 5: `deploy-log.md` 记录**：`PUBLISH_APPROVAL_ENABLED` 灰度步骤 + **生产需 superuser 执行 V6** + 回滚方式（置 false 后新上传回到全自动，在途任务按原路径跑完）。
 
 ---
 
@@ -2144,6 +2144,31 @@ Task 18 (契约)   Task 19 (验收)                            [收尾]
 | `962d083` | **崩溃补偿扫描被 RLS 全量过滤，静默失效**。补偿走 `JdbcTemplate` 直连、不经 `TenantSchemaInterceptor`，连接上 `app.tenant_id` 为空使 `current_tenant_id()` 落到 0，而两张表均启用 RLS，扫描恒为 `rows=0`，R12/R14 对账与重投从未执行且无任何报错 | 补偿日志「成功」且 `rows=0` 看起来完全正常；Step 9 造出已知崩溃态后仍不修复才暴露 |
 
 `962d083` 的修复要点：schema 列表改从 `public.sys_tenant` 取（带出 `tenant_id`，该表无 RLS）；扫描 SQL 改走 `ConnectionCallback`，在**同一连接**上 `SET app.tenant_id` 后再查，`finally` 里 `RESET`（连接归还池前必须清，否则租户身份随连接泄漏给后续请求）。修复前后重启日志由 `rows=0` 变为 `rows=2` 且 R14 分支真实触发；`DocumentPipelineCompensationTest` 12/12 绿，并做过红灯验证（注释掉 `SET` 即失败）。
+
+### 实跑后复盘补修的第 5 个缺陷（2026-10-22，代码复核发现）
+
+| 缺陷 | 根因 | 修复 |
+|---|---|---|
+| **R12 对账修复动作在补偿线程静默失效**（`962d083` 同根因的复发实例） | `962d083` 修好了「扫描被 RLS 过滤」，但 R12 分支 `dispatch` 里 `reconcilePublished` 走 MyBatis 前**未 apply 租户快照**。补偿跑在固定线程池线程上，`TenantContext`（ThreadLocal）为空 → `TenantSchemaInterceptor` 落入场景 2（`search_path=public, app.tenant_id=0`）→ `rag_document` 只存在于租户 schema，UPDATE 报 relation 不存在 → 被 `dispatch` 的 catch-all 吞掉，只留一行 error 日志。R14 分支（`runPostFlow`）本就 apply 快照且注释写明「补偿线程不 apply 必抛」，唯独 R12 分支漏了 | `dispatch` 的 SUCCESS 分支按 `runPostFlow` 同型补 `TenantContextSnapshot.of(...).apply()` + `finally TenantContext.clear()`；红灯测试 `reconcileShouldRunUnderTenantContextAndClearAfterwards`（在 mock 调用点断言 ThreadLocal 已就位、处置后已清理），修复后 13/13 绿 |
+
+单测此前未捕获的原因：既有 R12 用例 mock 掉了 `publishService`，只验证「调没调」不验证「在什么上下文下调」。两层回归均已补齐：
+
+- 单测 `reconcileShouldRunUnderTenantContextAndClearAfterwards`（调用点断言 ThreadLocal），红灯=注释掉 apply 即 `expected 7L but was null`；
+- IT `DocumentPublishApprovalPipelineIT#r12DanglingPublishing_compensationReconcilesOnContextlessThread`（真 PG 造 state=SUCCESS + publish_status=PUBLISHING 悬空态，在无租户上下文的调用线程上直接 dispatch，断言收敛 PUBLISHED），红灯=注释掉 apply 即 `expected "PUBLISHED"` 失败，恢复后 IT 6/6 绿。
+
+### 复盘补修的第 6 个缺陷：R14 判据缺口造出「不可审批的死单」（2026-10-22，真机审批 500 排障发现）
+
+| 缺陷 | 根因 | 修复 |
+|---|---|---|
+| **R14 在未审批文档上抢跑，把审批单变成永久 500 的死单** | R14 判据只看 `state=PENDING_APPROVAL` + `publish_status=PUBLISHING`，**从不交叉校验 `workflow_approval_task.status`**。该组合被当作「决策已提交、只是后置段没跑完」，于是补偿直接跑完向量化并 `markPublished`。可 Step 9 验收当时正是用 psql 把「审批单还 PENDING 的活文档」手工改成 PUBLISHING 来造崩溃态的 —— 补偿无法区分「真实提交」与「旁路写入」，结果文档被抢先上架、审批单仍 PENDING。用户随后点「通过」时 `applyResult` 调 `markPublishing` 撞 `PUBLISHED -> PUBLISHING` 非法迁移 → `ResumeFailedException` → 审批单 CAS 回滚 `PENDING`，**此后每次审批必然 500，UI 无任何自救手段** | 两处最小修复，**不放宽状态机白名单**：① `collectRows` 用 `EXISTS` 带出 `has_pending_ticket`，`dispatch` 的 R14 分支在审批单仍 PENDING 时**不重投**，只 warn + 指标 `approval_publishing_with_pending_ticket`；判据前置 `canCheckApprovalTicket` 检查表与 `document_id` 列（V6 才加）存在，缺则降级避免整轮扫描报错。② `applyResult` 通过路径先读 `currentPublishStatus`，已 `PUBLISHED` 视为决策早已生效，直接返回 `PUBLISHED` 收敛，使 resume 成功、审批单落 `APPROVED`（现网死单点一次「通过」即自愈） |
+
+回归覆盖（均先做红灯验证）：
+
+- 单测 `DocumentPipelineCompensationTest#pendingApprovalWithPublishingButLiveTicketMustNotReplay`（有在途单不得 `resumeVectorize`/`markPublished`，只记指标）；扫描 SQL 断言必须带出 `workflow_approval_task` 与 `has_pending_ticket`。
+- 单测 `DocPublishApplyResultNodeTest#approvedWhenAlreadyPublished_convergesWithoutMarkPublishing`（已上架时不得 `markPublishing`、不重复投递向量化），并保留 `approvedWhenPublishing_stillMarksPublishingIdempotentlyAndSubmitsVectorize` 证明真悬空态仍照常重投。
+- IT `DocumentPublishApprovalPipelineIT#r14WithLivePendingTicket_compensationLeavesDanglingPublishingAlone` 与 `#r14WithApprovedTicket_collectRowsReportsNoPendingTicket`：真 PG 上验证 EXISTS 子查询两种取值的分界（mock 结果集证明不了 SQL 正确）。修复后补偿单测 14/14、IT 8/8、web 侧 doc-publish 四测试类 26/26 全绿。
+
+**教训**：验收脚本用 psql 直改业务状态造的「崩溃态」，必须与真实状态机可达的崩溃态严格对齐（本例必须先把审批单置 `APPROVED` 再改发布态），否则测的是不存在的输入；同时补偿的任何「自动修复」判据都不能只靠单一字段推断意图，必须有权威来源（审批单）交叉校验。
 
 ### 遗留观察（既有行为，不在本次范围）
 

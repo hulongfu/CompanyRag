@@ -95,6 +95,38 @@ class DocPublishApplyResultNodeTest {
     }
 
     @Test
+    void approvedWhenAlreadyPublished_convergesWithoutMarkPublishing() throws Exception {
+        // 真机死锁：决策已生效（发布态已是 PUBLISHED，例如启动补偿重投跑完后置段）时，
+        // 再点「通过」会走 markPublishing → 非法迁移 PUBLISHED -> PUBLISHING → resume 失败 →
+        // 审批单被回滚 PENDING，此后每次审批必然 500，UI 无任何自救手段。
+        // 幂等收敛：目标态已达成即视为本次审批成功，只回 PUBLISHED，不再改状态、不重复投递向量化。
+        when(publishService.currentPublishStatus(DOCUMENT_ID, TENANT_ID))
+                .thenReturn(DocumentPublishService.PUBLISHED);
+        UUID taskId = UUID.randomUUID();
+
+        Map<String, Object> delta = node.apply(state(true, taskId.toString()));
+
+        assertThat(delta).containsEntry("publishStatus", DocumentPublishService.PUBLISHED);
+        verify(publishService, never()).markPublishing(any(), any());
+        verifyNoInteractions(pipelineService);
+    }
+
+    @Test
+    void approvedWhenPublishing_stillMarksPublishingIdempotentlyAndSubmitsVectorize() throws Exception {
+        // 悬空 PUBLISHING（决策已提交但后置段没跑完）必须照常走：markPublishing 同态幂等，
+        // 且要重新投递向量化，否则文档永远卡在 PUBLISHING。
+        when(publishService.currentPublishStatus(DOCUMENT_ID, TENANT_ID))
+                .thenReturn(DocumentPublishService.PUBLISHING);
+        UUID taskId = UUID.randomUUID();
+
+        Map<String, Object> delta = node.apply(state(true, taskId.toString()));
+
+        assertThat(delta).containsEntry("publishStatus", DocumentPublishService.PUBLISHING);
+        verify(publishService).markPublishing(DOCUMENT_ID, TENANT_ID);
+        verify(pipelineService).submitVectorize(taskId, TENANT_ID);
+    }
+
+    @Test
     void approved_marksPublishingBeforeSubmittingVectorize() throws Exception {
         UUID taskId = UUID.randomUUID();
         // 投递时发布态必须已经是 PUBLISHING，否则崩溃窗口内补偿无法按 §4.6 分流识别「生效阶段失败」

@@ -61,9 +61,15 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
     @Value("${document.pipeline.compensate-concurrency:2}")
     private int concurrency;
 
-    /** 补偿扫描行：state 与 rag_document 联表结果，dispatch 的唯一输入。 */
+    /**
+     * 补偿扫描行：state 与 rag_document 联表结果，dispatch 的唯一输入。
+     *
+     * @param hasPendingTicket 该文档是否还有在途（PENDING）审批单。R14 的判据护栏：
+     *                         有单说明决策根本还没提交，此时 PUBLISHING 属异常来源，绝不重投。
+     */
     record CompensationRow(UUID taskId, Long documentId, Long tenantId, String schema,
-                           String status, String step, String filePath, String publishStatus) {
+                           String status, String step, String filePath, String publishStatus,
+                           boolean hasPendingTicket) {
     }
 
     @Override
@@ -81,7 +87,8 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                 log.info("跳过崩溃补偿 schema={}：无 document_pipeline_state 表", schema);
                 continue;
             }
-            List<CompensationRow> rows = collectRows(schema, entry.getValue());
+            List<CompensationRow> rows = collectRows(schema, entry.getValue(),
+                    canCheckApprovalTicket(schema));
             total += rows.size();
             executeWithConcurrency(rows);
         }
@@ -116,8 +123,29 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
      * 判断指定 schema 是否已建 document_pipeline_state 表，避免对缺失该表的 schema 执行补偿导致启动失败。
      */
     private boolean hasPipelineTable(String schema) {
+        return hasTable(schema, "document_pipeline_state");
+    }
+
+    private boolean hasTable(String schema, String table) {
         Integer count = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = 'document_pipeline_state'",
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+                Integer.class, schema, table);
+        return count != null && count > 0;
+    }
+
+    /**
+     * 能否用审批单交叉校验 R14 判据。
+     *
+     * <p>document_id 列由 V6 迁移补加，未跑该迁移的遗留 schema 上引用它会让整轮补偿扫描直接报错，
+     * 因此表与列都要确认存在。</p>
+     */
+    private boolean canCheckApprovalTicket(String schema) {
+        if (!hasTable(schema, "workflow_approval_task")) {
+            return false;
+        }
+        Integer count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = ? "
+                        + "AND table_name = 'workflow_approval_task' AND column_name = 'document_id'",
                 Integer.class, schema);
         return count != null && count > 0;
     }
@@ -130,26 +158,42 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                 .collect(Collectors.joining(","));
     }
 
-    private List<CompensationRow> collectRows(String schema, Long tenantId) {
+    /**
+     * 收集单个 schema 下待处置的补偿行。包级可见：真库 IT 需直接验证 has_pending_ticket 子查询的取值
+     * （单测只能 mock 结果集，证明不了 SQL 正确）。
+     *
+     * @param canCheckTicket 该 schema 能否用 workflow_approval_task 交叉校验（见 {@link #canCheckApprovalTicket}）。
+     *                       不能时按「无在途审批单」处理，保持 R14 原有行为。
+     */
+    List<CompensationRow> collectRows(String schema, Long tenantId, boolean canCheckTicket) {
         // 联表 rag_document 取 publish_status：§4.6 的所有分流分支都依赖它，不联表则分流无法实现。
         // 联表同时带出 file_path，消掉原先逐行 selectById 的 N+1 查询。
         // UNION ALL 显式带出两类终态对账行（R12 的 SUCCESS+status=2+PUBLISHING、FAILED+PUBLISHING 告警行），
         // 因为终态不在非终态集合内（§4.6「扫描分两类」）。
+        // has_pending_ticket 用 EXISTS 带出「本文档是否还有 PENDING 审批单」，是 R14 的判据护栏：
+        // 只靠 pipeline + publish_status 无法区分「决策已提交」与「决策未提交但发布态被异常改写」。
         String nonTerminal = nonTerminalInList();
+        String pendingTicket = canCheckTicket
+                ? "(SELECT COUNT(*) FROM " + schema + ".workflow_approval_task t"
+                  + " WHERE t.document_id = s.document_id AND t.status = 'PENDING') > 0"
+                : "FALSE";
         String sql = "SELECT s.task_id, s.document_id, s.tenant_id, s.status, s.step, "
-                + "       d.file_path, d.publish_status, d.status AS doc_status "
+                + "       d.file_path, d.publish_status, d.status AS doc_status, "
+                + "       " + pendingTicket + " AS has_pending_ticket "
                 + "FROM " + schema + ".document_pipeline_state s "
                 + "LEFT JOIN " + schema + ".rag_document d ON d.id = s.document_id "
                 + "WHERE s.status IN (" + nonTerminal + ") "
                 + "UNION ALL "
                 + "SELECT s.task_id, s.document_id, s.tenant_id, s.status, s.step, "
-                + "       d.file_path, d.publish_status, d.status AS doc_status "
+                + "       d.file_path, d.publish_status, d.status AS doc_status, "
+                + "       " + pendingTicket + " AS has_pending_ticket "
                 + "FROM " + schema + ".document_pipeline_state s "
                 + "JOIN " + schema + ".rag_document d ON d.id = s.document_id "
                 + "WHERE s.status = 'SUCCESS' AND d.status = 2 AND d.publish_status = 'PUBLISHING' "
                 + "UNION ALL "
                 + "SELECT s.task_id, s.document_id, s.tenant_id, s.status, s.step, "
-                + "       d.file_path, d.publish_status, d.status AS doc_status "
+                + "       d.file_path, d.publish_status, d.status AS doc_status, "
+                + "       " + pendingTicket + " AS has_pending_ticket "
                 + "FROM " + schema + ".document_pipeline_state s "
                 + "JOIN " + schema + ".rag_document d ON d.id = s.document_id "
                 + "WHERE s.status = 'FAILED' AND d.publish_status = 'PUBLISHING'";
@@ -172,7 +216,8 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                             rs.getString("status"),
                             rs.getString("step"),
                             rs.getString("file_path"),
-                            rs.getString("publish_status")));
+                            rs.getString("publish_status"),
+                            rs.getBoolean("has_pending_ticket")));
                 }
                 return rows;
             } finally {
@@ -219,9 +264,17 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
 
             if (status == PipelineStatus.SUCCESS) {
                 // R12 对账：向量已写、发布态悬空。reconcilePublished 幂等（并发下 false 即已被他人修好）
-                boolean fixed = publishService.reconcilePublished(row.documentId(), row.tenantId());
-                log.warn("启动对账：SUCCESS 但发布态悬空 PUBLISHING | documentId={} | 本次修复={}",
-                        row.documentId(), fixed);
+                // 必须先 apply 快照：reconcilePublished 走 MyBatis，TenantSchemaInterceptor 读 ThreadLocal
+                // 组 search_path；补偿线程不 apply 会被拦截器落到 search_path=public → rag_document 不存在，
+                // UPDATE 报错被本方法 catch 吞掉，对账静默失效（与 runPostFlow 同一约束）。
+                try {
+                    TenantContextSnapshot.of(row.tenantId(), row.schema()).apply();
+                    boolean fixed = publishService.reconcilePublished(row.documentId(), row.tenantId());
+                    log.warn("启动对账：SUCCESS 但发布态悬空 PUBLISHING | documentId={} | 本次修复={}",
+                            row.documentId(), fixed);
+                } finally {
+                    TenantContext.clear();
+                }
                 return;
             }
             if (status == PipelineStatus.FAILED) {
@@ -232,6 +285,16 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
             }
             if (status == PipelineStatus.PENDING_APPROVAL) {
                 if (DocumentPublishService.PUBLISHING.equals(publishStatus)) {
+                    if (row.hasPendingTicket()) {
+                        // 审批单还在 PENDING ⇒ 决策根本没提交，PUBLISHING 一定来自异常来源
+                        // （人工改库、旁路 SQL、未来新增的写入方）。此时重投会跑完向量化并 markPublished，
+                        // 使真审批必然撞 PUBLISHED -> PUBLISHING 非法迁移，审批单退化成不可审批的死单。
+                        // 交人工审批收敛（applyResult 对已达成目标态幂等放行），补偿一律不动状态。
+                        meterRegistry.counter("approval_publishing_with_pending_ticket").increment();
+                        log.warn("发布态悬空 PUBLISHING 但审批单仍 PENDING：决策未提交，不自动重投，请完成人工审批 | "
+                                + "taskId={} | documentId={}", row.taskId(), row.documentId());
+                        return;
+                    }
                     log.warn("R14 悬空 PUBLISHING：决策已提交但后置段未跑，自动重投 | taskId={} | documentId={}",
                             row.taskId(), row.documentId());
                     runPostFlow(row);

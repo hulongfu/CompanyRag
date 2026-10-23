@@ -156,12 +156,12 @@ AGENT_APPROVAL_POLL_INTERVAL=500        # 等待期间轮询 DB 状态间隔（�
 AGENT_APPROVAL_HIGH_RISK_TOOLS=execute  # 高危兜底集（逗号分隔工具名）
 ```
 
-- **使用步骤**：将 `AGENT_APPROVAL_ENABLED` 设为 `true` 重启应用 → Agent 命中 `execute` 等工具时自动落单阻塞 → 管理员在审批页 `http://localhost:8080/tool-approval` 查看待审批列表并 approve / deny
+- **使用步骤**：将 `AGENT_APPROVAL_ENABLED` 设为 `true` 重启应用 → Agent 命中 `execute` 等工具时自动落单阻塞 → 管理员在审批中心 `http://localhost:8080/approval-center` 的「工具审批」Tab 查看待审批列表并 approve / deny
 - **API**（`/api/tool-approval`）：
   - `GET /api/tool-approval/pending`：当前租户待审批列表（含参数快照）
   - `POST /api/tool-approval/{id}/approve`：批准，唤醒等待线程继续执行
   - `POST /api/tool-approval/{id}/deny`（body 可选 reason）：拒绝，返回拒绝文案
-- **实现路径**：Superpowers 工作流，代码见 `company-rag-agent/.../approve/`（`ToolApprovalService` / `ToolApprovalConverger`），审批页见 `tool-approval.html`
+- **实现路径**：Superpowers 工作流，代码见 `company-rag-agent/.../approve/`（`ToolApprovalService` / `ToolApprovalConverger`），审批页见 `approval-center.html` 的「工具审批」Tab
 
 ### 🛰️ Agent 流式输出与执行轨迹（Stream & Trace）
 - **能力**：为 Agent 主链路补上「边生成边推送」的流式增量输出，并提供「推理段 / 工具段 / 技能段」分层的实时执行轨迹，以 SSE 端点对外暴露；不引入新框架，不改动既有阻塞端点。

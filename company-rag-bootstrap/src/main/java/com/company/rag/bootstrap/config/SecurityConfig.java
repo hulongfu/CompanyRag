@@ -96,7 +96,7 @@ public class SecurityConfig {
                 auth.requestMatchers(new AntPathRequestMatcher("/eval")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/admin")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/documents")).permitAll();
-                auth.requestMatchers(new AntPathRequestMatcher("/tool-approval")).permitAll();
+                auth.requestMatchers(new AntPathRequestMatcher("/approval-center")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/mcp-status")).permitAll();
 
                 // 放行静态资源

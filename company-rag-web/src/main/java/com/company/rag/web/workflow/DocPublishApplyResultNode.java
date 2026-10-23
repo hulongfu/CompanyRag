@@ -45,6 +45,15 @@ public class DocPublishApplyResultNode extends TenantAwareNodeAction {
             return Map.of("publishStatus", DocumentPublishService.REJECTED);
         }
         UUID taskId = DocPublishNodes.requireTaskId(state);
+        // 幂等收敛：目标态已达成（已上架）时，本次审批视为「决策早已生效」，直接回 PUBLISHED。
+        // 否则 markPublishing 会抛 PUBLISHED -> PUBLISHING 非法迁移，使 approve 的 resume 失败、
+        // 审批单被回滚成 PENDING，此后每次审批必然 500 —— 审批单退化成 UI 无法消除的死单。
+        // 典型来源：启动补偿 R14 或人工改库把发布态推到了终态，而审批单还挂在 PENDING。
+        if (DocumentPublishService.PUBLISHED.equals(publishService.currentPublishStatus(documentId, tenantId))) {
+            log.warn("审批通过但文档已上架：按幂等成功收敛，不重复置 PUBLISHING、不重复投递向量化 | documentId={}",
+                    documentId);
+            return Map.of("publishStatus", DocumentPublishService.PUBLISHED);
+        }
         // 先置 PUBLISHING 再投递：保证「投递成功 ⇒ 发布态已标记」。顺序反了会出现「向量在跑但发布态仍是待审」。
         publishService.markPublishing(documentId, tenantId);
         // 本方法运行在 approve 的 @Transactional 内，submitVectorize 内部注册 afterCommit，提交后才真正入队

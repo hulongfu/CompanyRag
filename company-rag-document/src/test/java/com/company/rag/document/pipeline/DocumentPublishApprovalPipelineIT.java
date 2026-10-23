@@ -31,6 +31,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -103,6 +104,14 @@ class DocumentPublishApprovalPipelineIT {
                     + "id UUID PRIMARY KEY, content TEXT, metadata JSONB, embedding vector(4), chunk_id BIGINT)");
             st.execute("CREATE UNIQUE INDEX idx_it_vector_chunk ON " + SCHEMA
                     + ".vector_store (chunk_id) WHERE chunk_id IS NOT NULL");
+            // R14 交叉校验用的审批单表（只建补偿判据涉及的列）
+            st.execute("CREATE TABLE " + SCHEMA + ".workflow_approval_task ("
+                    + "id BIGSERIAL PRIMARY KEY, tenant_id BIGINT NOT NULL, document_id BIGINT NOT NULL, "
+                    + "status VARCHAR(32) NOT NULL)");
+            // 补偿扫描以 public.sys_tenant 为租户清单来源（RLS 下必须知道每 schema 的 tenant_id）
+            st.execute("CREATE TABLE IF NOT EXISTS public.sys_tenant (id BIGINT PRIMARY KEY, schema_name VARCHAR(64))");
+            st.execute("INSERT INTO public.sys_tenant (id, schema_name) VALUES (7, 'tenant_7') "
+                    + "ON CONFLICT (id) DO NOTHING");
         }
 
         // 取连接即按 TenantContext 设 search_path：让 JdbcTemplate 与 MyBatis 走同一套路由，
@@ -155,6 +164,7 @@ class DocumentPublishApprovalPipelineIT {
         jdbc.update("DELETE FROM " + SCHEMA + ".doc_chunk");
         jdbc.update("DELETE FROM " + SCHEMA + ".document_pipeline_state");
         jdbc.update("DELETE FROM " + SCHEMA + ".rag_document");
+        jdbc.update("DELETE FROM " + SCHEMA + ".workflow_approval_task");
     }
 
     @AfterEach
@@ -378,6 +388,111 @@ class DocumentPublishApprovalPipelineIT {
         assertThat(pipelineStatus(doc.taskId())).isEqualTo(PipelineStatus.SUCCESS.name());
         assertThat(publishStatus(doc.docId())).isEqualTo(DocumentPublishService.PUBLISHED);
         assertThat(vectorRows(doc.docId())).isEqualTo(3L);
+    }
+
+    /**
+     * R12 补偿对账真库路径：state=SUCCESS 但 publish_status 悬空 PUBLISHING（向量已写、状态未翻）。
+     *
+     * <p>必须在<b>无租户上下文的线程</b>上调 dispatch（等价于生产的补偿线程池），
+     * 才能证明 dispatch 内部 apply 快照真的把 UPDATE 路由进了租户 schema：
+     * 缺 apply 时 {@code SchemaRoutingDataSource}/{@link TenantSchemaInterceptor} 会 fail-closed
+     * 拒连或落到 public，UPDATE 失败被 dispatch 吞掉，发布态停留 PUBLISHING → 本用例红灯。
+     * 这是单测（mock 掉 publishService）覆盖不到的部分。</p>
+     */
+    @Test
+    void r12DanglingPublishing_compensationReconcilesOnContextlessThread() {
+        approvalEnabled(true);
+        Prepared doc = givenPreparedDocument();
+        ctx();
+        template.processTask(doc.task());
+        ctx();
+        publishService.markPublishing(doc.docId(), TENANT_ID);
+        // 造悬空态：后置段已完成（state=SUCCESS）但发布态没翻 —— dispatch 的 R12 输入
+        jdbc.update("UPDATE " + SCHEMA + ".document_pipeline_state SET status = 'SUCCESS' WHERE task_id = ?",
+                doc.taskId());
+
+        DocumentPipelineCompensation compensation = new DocumentPipelineCompensation(
+                jdbc, mock(DocumentPipelineProcessor.class), publishService,
+                mock(DocumentPipelineService.class),
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+
+        // 模拟补偿线程池线程：进入 dispatch 前绝不带任何租户上下文
+        TenantContext.clear();
+        compensation.dispatch(new DocumentPipelineCompensation.CompensationRow(
+                doc.taskId(), doc.docId(), TENANT_ID, SCHEMA,
+                PipelineStatus.SUCCESS.name(), "VECTORIZE", "/tmp/kb.pdf",
+                DocumentPublishService.PUBLISHING, false));
+
+        // dispatch 处置完必须清理线程上下文（线程复用防串扰）
+        assertThat(TenantContext.getTenantId()).isNull();
+        assertThat(TenantContext.getSchema()).isNull();
+
+        ctx();
+        assertThat(publishStatus(doc.docId())).isEqualTo(DocumentPublishService.PUBLISHED);
+    }
+
+    /**
+     * R14 判据护栏真库路径：审批单还在 PENDING 时，即使发布态悬空 PUBLISHING 也绝不允许自动重投。
+     *
+     * <p>重投会跑完向量化并 markPublished，使后续真审批必然撞 {@code PUBLISHED -> PUBLISHING} 非法迁移，
+     * 审批单被回滚成 PENDING 后永久变成不可审批的死单（真机实测踩过）。
+     * 判据来自 collectRows 的 EXISTS 子查询，必须在真库上验证，mock 结果集证明不了 SQL 正确。</p>
+     */
+    @Test
+    void r14WithLivePendingTicket_compensationLeavesDanglingPublishingAlone() {
+        approvalEnabled(true);
+        Prepared doc = givenPreparedDocument();
+        ctx();
+        template.processTask(doc.task());
+        ctx();
+        // 造异常来源：决策并未提交（审批单还 PENDING），发布态却被旁路改成了 PUBLISHING
+        jdbc.update("UPDATE " + SCHEMA + ".rag_document SET publish_status = 'PUBLISHING' WHERE id = ?",
+                doc.docId());
+        jdbc.update("INSERT INTO " + SCHEMA + ".workflow_approval_task (tenant_id, document_id, status) "
+                + "VALUES (?, ?, 'PENDING')", TENANT_ID, doc.docId());
+
+        DocumentPipelineCompensation compensation = new DocumentPipelineCompensation(
+                jdbc, mock(DocumentPipelineProcessor.class), publishService,
+                mock(DocumentPipelineService.class),
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+
+        List<DocumentPipelineCompensation.CompensationRow> rows =
+                compensation.collectRows(SCHEMA, TENANT_ID, true);
+        DocumentPipelineCompensation.CompensationRow row = rows.stream()
+                .filter(r -> r.taskId().equals(doc.taskId()))
+                .findFirst().orElseThrow();
+        assertThat(row.hasPendingTicket()).isTrue();
+
+        TenantContext.clear();
+        compensation.dispatch(row);
+
+        // 既没被抢先上架，也没被回退：状态原样交人工审批收敛
+        ctx();
+        assertThat(publishStatus(doc.docId())).isEqualTo(DocumentPublishService.PUBLISHING);
+        assertThat(pipelineStatus(doc.taskId())).isEqualTo(PipelineStatus.PENDING_APPROVAL.name());
+    }
+
+    /** 审批单已 APPROVED（决策已提交）时，判据必须报「无在途单」，R14 才允许按原设计自动重投。 */
+    @Test
+    void r14WithApprovedTicket_collectRowsReportsNoPendingTicket() {
+        approvalEnabled(true);
+        Prepared doc = givenPreparedDocument();
+        ctx();
+        template.processTask(doc.task());
+        ctx();
+        jdbc.update("UPDATE " + SCHEMA + ".rag_document SET publish_status = 'PUBLISHING' WHERE id = ?",
+                doc.docId());
+        jdbc.update("INSERT INTO " + SCHEMA + ".workflow_approval_task (tenant_id, document_id, status) "
+                + "VALUES (?, ?, 'APPROVED')", TENANT_ID, doc.docId());
+
+        DocumentPipelineCompensation compensation = new DocumentPipelineCompensation(
+                jdbc, mock(DocumentPipelineProcessor.class), publishService,
+                mock(DocumentPipelineService.class),
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+
+        assertThat(compensation.collectRows(SCHEMA, TENANT_ID, true).stream()
+                .filter(r -> r.taskId().equals(doc.taskId()))
+                .findFirst().orElseThrow().hasPendingTicket()).isFalse();
     }
 
     /**
