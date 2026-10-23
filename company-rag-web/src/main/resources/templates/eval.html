@@ -54,18 +54,18 @@
                 <el-form-item label="从会话带入">
                     <el-select v-model="selectedSessionId" placeholder="选择历史会话，自动带入 query/answer" clearable filterable
                         style="width:360px;" @change="loadSession" :disabled="!canEval">
-                        <el-option v-for="s in sessions" :key="s.sessionId" :label="(s.lastQuery || s.title || s.sessionId) + '（' + s.sessionId + '）'" :value="s.sessionId" />
+                        <el-option v-for="s in sessions" :key="s.sessionId" :label="(s.lastQuery || s.title || s.sessionId) + '（' + s.sessionId + '）'" :value="s.sessionId"></el-option>
                     </el-select>
                     <span class="muted" style="margin-left:12px;">从“回答评估”会话列表选择以自动填入问题与回答</span>
                 </el-form-item>
                 <el-form-item label="问题 query">
-                    <el-input v-model="evalForm.query" type="textarea" :rows="2" placeholder="要评估的问题" />
+                    <el-input v-model="evalForm.query" type="textarea" :rows="2" placeholder="要评估的问题"></el-input>
                 </el-form-item>
                 <el-form-item label="回答 answer">
-                    <el-input v-model="evalForm.answer" type="textarea" :rows="4" placeholder="系统生成的回答" />
+                    <el-input v-model="evalForm.answer" type="textarea" :rows="4" placeholder="系统生成的回答"></el-input>
                 </el-form-item>
                 <el-form-item label="上下文 context">
-                    <el-input v-model="evalForm.context" type="textarea" :rows="3" placeholder="评估时使用的检索上下文（可选）" />
+                    <el-input v-model="evalForm.context" type="textarea" :rows="3" placeholder="评估时使用的检索上下文（可选）"></el-input>
                 </el-form-item>
                 <el-form-item>
                     <el-button type="primary" @click="runEval" :loading="evaluating" :disabled="!canEval">提交评估</el-button>
@@ -81,17 +81,17 @@
                 <el-form :inline="true" :model="filters">
                     <el-form-item label="来源">
                         <el-select v-model="filters.source" placeholder="来源" clearable size="small" style="width:120px;">
-                            <el-option label="在线" value="online" />
-                            <el-option label="手动" value="manual" />
+                            <el-option label="在线" value="online"></el-option>
+                            <el-option label="手动" value="manual"></el-option>
                         </el-select>
                     </el-form-item>
                     <el-form-item label="开始时间">
                         <el-date-picker v-model="filters.startTime" type="datetime" placeholder="开始时间" size="small"
-                            style="width:190px;" value-format="YYYY-MM-DDTHH:mm:ss" clearable />
+                            style="width:190px;" value-format="YYYY-MM-DDTHH:mm:ss" clearable></el-date-picker>
                     </el-form-item>
                     <el-form-item label="结束时间">
                         <el-date-picker v-model="filters.endTime" type="datetime" placeholder="结束时间" size="small"
-                            style="width:190px;" value-format="YYYY-MM-DDTHH:mm:ss" clearable />
+                            style="width:190px;" value-format="YYYY-MM-DDTHH:mm:ss" clearable></el-date-picker>
                     </el-form-item>
                     <el-form-item>
                         <el-button type="primary" size="small" @click="loadResults" :loading="loading">查询</el-button>
@@ -101,7 +101,7 @@
                 </el-form>
             </div>
             <el-table :data="results" v-loading="loading" border stripe>
-                <el-table-column prop="id" label="ID" width="70" />
+                <el-table-column prop="id" label="ID" width="70"></el-table-column>
                 <el-table-column label="时间" width="170">
                     <template #default="{ row }">{{ formatTime(row.createTime) }}</template>
                 </el-table-column>
@@ -143,10 +143,10 @@
                 <el-form-item label="时间范围">
                     <el-date-picker v-model="loopRange" type="datetimerange" range-separator="至"
                         start-placeholder="开始时间" end-placeholder="结束时间" size="small"
-                        style="width:380px;" value-format="YYYY-MM-DDTHH:mm:ss" />
+                        style="width:380px;" value-format="YYYY-MM-DDTHH:mm:ss"></el-date-picker>
                 </el-form-item>
                 <el-form-item label="样本数">
-                    <el-input-number v-model="loopLimit" :min="1" :max="200" size="small" />
+                    <el-input-number v-model="loopLimit" :min="1" :max="200" size="small"></el-input-number>
                 </el-form-item>
             </el-form>
             <div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;">
@@ -160,8 +160,8 @@
             <div class="detail-block" v-if="datasetVisible">
                 <div class="t">数据集（{{ samples.length }} 条）</div>
                 <el-table :data="samples" v-loading="datasetLoading" border stripe size="small" max-height="280">
-                    <el-table-column prop="sessionRowId" label="会话行" width="90" />
-                    <el-table-column prop="tenantId" label="租户" width="70" />
+                    <el-table-column prop="sessionRowId" label="会话行" width="90"></el-table-column>
+                    <el-table-column prop="tenantId" label="租户" width="70"></el-table-column>
                     <el-table-column label="人工标签" width="90">
                         <template #default="{ row }">
                             <el-tag :type="row.humanLabel === 1 ? 'success' : 'danger'" size="small">
@@ -220,11 +220,11 @@
             <div class="detail-block" v-if="historyVisible">
                 <div class="t">回归历史（共 {{ historyTotal }} 条）</div>
                 <el-table :data="historyRecords" v-loading="historyLoading" border stripe size="small" max-height="300">
-                    <el-table-column prop="id" label="ID" width="70" />
+                    <el-table-column prop="id" label="ID" width="70"></el-table-column>
                     <el-table-column label="时间" width="160">
                         <template #default="{ row }">{{ formatTime(row.runTime) }}</template>
                     </el-table-column>
-                    <el-table-column prop="sampleCount" label="样本" width="70" />
+                    <el-table-column prop="sampleCount" label="样本" width="70"></el-table-column>
                     <el-table-column label="准确率" width="90">
                         <template #default="{ row }">{{ row.accuracy != null ? row.accuracy.toFixed(3) : '-' }}</template>
                     </el-table-column>
@@ -246,7 +246,7 @@
                 </el-table>
                 <div style="margin-top:12px;text-align:right;">
                     <el-pagination background layout="prev, pager, next, total" :total="historyTotal"
-                        :page-size="historyPageSize" :current-page="historyCurrent" @current-change="loadHistory" />
+                        :page-size="historyPageSize" :current-page="historyCurrent" @current-change="loadHistory"></el-pagination>
                 </div>
             </div>
         </div>
