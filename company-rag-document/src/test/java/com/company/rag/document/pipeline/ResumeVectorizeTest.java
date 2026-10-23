@@ -139,6 +139,52 @@ class ResumeVectorizeTest {
     }
 
     @Test
+    void prepareForResubmitResetsTerminalStateToPendingApproval() {
+        // 下架后重新送审：上一轮 state 停在 SUCCESS，若不复位，审批通过后 resumeVectorize
+        // 会因准入不含 SUCCESS 而必然失败，发布态永久卡在 PUBLISHING（doc57/58 线上缺陷）
+        when(stateMapper.selectOne(any())).thenReturn(state(PipelineStatus.SUCCESS));
+
+        service.prepareForResubmit(taskId, TENANT_ID);
+
+        ArgumentCaptor<DocumentPipelineState> captor = ArgumentCaptor.forClass(DocumentPipelineState.class);
+        verify(stateMapper).updateById(captor.capture());
+        assertThat(captor.getValue().getStatus()).isEqualTo(PipelineStatus.PENDING_APPROVAL.name());
+    }
+
+    @Test
+    void prepareForResubmitResetsFailedStateToo() {
+        when(stateMapper.selectOne(any())).thenReturn(state(PipelineStatus.FAILED));
+
+        service.prepareForResubmit(taskId, TENANT_ID);
+
+        ArgumentCaptor<DocumentPipelineState> captor = ArgumentCaptor.forClass(DocumentPipelineState.class);
+        verify(stateMapper).updateById(captor.capture());
+        assertThat(captor.getValue().getStatus()).isEqualTo(PipelineStatus.PENDING_APPROVAL.name());
+        assertThat(captor.getValue().getErrorStep()).isNull();
+    }
+
+    @Test
+    void prepareForResubmitLeavesNonTerminalStateUntouched() {
+        // 非终态（如首轮前置段刚落的 PENDING_APPROVAL）不能动：重复写会刷 update_time，
+        // 干扰补偿对「悬空时长」的判断
+        when(stateMapper.selectOne(any())).thenReturn(state(PipelineStatus.PENDING_APPROVAL));
+
+        service.prepareForResubmit(taskId, TENANT_ID);
+
+        verify(stateMapper, never()).updateById(any(DocumentPipelineState.class));
+    }
+
+    @Test
+    void prepareForResubmitWithMissingStateIsNoop() {
+        // state 缺失只可能出现在功能上线前的历史文档：送审本身不依赖 state，静默跳过
+        when(stateMapper.selectOne(any())).thenReturn(null);
+
+        service.prepareForResubmit(taskId, TENANT_ID);
+
+        verify(stateMapper, never()).updateById(any(DocumentPipelineState.class));
+    }
+
+    @Test
     void resumeFromSuccessShouldThrow() {
         withSchemaContext();
         when(stateMapper.selectOne(any())).thenReturn(state(PipelineStatus.SUCCESS));

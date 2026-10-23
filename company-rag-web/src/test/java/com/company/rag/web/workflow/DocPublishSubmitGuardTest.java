@@ -13,6 +13,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.company.rag.common.exception.BizException;
+import com.company.rag.document.pipeline.DocumentPipelineService;
 import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.service.WorkflowInstanceService;
@@ -37,6 +38,7 @@ class DocPublishSubmitGuardTest {
     private DocumentPublishService publishService;
     private WorkflowApprovalTaskMapper taskMapper;
     private WorkflowInstanceService instanceService;
+    private com.company.rag.document.pipeline.DocumentPipelineService pipelineService;
     private DocPublishSubmitGuard guard;
 
     @BeforeEach
@@ -44,7 +46,8 @@ class DocPublishSubmitGuardTest {
         publishService = mock(DocumentPublishService.class);
         taskMapper = mock(WorkflowApprovalTaskMapper.class);
         instanceService = mock(WorkflowInstanceService.class);
-        guard = new DocPublishSubmitGuard(publishService, taskMapper, instanceService);
+        pipelineService = mock(com.company.rag.document.pipeline.DocumentPipelineService.class);
+        guard = new DocPublishSubmitGuard(publishService, taskMapper, instanceService, pipelineService);
     }
 
     @Test
@@ -137,8 +140,7 @@ class DocPublishSubmitGuardTest {
     }
 
     @Test
-    void graphStartFails_leavesPendingApprovalStatusForCompensation() {
-        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
+    void graphStartFails_leavesPendingApprovalStatusForCompensation() {        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
         when(taskMapper.countInFlightByDocumentId(DOCUMENT_ID)).thenReturn(0L);
         when(instanceService.start(anyString(), any(Map.class)))
                 .thenThrow(new IllegalStateException("graph not compiled"));
@@ -148,5 +150,35 @@ class DocPublishSubmitGuardTest {
 
         // 发布态已置 PENDING_APPROVAL：文档不会丢，补偿/人工补送可据此恢复
         verify(publishService).markPendingApproval(DOCUMENT_ID, TENANT_ID);
+    }
+
+    @Test
+    void startsGraph_resetsPipelineStateBeforeStart() {
+        // 下架后重新送审：上一轮管道 state 停在 SUCCESS，必须在起流程前复位，
+        // 否则审批通过后 resumeVectorize 必然拒绝，发布态永久卡 PUBLISHING（doc57/58 缺陷）
+        UUID taskId = UUID.randomUUID();
+        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
+        when(taskMapper.countInFlightByDocumentId(DOCUMENT_ID)).thenReturn(0L);
+        when(instanceService.start(anyString(), any(Map.class)))
+                .thenReturn(WorkflowResult.interrupted(1L, DocPublishNodes.GATE, 2L));
+
+        guard.submit(DOCUMENT_ID, TENANT_ID, taskId);
+
+        org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(pipelineService, instanceService);
+        inOrder.verify(pipelineService).prepareForResubmit(taskId, TENANT_ID);
+        inOrder.verify(instanceService).start(anyString(), any(Map.class));
+    }
+
+    @Test
+    void alreadyInFlight_resetsPipelineStateToo() {
+        // 幂等命中（有在途单）同样要复位：上一轮 SUCCESS + 本次补送的场景里
+        // state 不会被任何前置段重写，不复位则后置段依旧准入失败
+        UUID taskId = UUID.randomUUID();
+        when(publishService.isInFlightOrPublished(DOCUMENT_ID, TENANT_ID)).thenReturn(false);
+        when(taskMapper.countInFlightByDocumentId(DOCUMENT_ID)).thenReturn(1L);
+
+        guard.submit(DOCUMENT_ID, TENANT_ID, taskId);
+
+        verify(pipelineService).prepareForResubmit(taskId, TENANT_ID);
     }
 }

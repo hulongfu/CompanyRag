@@ -245,6 +245,30 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
         return list.isEmpty() ? null : list.get(0).getTaskId();
     }
 
+    @Override
+    public void prepareForResubmit(UUID taskId, Long tenantId) {
+        DocumentPipelineState state = stateMapper.selectOne(
+                new LambdaQueryWrapper<DocumentPipelineState>()
+                        .eq(DocumentPipelineState::getTaskId, taskId)
+                        .eq(DocumentPipelineState::getTenantId, tenantId));
+        // state 缺失只可能出现在管道功能上线前的历史文档：送审不依赖 state，静默跳过
+        if (state == null) {
+            return;
+        }
+        PipelineStatus current = PipelineStatus.valueOf(state.getStatus());
+        // 只复位终态：非终态属首轮在途或补偿管辖范围，改写会干扰悬空判断
+        if (!current.isTerminal()) {
+            return;
+        }
+        state.setStatus(PipelineStatus.PENDING_APPROVAL.name());
+        state.setErrorStep(null);
+        state.setErrorMsg(null);
+        state.setUpdateTime(LocalDateTime.now());
+        stateMapper.updateById(state);
+        log.info("重新送审复位管道状态 | taskId={} | documentId={} | {} -> PENDING_APPROVAL",
+                taskId, state.getDocumentId(), current);
+    }
+
     private String suffixOf(String fileName) {
         if (fileName != null) {
             int dot = fileName.lastIndexOf('.');

@@ -46,6 +46,15 @@ public interface DocumentPipelineService {
      */
     void submitVectorize(UUID taskId, Long tenantId);
 
+    /**
+     * 重新送审前复位管道状态：终态（SUCCESS/FAILED）→ PENDING_APPROVAL，非终态与缺失记录不动。
+     *
+     * <p>下架后重新送审时，管道 state 仍是上一轮的 SUCCESS。若不复位，审批通过后
+     * {@link #resumeVectorize} 会因准入判据不含 SUCCESS 而必然拒绝，发布态永久卡在 PUBLISHING
+     * 且无出口（审批单已 APPROVED，续跑重试只收 PENDING 单）。</p>
+     */
+    void prepareForResubmit(UUID taskId, Long tenantId);
+
     /** 按 documentId 找最新管道任务 ID（送审入口需要 taskId 才能续跑后置段）；无记录返回 null。 */
     UUID findTaskIdByDocumentId(Long documentId, Long tenantId);
 }

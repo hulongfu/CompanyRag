@@ -1,5 +1,6 @@
 package com.company.rag.web.workflow;
 
+import com.company.rag.document.pipeline.DocumentPipelineService;
 import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.service.WorkflowInstanceService;
@@ -28,6 +29,7 @@ public class DocPublishSubmitGuard {
     private final DocumentPublishService publishService;
     private final WorkflowApprovalTaskMapper taskMapper;
     private final WorkflowInstanceService instanceService;
+    private final DocumentPipelineService pipelineService;
 
     /**
      * 校验 + 幂等判定 + 启动流程。
@@ -45,6 +47,9 @@ public class DocPublishSubmitGuard {
         }
         // 2) 硬校验：存在 + 租户 + 送审白名单 + chunk 就绪（不通过直接抛 BizException）
         publishService.requirePublishable(documentId, tenantId);
+        // 复位上一轮遗留的终态管道状态（下架后重新送审等场景）：不复位则审批通过后
+        // resumeVectorize 因准入不含 SUCCESS/FAILED 必然拒绝，发布态永久卡 PUBLISHING
+        pipelineService.prepareForResubmit(pipelineTaskId, tenantId);
         // 3) 在途单去重：同一文档只允许一张 PENDING 单，这是幂等的真正判据
         Long inFlight = taskMapper.countInFlightByDocumentId(documentId);
         if (inFlight != null && inFlight > 0) {
