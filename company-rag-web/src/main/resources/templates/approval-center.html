@@ -86,8 +86,11 @@
                         <el-table-column prop="id" label="单号" width="80"></el-table-column>
                         <el-table-column label="文档 ID" width="100">
                             <template #default="{ row }">
-                                <el-link type="primary" @click="goDocuments">{{ row.documentId != null ? '#' + row.documentId : '-' }}</el-link>
+                                <el-link type="primary" @click="showDocDetail(row.documentId)">{{ row.documentId != null ? '#' + row.documentId : '-' }}</el-link>
                             </template>
+                        </el-table-column>
+                        <el-table-column label="文档名称" min-width="200" show-overflow-tooltip>
+                            <template #default="{ row }">{{ docName(row.documentId) }}</template>
                         </el-table-column>
                         <el-table-column prop="instanceId" label="流程实例" width="100"></el-table-column>
                         <el-table-column label="审批角色" width="110">
@@ -123,7 +126,10 @@
                     <el-table :data="history.items" v-loading="historyLoading" border stripe>
                         <el-table-column prop="id" label="单号" width="80"></el-table-column>
                         <el-table-column label="文档 ID" width="90">
-                            <template #default="{ row }">{{ row.documentId != null ? '#' + row.documentId : '-' }}</template>
+                            <template #default="{ row }">
+                                <el-link v-if="row.documentId != null" type="primary" @click="showDocDetail(row.documentId)">{{ '#' + row.documentId }}</el-link>
+                                <span v-else>-</span>
+                            </template>
                         </el-table-column>
                         <el-table-column label="结果" width="100">
                             <template #default="{ row }">
@@ -164,6 +170,32 @@
             <el-button @click="tool.detailVisible = false">关闭</el-button>
         </template>
     </el-dialog>
+
+    <!-- 文档详情弹窗：审批人评审用，展示元数据 + chunk 内容预览 -->
+    <el-dialog v-model="doc.detailVisible" :title="'文档详情 ' + (doc.detailId != null ? '#' + doc.detailId : '')" width="64%" top="5vh">
+        <div v-loading="doc.detailLoading" style="min-height:120px;">
+            <template v-if="doc.detail">
+                <el-descriptions :column="2" border size="small">
+                    <el-descriptions-item label="文件名" :span="2">{{ doc.detail.document.fileName || '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="文件类型">{{ doc.detail.document.fileType || '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="文件大小">{{ formatSize(doc.detail.document.fileSize) }}</el-descriptions-item>
+                    <el-descriptions-item label="切分块数">{{ doc.detail.document.chunkCount != null ? doc.detail.document.chunkCount : '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="发布状态">{{ doc.detail.document.publishStatus || '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="上传时间" :span="2">{{ formatTime(doc.detail.document.createTime) }}</el-descriptions-item>
+                </el-descriptions>
+                <div style="margin-top:12px; font-weight:600;">内容预览（前 {{ (doc.detail.previewChunks || []).length }} 段）</div>
+                <div v-for="(c, i) in doc.detail.previewChunks" :key="i"
+                     style="margin-top:8px; padding:10px; background:#f6f7f9; border-radius:6px; white-space:pre-wrap; word-break:break-all; font-size:13px; max-height:220px; overflow:auto;">
+                    [{{ i }}] {{ c }}
+                </div>
+                <el-alert v-if="!(doc.detail.previewChunks || []).length" type="info" :closable="false" show-icon
+                          title="暂无内容切片（文档可能仍在解析切分中）。" style="margin-top:12px;"></el-alert>
+            </template>
+        </div>
+        <template #footer>
+            <el-button @click="doc.detailVisible = false">关闭</el-button>
+        </template>
+    </el-dialog>
 </div>
 <script src="https://cdn.staticfile.net/vue/3.4.21/vue.global.prod.min.js"></script>
 <script src="https://cdn.staticfile.net/element-plus/2.6.1/index.full.min.js"></script>
@@ -181,7 +213,9 @@ createApp({
         const activeTab = ref('tool');
 
         const tool = reactive({ list: [], loading: false, detailVisible: false, detail: null });
-        const doc = reactive({ list: [], loading: false });
+        const doc = reactive({ list: [], loading: false, detailVisible: false, detailLoading: false, detail: null, detailId: null });
+        // documentId -> {fileName, title} 映射：/api/approvals 只带 documentId，名称靠 /api/document/list 补齐
+        const docNames = ref({});
         const historyStatus = ref('');
         const historyDocId = ref('');
         const historyLoading = ref(false);
@@ -308,6 +342,7 @@ createApp({
                 if (res.ok) {
                     const data = await res.json();
                     doc.list = Array.isArray(data) ? data : [];
+                    loadDocNames();
                 } else if (res.status === 401) {
                     window.location.href = '/login';
                 }
@@ -315,10 +350,58 @@ createApp({
             finally { doc.loading = false; }
         }
 
+        // 名称映射只在待办列表变化时刷新一次，不阻塞主表格渲染
+        async function loadDocNames() {
+            try {
+                const res = await fetch('/api/document/list', { headers: authHeaders() });
+                const json = await res.json();
+                if (json && json.code === 200 && Array.isArray(json.data)) {
+                    const m = {};
+                    for (const d of json.data) m[d.id] = d.fileName || d.title || ('#' + d.id);
+                    docNames.value = m;
+                }
+            } catch (e) { console.error('加载文档名称映射失败', e); }
+        }
+
+        function docName(id) {
+            if (id == null) return '-';
+            return docNames.value[id] || ('#' + id + '（不在文档列表，可能已删除）');
+        }
+
+        async function showDocDetail(id) {
+            if (id == null) return;
+            doc.detailId = id;
+            doc.detail = null;
+            doc.detailVisible = true;
+            doc.detailLoading = true;
+            try {
+                const res = await fetch('/api/document/' + id, { headers: authHeaders() });
+                const json = await res.json().catch(() => null);
+                if (res.ok && json && json.code === 200) {
+                    doc.detail = json.data;
+                } else {
+                    ElementPlus.ElMessage.error((json && json.msg) || ('文档详情加载失败（' + res.status + '）'));
+                    doc.detailVisible = false;
+                }
+            } catch (e) {
+                ElementPlus.ElMessage.error('文档详情加载失败');
+                doc.detailVisible = false;
+            } finally {
+                doc.detailLoading = false;
+            }
+        }
+
+        function formatSize(bytes) {
+            if (bytes == null) return '-';
+            if (bytes < 1024) return bytes + ' B';
+            if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+            return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+        }
+
         async function docApprove(row) {
             try {
                 await ElementPlus.ElMessageBox.confirm(
-                    '通过后文档将自动向量化并上架（秒级生效）。确认通过发布单 #' + row.id + '（文档 #' + row.documentId + '）？',
+                    '通过后文档将自动向量化并上架（秒级生效）。确认通过发布单 #' + row.id + '（' + docName(row.documentId) + '）？',
                     '通过审批', { confirmButtonText: '通过', cancelButtonText: '取消', type: 'success' });
             } catch (e) { return; }
             const ok = await docCall('/api/approvals/' + row.id + '/approve', { method: 'POST' },
@@ -330,7 +413,7 @@ createApp({
             let reason = '';
             try {
                 const r = await ElementPlus.ElMessageBox.prompt(
-                    '拒绝后文档保持「已拒绝」，可修改后重新送审。理由必填（文档 #' + row.documentId + '）',
+                    '拒绝后文档保持「已拒绝」，可修改后重新送审。理由必填（' + docName(row.documentId) + '）',
                     '拒绝发布单 #' + row.id,
                     { inputPlaceholder: '拒绝理由（必填）', confirmButtonText: '确认拒绝', cancelButtonText: '取消',
                       inputValidator: (v) => (v && v.trim()) ? true : '拒绝必须填写理由' });
@@ -407,6 +490,7 @@ createApp({
             formatTime, onTabChange,
             toolApprove, toolDeny, showToolDetail,
             docApprove, docReject, docResumeRetry, loadHistory, historyText, historyTagType,
+            docName, showDocDetail, formatSize,
             goHome: () => { window.location.href = '/'; },
             goDocuments: () => { window.location.href = '/documents'; },
             goAdmin: () => { window.location.href = '/admin'; }

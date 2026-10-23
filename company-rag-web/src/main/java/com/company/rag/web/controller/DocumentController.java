@@ -84,6 +84,20 @@ public class DocumentController {
     }
 
     /**
+     * 文档详情（含 chunk 内容预览，供审批评审）。全部认证角色可读：
+     * 能进审批中心的人需要看正文才能评审；跨租户 ID 由 Service 统一按 404 处理。
+     */
+    @GetMapping("/{id}")
+    @PreAuthorize("hasAnyRole('ADMIN', 'USER', 'VIEWER')")
+    public R<DocumentParseService.DocumentDetail> detail(@PathVariable Long id) {
+        Long tenantId = TenantContext.getTenantId();
+        if (tenantId == null) {
+            tenantId = 1L;
+        }
+        return R.ok(documentParseService.getDocumentDetail(id, tenantId));
+    }
+
+    /**
      * 删除文档（admin 和 user 可操作，viewer 不可）
      */
     @DeleteMapping("/{id}")

@@ -211,6 +211,43 @@ public class DocumentParseServiceImpl implements DocumentParseService {
         log.info("文档下架完成 | documentId={} | tenantId={} | reason={}", id, tenantId, reason);
     }
 
+    @Override
+    public DocumentDetail getDocumentDetail(Long id, Long tenantId) {
+        // 租户条件必须进查询：跨租户 ID 探测统一按 404 处理，不泄露他租户记录是否存在
+        Document doc = documentMapper.selectOne(
+            new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<Document>()
+                .eq("id", id)
+                .eq("tenant_id", tenantId)
+        );
+        if (doc == null) {
+            throw new BizException(404, "文档不存在：ID=" + id);
+        }
+        List<DocumentChunk> chunks = chunkMapper.selectList(
+            new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<DocumentChunk>()
+                .eq("document_id", id)
+                .eq("tenant_id", tenantId)
+                .orderByAsc("chunk_index")
+                .last("LIMIT " + PREVIEW_CHUNK_LIMIT)
+        );
+        List<String> preview = chunks.stream()
+                .map(c -> truncatePreview(c.getContent()))
+                .toList();
+        return new DocumentDetail(doc, preview);
+    }
+
+    /** 审批评审预览：最多取前 N 条 chunk，单条截断到 PREVIEW_CHUNK_CHARS 字符，避免整篇正文外泄 */
+    private static final int PREVIEW_CHUNK_LIMIT = 10;
+    private static final int PREVIEW_CHUNK_CHARS = 1000;
+
+    private static String truncatePreview(String content) {
+        if (content == null) {
+            return "";
+        }
+        return content.length() <= PREVIEW_CHUNK_CHARS
+                ? content
+                : content.substring(0, PREVIEW_CHUNK_CHARS) + "…";
+    }
+
     /**
      * 删除文档在 vector_store 中的全部向量。
      * 使用 TenantSqlHelper 拼接 schema，确保租户隔离；

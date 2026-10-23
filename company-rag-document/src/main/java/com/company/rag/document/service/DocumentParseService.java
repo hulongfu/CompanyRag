@@ -43,4 +43,22 @@ public interface DocumentParseService {
      * @param reason   下架理由（必填，由 Controller 层落审计）
      */
     void unpublishDocument(Long id, Long tenantId, String reason);
+
+    /**
+     * 文档详情（审批评审用）：元数据 + 前若干条 chunk 内容预览。
+     *
+     * @param id       文档 ID
+     * @param tenantId 租户 ID（跨租户按不存在处理，不泄露他租户记录存在性）
+     * @return 详情视图
+     */
+    DocumentDetail getDocumentDetail(Long id, Long tenantId);
+
+    /**
+     * 详情视图：文档元数据 + chunk 内容预览（截断后）。
+     *
+     * @param document     文档元数据
+     * @param previewChunks 前 N 条 chunk 的截断文本，按 chunkIndex 升序
+     */
+    record DocumentDetail(Document document, List<String> previewChunks) {
+    }
 }
