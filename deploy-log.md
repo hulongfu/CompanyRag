@@ -1420,6 +1420,31 @@ $ git rev-parse HEAD
 - remote_head:            8d98efe459f8b6ea42c23dd72ab461e88537af1a（gitee，与本地 HEAD 一致）/ github(origin) 无法访问（连接超时，未能核验，本次提交未同步）
 - result:                推送证据部分完整：本次修复「以生产身份 company_rag_app 启动后登录报『用户不存在：admin』」——根因是 public.sys_user 处于「RLS 启用 + 零策略」状态，非属主且无 BYPASSRLS 的应用用户被 RLS 过滤掉全部行（与 vector_store 同类静默陷阱）。改动含两部分：(1) 两份 V1 迁移新增 2.1 段，对 public.sys_user/sys_tenant/sys_user_tenant_rel 显式 DISABLE + NO FORCE ROW LEVEL SECURITY 并补 audit_log 授权，由 superuser 执行且幂等；(2) SchemaMigrationConfig 新增 isOwnerPrivilegeError 私有辅助，将 7 处启动期兜底 DDL runner 的「must be owner / permission denied」类失败由 error 降级为 warn，保留真正建表失败的 error 可见性。验证为窄范围实跑：SchemaMigrationConfig 所在 bootstrap 模块编译通过；关键词召回相关单测 26 例（KeywordExtractorTest 8 / FullTextRetrieverBuildTsQueryTest 8 / FullTextRetrieverSqlTest 5 / FuzzyRetrieverSqlTest 5）全绿；bootstrap 全量上下文真库 IT KeywordRetrievalWiringIT 在注入 RAG_APP_DB_USER/RAG_APP_DB_PASSWORD 后 8 用例全部执行且 0 失败 0 错误 0 跳过（含以 company_rag_app 身份实读 vector_store 可见数据）；未跑全量套件。数据库侧已用 superuser 对当前容器执行 ALTER ... DISABLE ROW LEVEL SECURITY 并以 company_rag_app 实测可读到 admin 及其 8 条租户关联。gitee 端 feat/deploy-hardening 推送成功且 ls-remote 实测与本地一致；github(origin) 因网络无法连接推送失败，待网络恢复后补推。本记录仅为 Git Push 证据，不构成发布/部署证据。
 
+### Git Push #25
+
+- record_no:              25
+- push_time:              2026-10-23T22:14:24+08:00
+- commit_type:            Feat
+- task_id:                0000
+- task_name:              审批中心文档详情预览
+- commit_hash:            01ca468c5eb7c9af22f154fa8a25da02ecf24e6d
+- branch:                 feat/deploy-hardening
+- remote:                 gitee + origin(github)
+- staged_files:
+    - company-rag-document/src/main/java/com/company/rag/document/service/DocumentParseService.java
+    - company-rag-document/src/main/java/com/company/rag/document/service/impl/DocumentParseServiceImpl.java
+    - company-rag-document/src/test/java/com/company/rag/document/service/DocumentDetailTest.java
+    - company-rag-web/src/main/java/com/company/rag/web/controller/DocumentController.java
+    - company-rag-web/src/main/resources/templates/approval-center.html
+- commit_message:         Feat:0000_审批中心文档详情预览：add document detail API with chunk preview for approval review
+- commit_command:         git commit -m "Feat:0000_审批中心文档详情预览：add document detail API with chunk preview for approval review"
+- commit_exit_code:       0（5 files changed, 266 insertions(+), 5 deletions(-)）
+- push_command:           git push gitee feat/deploy-hardening; git push origin feat/deploy-hardening
+- push_exit_code:         gitee=0（ece6b9c..01ca468）；github(origin)=FAILED（exit=128，Failed to connect to github.com port 443，连接超时；立即重试仍失败）
+- remote_head_check_command: git ls-remote gitee feat/deploy-hardening; git rev-parse HEAD
+- remote_head:            01ca468c5eb7c9af22f154fa8a25da02ecf24e6d（gitee，与本地 HEAD 一致）/ github(origin) 无法访问（连接超时，未能核验，本次提交未同步）
+- result:                推送证据部分完整：本次交付「审批中心文档详情预览」——新增 GET /api/document/{id}（ADMIN/USER/VIEWER 可读），Service 侧 getDocumentDetail 按 id+tenant_id 双条件查询、跨租户统一按 404 处理不泄露他租户记录存在性，chunk 预览限前 10 条且单条截断 1000 字符避免整篇正文外泄；审批中心前端补「文档名称」列（靠 /api/document/list 建 id→fileName 映射）、待办与历史两处文档 ID 改为可点击弹窗展示元数据与内容预览。验证为窄范围实跑：company-rag-document 模块 install（-am，跳过测试）通过；新增 DocumentDetailTest 3 用例（正常返回、缺失 404、超长截断）全绿；company-rag-web 模块编译通过；未跑全量套件。gitee 端 feat/deploy-hardening 推送成功且 ls-remote 实测远端 HEAD 与本地一致；github(origin) 因网络无法连接（github.com:443 超时，重试一次仍失败）推送失败，待网络恢复后补推。本记录仅为 Git Push 证据，不构成发布/部署证据。
+
 ## 部署依赖（2026-10-20 文档发布审批闭环上线清单）
 
 发布审批闭环（设计 `docs/superpowers/specs/2026-10-20-document-publish-approval-real-design.md`）上线时必须满足以下两条，否则功能不可用或行为与上线前不一致：
