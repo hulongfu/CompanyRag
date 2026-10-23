@@ -70,6 +70,15 @@ public interface DocumentPublishService {
     void markExpired(Long documentId, Long tenantId);
 
     /**
+     * 下架：置回未发布（仅 PUBLISHED → NONE，同态幂等放行）。
+     *
+     * <p>下架改变检索可见性，实现必须在真实迁移后发布 {@code DocumentEvent(UPDATED)}
+     * 触发检索缓存失效——{@code transition} 的自动发事件只覆盖目标态 PUBLISHED，
+     * 目标态 NONE 不发，漏发会导致下架后旧内容仍可被检索（静默正确性故障）。</p>
+     */
+    void markUnpublished(Long documentId, Long tenantId);
+
+    /**
      * 崩溃对账入口（§4.6 R12）：仅当当前态为 PUBLISHING 时收敛为 PUBLISHED。
      *
      * <p>与 {@link #markPublished} 分离的目的：对账要求<b>幂等</b>（并发下 rows==0 视为成功，不抛 notFound），

@@ -44,10 +44,12 @@
                         </el-tag>
                     </template>
                 </el-table-column>
-                <el-table-column label="操作" width="200">
+                <el-table-column label="操作" width="260">
                     <template #default="scope">
                         <el-button v-if="canSubmit(scope.row.publishStatus)" size="small" type="primary" text
                             @click="submitApproval(scope.row.id)">送审发布</el-button>
+                        <el-button v-if="isAdmin && scope.row.publishStatus === 'PUBLISHED'" size="small"
+                            type="warning" text @click="unpublishDoc(scope.row)">下架</el-button>
                         <el-button size="small" type="danger" text @click="deleteDoc(scope.row.id)">删除</el-button>
                     </template>
                 </el-table-column>
@@ -63,6 +65,8 @@ const { createApp, ref, onMounted } = Vue;
 createApp({
     setup() {
         const documents = ref([]);
+        // 下架入口仅对 admin 展示；真正的权限边界在后端 @PreAuthorize，这里只是体验层
+        const isAdmin = (localStorage.getItem('role') || '').toLowerCase() === 'admin';
         // 发布态文案：六态全覆盖，未知值原样渲染（留空会让将来新增状态时前端静默显示空白）
         const PUBLISH_STATUS_TEXT = {
             NONE: '未发布',
@@ -125,6 +129,30 @@ createApp({
             }
             loadDocs();
         }
+        // 下架：仅 admin 且已上架可用；理由必填（后端同样校验并落审计）
+        async function unpublishDoc(row) {
+            let reason;
+            try {
+                const r = await ElementPlus.ElMessageBox.prompt(
+                    '下架后该文档将从检索中移除（向量数据将被清理），可重新送审再次上架。请填写下架理由：',
+                    '下架「' + (row.fileName || row.id) + '」',
+                    { confirmButtonText: '确认下架', cancelButtonText: '取消',
+                      inputValidator: (v) => (v && v.trim()) ? true : '下架理由必填',
+                      inputErrorMessage: '下架理由必填' });
+                reason = r.value.trim();
+            } catch (e) {
+                return; // 用户取消
+            }
+            const res = await fetch('/api/document/' + row.id + '/unpublish?reason=' + encodeURIComponent(reason),
+                { method: 'POST', headers: authHeaders() });
+            const json = await res.json().catch(() => ({ code: res.status }));
+            if (json.code === 200) {
+                ElementPlus.ElMessage.success('已下架，现可删除或重新送审');
+            } else {
+                ElementPlus.ElMessage.error(json.msg || ('下架失败（' + json.code + '）'));
+            }
+            loadDocs();
+        }
         async function deleteDoc(id) {
             const res = await fetch('/api/document/' + id, { method: 'DELETE', headers: authHeaders() });
             const json = await res.json().catch(() => ({ code: res.status }));
@@ -139,7 +167,7 @@ createApp({
         }
         function goBack() { window.location.href = '/'; }
         onMounted(loadDocs);
-        return { documents, fmtSize, deleteDoc, goBack, publishStatusText, publishStatusTagType, canSubmit, submitApproval };
+        return { documents, fmtSize, deleteDoc, goBack, publishStatusText, publishStatusTagType, canSubmit, submitApproval, isAdmin, unpublishDoc };
     }
 }).use(ElementPlus).mount('#app');
 </script>

@@ -97,4 +97,21 @@ public class DocumentController {
         documentParseService.deleteDocument(id, tenantId);
         return R.ok();
     }
+
+    /**
+     * 下架文档（仅 admin）：PUBLISHED → NONE，清理向量并失效检索缓存。
+     * <p>下架影响全租户检索可见性，权限收到 ADMIN；理由必填并随审计落库，保证追责链完整。</p>
+     */
+    @PostMapping("/{id}/unpublish")
+    @PreAuthorize("hasRole('ADMIN')")
+    @AuditLog(actionType = "UNPUBLISH_DOCUMENT", targetType = "document", targetId = "#id",
+              detail = "'下架文档：ID=' + #id + '，理由=' + #reason")
+    public R<Void> unpublish(@PathVariable Long id, @RequestParam String reason) {
+        Long tenantId = TenantContext.getTenantId();
+        if (tenantId == null) {
+            tenantId = 1L;
+        }
+        documentParseService.unpublishDocument(id, tenantId, reason);
+        return R.ok();
+    }
 }

@@ -316,4 +316,44 @@ class DocumentPublishServiceImplTest {
 
         assertThat(service().isInFlightOrPublished(DOC_ID, TENANT_ID)).isFalse();
     }
+
+    // ---------- markUnpublished（下架） ----------
+
+    @Test
+    void markUnpublishedShouldMovePublishedToNoneAndPublishEvent() {
+        // 下架改变检索可见性，必须发 UPDATED 事件失效缓存；漏发 = 下架后旧内容仍可被检索（静默故障）
+        when(documentMapper.selectById(DOC_ID)).thenReturn(doc(DocumentPublishService.PUBLISHED));
+        when(documentMapper.update(any(), any())).thenReturn(1);
+
+        service().markUnpublished(DOC_ID, TENANT_ID);
+
+        verify(documentMapper).update(any(), any());
+        ArgumentCaptor<DocumentEvent> captor = ArgumentCaptor.forClass(DocumentEvent.class);
+        verify(eventPublisher).publishEvent(captor.capture());
+        assertThat(captor.getValue().getEventType()).isEqualTo(DocumentEventType.UPDATED);
+    }
+
+    @Test
+    void markUnpublishedShouldBeIdempotentWhenAlreadyNone() {
+        when(documentMapper.selectById(DOC_ID)).thenReturn(doc(DocumentPublishService.NONE));
+
+        service().markUnpublished(DOC_ID, TENANT_ID);
+
+        verify(documentMapper, never()).update(any(), any());
+        verify(eventPublisher, never()).publishEvent(any());
+    }
+
+    @Test
+    void markUnpublishedShouldRejectInFlightStates() {
+        // 在途态（待审批/生效中/已过期）该走审批处理，不是下架
+        for (String status : new String[]{DocumentPublishService.PENDING_APPROVAL,
+                DocumentPublishService.PUBLISHING, DocumentPublishService.EXPIRED}) {
+            when(documentMapper.selectById(DOC_ID)).thenReturn(doc(status));
+
+            assertThatThrownBy(() -> service().markUnpublished(DOC_ID, TENANT_ID))
+                    .isInstanceOf(BizException.class)
+                    .hasMessageContaining("非法的发布态迁移");
+        }
+        verify(eventPublisher, never()).publishEvent(any());
+    }
 }

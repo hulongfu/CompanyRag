@@ -112,6 +112,19 @@ public class DocumentPublishServiceImpl implements DocumentPublishService {
     }
 
     @Override
+    public void markUnpublished(Long documentId, Long tenantId) {
+        String from = currentPublishStatus(documentId, tenantId);
+        if (NONE.equals(from)) {
+            return; // 已是未发布：幂等，不写库也不发事件
+        }
+        // 文档缺失/越权（from==null）与在途态均由 transition 抛出，此处不重复校验
+        transition(documentId, tenantId, NONE, Set.of(PUBLISHED));
+        // transition 只在目标态为 PUBLISHED 时自动发事件；下架的目标态是 NONE，
+        // 必须显式发 UPDATED 失效检索缓存，否则下架后旧内容仍可被检索（静默故障）
+        eventPublisher.publishEvent(new DocumentEvent(this, tenantId, documentId, DocumentEventType.UPDATED));
+    }
+
+    @Override
     public boolean reconcilePublished(Long documentId, Long tenantId) {
         int rows = documentMapper.update(null, new UpdateWrapper<Document>()
                 .eq("id", documentId).eq("tenant_id", tenantId)

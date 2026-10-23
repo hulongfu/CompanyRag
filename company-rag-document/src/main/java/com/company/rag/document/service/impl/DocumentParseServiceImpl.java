@@ -168,23 +168,21 @@ public class DocumentParseServiceImpl implements DocumentParseService {
         // 删除保护（§6.1）：只读 publish_status 权威源，不掺 ETL 的 status。
         // PUBLISHING 必须禁删——否则向量化跑到一半被删，后置段拿不到 state 后留下半套向量数据。
         String publishStatus = publishService.currentPublishStatus(id, tenantId);
-        if (DocumentPublishService.PENDING_APPROVAL.equals(publishStatus)
-                || DocumentPublishService.PUBLISHING.equals(publishStatus)
-                || DocumentPublishService.PUBLISHED.equals(publishStatus)
-                || DocumentPublishService.EXPIRED.equals(publishStatus)) {
-            throw new BizException(409, "文档当前发布态为 " + publishStatus
-                    + "，不允许删除；请先撤回审批或下架（REJECTED/NONE 可删除）");
+        if (DocumentPublishService.PUBLISHED.equals(publishStatus)) {
+            throw new BizException(409, "文档当前发布态为 PUBLISHED（已上架），不允许删除；请先在文档列表「下架」后再删除");
+        }
+        if (DocumentPublishService.PUBLISHING.equals(publishStatus)) {
+            throw new BizException(409, "文档正在向量化上架中（PUBLISHING），不允许删除；请稍后重试");
+        }
+        if (DocumentPublishService.PENDING_APPROVAL.equals(publishStatus)) {
+            throw new BizException(409, "文档存在在途发布审批单（PENDING_APPROVAL），不允许删除；请先在审批中心处理（通过/拒绝）");
+        }
+        if (DocumentPublishService.EXPIRED.equals(publishStatus)) {
+            throw new BizException(409, "文档审批已过期（EXPIRED），不允许删除；请重新送审后在审批中心处理");
         }
 
         // 1. 删除向量数据（vector_store 表的 metadata 中存了 documentId）
-        // 使用 TenantSqlHelper 拼接 schema，确保租户隔离
-        String schema = TenantSqlHelper.requireSchema();
-        String table = TenantSqlHelper.getQualifiedTableName(schema, "vector_store");
-        
-        // 双保险：schema 限定 + tenantId 过滤，防止误删其他租户数据
-        String sql = "DELETE FROM " + table + " WHERE metadata->>'documentId' = ? AND metadata->>'tenantId' = ?";
-        int deletedVectors = jdbcTemplate.update(sql, String.valueOf(id), String.valueOf(tenantId));
-        log.info("删除向量数据 | documentId={} | tenantId={} | count={}", id, tenantId, deletedVectors);
+        deleteVectors(id, tenantId);
 
         // 2. 删除 chunk 记录
         int deletedChunks = chunkMapper.delete(
@@ -198,6 +196,32 @@ public class DocumentParseServiceImpl implements DocumentParseService {
         log.info("删除文档记录 | documentId={}", id);
         // 发布文档事件触发缓存失效
         eventPublisher.publishEvent(new DocumentEvent(this, tenantId, id, DocumentEventType.DELETED));
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void unpublishDocument(Long id, Long tenantId, String reason) {
+        if (reason == null || reason.isBlank()) {
+            throw new BizException(400, "下架理由不能为空");
+        }
+        // CAS PUBLISHED → NONE 并发 UPDATED 事件失效检索缓存；非 PUBLISHED 态由状态机拒绝
+        publishService.markUnpublished(id, tenantId);
+        // 下架即删向量（chunk 与文档记录保留）：重新上架走既有送审 + 向量化流程
+        deleteVectors(id, tenantId);
+        log.info("文档下架完成 | documentId={} | tenantId={} | reason={}", id, tenantId, reason);
+    }
+
+    /**
+     * 删除文档在 vector_store 中的全部向量。
+     * 使用 TenantSqlHelper 拼接 schema，确保租户隔离；
+     * 双保险：schema 限定 + tenantId 过滤，防止误删其他租户数据。
+     */
+    private void deleteVectors(Long id, Long tenantId) {
+        String schema = TenantSqlHelper.requireSchema();
+        String table = TenantSqlHelper.getQualifiedTableName(schema, "vector_store");
+        String sql = "DELETE FROM " + table + " WHERE metadata->>'documentId' = ? AND metadata->>'tenantId' = ?";
+        int deletedVectors = jdbcTemplate.update(sql, String.valueOf(id), String.valueOf(tenantId));
+        log.info("删除向量数据 | documentId={} | tenantId={} | count={}", id, tenantId, deletedVectors);
     }
 
     /**
