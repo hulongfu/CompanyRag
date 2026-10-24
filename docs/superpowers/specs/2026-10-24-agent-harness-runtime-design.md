@@ -1,8 +1,23 @@
 # Agent 调用链路 Harness 运行时整合 — 设计文档
 
 - 日期：2026-10-24
-- 状态：已确认（用户逐段批准）
+- 状态：**已评审，延后实现**（决策依据见 §0；实现前的必要性评估结论）
 - 范围：一期覆盖 Tool 运行期链路 + 技能元数据启动期自检；Workflow 链路与 SKILL 运行期维度二期实现（本期仅预留接口）
+
+## 0. 为何延后（评审结论，2026-10-24）
+
+设计本身自洽、可实施，但经代码核对后判定：**它不解决当前 Agent 链路的真实稳健性或安全问题，属于治理需求而非生产必需项**，故不进入本期实现。四条依据：
+
+1. **首期唯一 BLOCK 规则不补漏洞。** `R2-tenant-required` 想防的越权，数据层已 fail-closed：`TenantSchemaInterceptor.applyTenantContext()`（TenantSchemaInterceptor.java:72-113）每条 SQL 前重设连接级 `search_path`，无租户上下文时落到 `search_path TO public` + `app.tenant_id = 0`，而租户业务表（含 `vector_store`）只存在于租户 schema。无上下文的结果是"访问不到租户表、SQL 失败"，不是跨租户读取。守卫的净收益仅是把报错提前一句，属诊断改进。
+2. **首期三条规则里两条不产生拦截。** `secret-in-arg` 一期为 WARN 灰度（本设计 §11 自述"不提供执行前拦截"）；`arg-size-limit` 只限**入参**，而真实风险在**出参无上限**（见下）。为首期 1 条有实际拦截效果的规则交付 YAML 规则表 + RuleRegistry 两阶段校验 + checker 枚举 + 跨模块测试 + 文档一致性测试，性价比不成立。
+3. **真实缺口不在本设计覆盖面内。** 实测三处：ExecuteTool 先 `waitFor` 后读流导致管道阻塞型假超时（ExecuteTool.java:504-511）、工具返回 LLM 文本无长度上限、工具入参明文入审批库与 INFO 日志（ToolApprovalService.java:57 / ToolCallRecorder.java:31-35）。本设计 §1 明确"不改动 ExecuteTool 现有安全模型"，恰好绕开最该动的一处；脱敏也只覆盖守卫自有 detail，未覆盖上述两个真实出口。
+4. **企业落地必需项已由既有机制满足。** 租户隔离（Schema + RLS + 每 SQL 重设）、外部调用熔断（Resilience4j）、人在环审批、审计留痕、指标可观测均已具备。本设计独占解决的必需项为空。
+
+**已替代落地**：上述第 3 条的真实缺口，改由 `2026-10-24-agent-runtime-robustness-design.md` 以最小改动修复（不引入规则内核）。
+
+**重启条件**（满足任一再立项）：出现第 4 条具备真实拦截价值的运行期规则；对外暴露 Agent 入口需合规留痕；客户合同/等保条目明确要求"策略即代码 + 变更可追溯"。届时本设计的规则表与守卫内核结构可直接复用。
+
+**评审中发现的一处待纠正文档矛盾**（与本设计无关，但由评审引出）：iron-rules.md R1 的线性依赖链与真实 pom 冲突——`company-rag-rag` 实际依赖 `company-rag-agent`（`AgentTool` 接口定义在 agent 模块），依赖图无环但方向与 R1 文本相反。任何照抄 R1 的 ArchUnit 断言会当场全红，需以真实 pom 为准把 R1 重写为"分层白名单 + 无环"。
 
 ## 1. 背景与目标
 

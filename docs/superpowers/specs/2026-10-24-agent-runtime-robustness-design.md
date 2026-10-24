@@ -1,0 +1,140 @@
+# Agent 运行期稳健性与敏感信息落库修复 — 设计文档
+
+- 日期：2026-10-24
+- 状态：已与用户对齐，待实现
+- 范围：ExecuteTool 子进程输出链路、工具入参敏感信息脱敏（2 处真实泄露面）
+- 不在本文范围：审批门异步化（独立 spec，见 §6）、harness 规则引擎（见 `2026-10-24-agent-harness-runtime-design.md`，已延后）
+
+## 1. 背景与问题
+
+本文取代"harness 运行时整合"作为当前迭代目标。经代码核对，Agent 链路真正会打出事故的是下面三处，与"规则是否被机器化校验"无关。
+
+### 问题 A：ExecuteTool 先 waitFor 再读流，存在管道缓冲阻塞导致的假超时与输出丢失
+
+`ExecuteTool.runWithTimeout()`（ExecuteTool.java:501-528）当前顺序：
+
+```java
+Process process = processBuilder.start();
+boolean completed = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);  // :504 先等退出
+if (!completed) { process.destroyForcibly(); return "错误：命令执行超时…"; }        // :506-508
+String output = reader.lines().collect(Collectors.joining("\n"));                 // :511 才读流
+```
+
+`redirectErrorStream(true)`（:394）把 stderr 并入 stdout，全部走同一根管道。子进程输出超过 OS 管道缓冲（Linux 默认 64KB）后会**阻塞在 write 上**，永远等不到退出码 → 60 秒后被 `destroyForcibly` → 返回"命令执行超时"，且**已经产生的全部输出被丢弃**。
+
+后果：技能脚本只要输出稍多（打印进度、dump 数据、异常堆栈刷屏），就会表现为"莫名超时 + 零诊断信息"，Agent 无法自我修正，运维无从定位。这是技能链路最可能的真实故障源。
+
+附带缺陷：真超时分支同样丢弃已产生的输出，超时场景 100% 无诊断线索。
+
+### 问题 B：工具返回给 LLM 的文本无长度上限
+
+`AggregatedToolCallbackProvider.invokeTool()` 直接 `return result`，`ExecuteTool` 返回的子进程全文原样进对话上下文。`MAX_DIAG_READ_BYTES = 64KB`（ExecuteTool.java:48）只用于诊断读，不裁剪返回值。
+
+后果：一次误用（如 `cat` 大文件、脚本刷屏）把数十 KB 文本灌进上下文，Token 成本失控、上下文溢出、后续调用连锁劣化。
+
+### 问题 C：工具入参明文落库并渲染到浏览器（R9 真实违规）
+
+两处真实可达的明文路径，均在工具链路上：
+
+1. **审批单入参原文入库**：`ToolApprovalService.createRequest()` → `req.setArgsJson(toJson(params))`（ToolApprovalService.java:57, 167-172），`args_json TEXT` 无脱敏。且 `approval-center.html:53` 与 `:161` 把它直接渲染给审批人浏览器——泄露面不止数据库，还包括前端。
+2. **工具入参进 INFO 日志**：`ToolCallRecorder.recordStart()` 把 `arguments.toString()` 前 50 字符打进 INFO（ToolCallRecorder.java:31-35），调用点 `KnowledgeBaseTool.java:69`。这是 R9「日志禁止记录敏感信息」的字面违规。
+
+项目其它位置已有成熟脱敏约定（`DatabaseQueryTool.SENSITIVE_COLUMNS`：password/salt/secret/email/phone/api_key/access_token/refresh_token，DatabaseQueryTool.java:58-62；`SqlSchemaValidator.mask()`），唯独这两处出口漏了。
+
+## 2. 决策记录
+
+| 决策点 | 结论 | 理由 |
+|---|---|---|
+| 读流方式 | **独立守护线程边跑边读**，不引入 temp 文件 | `redirectOutput` 到临时文件要处理生命周期、清理、容器内可写目录与权限，且失败模式更隐蔽；守护线程方案无外部资源、超时后流随进程关闭自然结束 |
+| 输出保留策略 | **保留头部 32KB（`MAX_OUTPUT_RETAINED_BYTES`）+ 截断标记含总字节数**，超出部分继续读取但丢弃（必须继续读，否则子进程仍会阻塞） | 32KB ≈ 8K Token，是能进 LLM 上下文的上限量级；既有的 64KB 常量服务于"诊断读文件"，不是"喂 LLM"，两者不应混用。保留头部而非尾部：技能脚本的关键结果与首个报错通常在前面，与 `MAX_DIAG_READ_BYTES` 的取值直觉一致 |
+| 是否继续保留 `COMMAND_TIMEOUT_SECONDS=60` | 保留不变 | 本次只修读流顺序与体积，不改超时语义（YAGNI，且 60s 与技能实际耗时分布匹配） |
+| 超时分支是否返回部分输出 | **返回**：`超时提示 + 已捕获的输出片段` | 超时最需要诊断信息，现状 100% 丢弃是纯损失；改动量约 3 行 |
+| 输出上限放在工具层还是守卫层 | **放在 ExecuteTool 内部**（唯一产生无界输出的工具），不建通用出参守卫 | 其余工具已有各自上限（`DatabaseQueryTool.MAX_ROWS=100`、`KnowledgeBaseTool` 的 topK）。为单一工具建通用机制属提前抽象 |
+| 脱敏实现形态 | common 新增 `SensitiveDataRedactor`，**纯静态无依赖工具类**，在出口处显式调用 | 与 `JwtSecurityValidator.maskKey()` 同类定位；不引入规则引擎、不引入配置开关（脱敏必须无条件生效，可配置=可被关闭） |
+| 脱敏规则来源 | 键名集合**复用 `DatabaseQueryTool.SENSITIVE_COLUMNS` 的取值**（下沉到 common 作为共享常量），值特征补 `sk-…` / `Bearer …` / `password=` 三类 | 与项目既有约定同源，避免两套敏感词表各自漂移 |
+| 脱敏失败时的行为 | **整个字段替换为 `[REDACTED]`**（fail-closed），不落原文 | 与"脱敏是安全边界"的定位一致；与 harness spec §2.3 的结论一致，此处独立成立无需依赖该 spec |
+| 先脱敏还是先截断 | **先脱敏后截断** | `ToolCallRecorder` 现状先 `substring(0,50)`，敏感串跨越截断边界会漏脱敏；顺序固定为"脱敏 → 截断" |
+| 审批人可读性 | 脱敏**只遮盖 value，保留 key 名与结构**（`{"password":"***"}`） | 审批人需要看到"这次调用带了 password 参数"才能判断是否放行；整条抹掉会让审批门失去意义 |
+| 存量 `args_json` 历史数据 | **本次不清洗**，列为遗留风险 | 不可逆 DB 写；且历史审批单已看过即无新增暴露，收益低、风险高。若后续有合规要求另案处理 |
+| CI 形态 | **不依赖 GitHub Actions**：本地 `scripts/verify.sh` + `core.hooksPath` pre-push 钩子；workflow 文件作为"网络可用时的免费增益"可选后置 | 用户环境 GitHub 经常不通，把质量门禁建在不可达的基础设施上等于没有门禁 |
+| R1 依赖方向断言 | **先纠正文档再落断言**（见 §5） | 现有 pom 与 iron-rules.md R1 的链条矛盾，照文档写断言会当场全红 |
+
+## 3. 设计
+
+### 3.1 ExecuteTool 输出链路
+
+`runWithTimeout()` 改为：
+
+```
+start()
+  → 守护线程持续 read 全量字节流：前 32KB 累积进 StringBuilder，超出后仅累加 totalBytes 计数
+  → 主线程 waitFor(60s)
+     ├─ 正常退出：join 读线程（上限 2s，防止 close 竞态挂住）→ 按 exitCode 组装返回
+     └─ 超时：destroyForcibly() → join 读线程 → 返回「超时提示 + 已捕获输出片段」
+```
+
+- 读线程内 IOException（进程被强杀导致流断开）视为正常终止，不打 ERROR 噪音。
+- 读线程必须 `setDaemon(true)`，避免 JVM 关闭被卡。
+- 返回文本在**超限时**追加固定标记：`（输出共 {totalBytes} 字节，仅返回前 {32768} 字节）`；未超限不加任何装饰，保持既有输出契约不变。
+- 线程命名 `execute-tool-output-drain`，便于线程 dump 定位。
+
+### 3.2 SensitiveDataRedactor（common）
+
+```java
+public final class SensitiveDataRedactor {
+    /** 无条件脱敏；内部异常时返回固定串 [REDACTED]，绝不返回原文 */
+    public static String redact(String raw) { ... }
+}
+```
+
+- 键名规则：JSON 形态 `"key"\s*:\s*"value"` 与 `key=value` 两种形态，key 命中共享敏感名集合 → value 替换为 `***`（保留长度信息不必要，统一 `***`）。
+- 值特征规则：`sk-[A-Za-z0-9]{8,}`、`Bearer\s+[A-Za-z0-9\-._~+/]{8,}`、`(?i)password\s*=\s*\S+`。
+- 幂等：对已脱敏文本再次 redact 结果不变（由单测锁定）。
+- 敏感名常量从 `DatabaseQueryTool.SENSITIVE_COLUMNS` 下沉为 common 的共享常量，`DatabaseQueryTool` 改为引用它（消除两套表）。
+- 接入点（**只有这两处**，不做全局拦截）：
+  1. `ToolApprovalService.toJson()` 返回前 `redact(...)`。
+  2. `ToolCallRecorder.recordStart()`：改为 `redact(arguments.toString())` **再** `substring(0, 50)`。
+
+### 3.3 不做的事
+
+- 不引入 YAML 规则表 / RuleRegistry / checker 枚举（harness spec 已延后）。
+- 不改 `agent.approval.enabled` 默认值（仍为 false，application.yml:279）。
+- 不改 `AggregatedToolCallbackProvider` 的异常处理与返回语义。
+
+## 4. 验收标准
+
+1. 构造输出 > 64KB 的命令（如 `python -c "print('x'*200000)"`）：命令**正常退出**、不被误判超时、返回头部 32KB + 截断标记与真实总字节数。
+2. 构造 60s 不退出但有输出的命令：返回超时提示**且包含已捕获的输出**。
+3. 输出 < 32KB 时返回文本与改动前逐字节一致（回归保护，不破坏现有 `ExecuteToolTest` 断言）。
+4. 含 `password`/`sk-xxx` 的入参走审批门：`args_json` 中检索不到原文敏感值，但 key 名保留；审批中心页面显示 `{"password":"***"}` 而非整条丢失。
+5. `ToolCallRecorder` 的 INFO 日志中检索不到敏感值原文。
+6. 人为让 redactor 内部抛异常：落库/落日志字段为 `[REDACTED]`，不出现原文。
+7. 新增单测全部通过，且只跑受影响的测试类（不跑全仓套件）。
+
+## 5. 附带发现：iron-rules.md R1 与真实 pom 矛盾（需在写断言前先定）
+
+R1 原文（iron-rules.md:5-6）：「依赖方向必须为：common → tenant/document → rag → agent → web → bootstrap」。
+
+按"左侧被右侧依赖"解读，rag 不得依赖 agent。但实测 pom：
+
+| 模块 | 实际依赖的内部模块 |
+|---|---|
+| rag | **agent**, common, document, mcp-client, tenant |
+| agent | common, tenant |
+| mcp | **agent**, tenant |
+| mcp-client | agent, mcp |
+| web | agent, document, rag, tenant, workflow |
+| bootstrap | mcp, mcp-client, web |
+
+即 `rag → agent` 与文档方向相反（因为 `AgentTool` / `AgentToolRegistry` 接口定义在 agent 模块，rag 的 `AggregatedToolCallbackProvider` 必须引用它）。**依赖图本身无环**，R1 真正可机器化的部分是"无环"，而不是那条线性链。
+
+结论：任何照抄 R1 文本的 ArchUnit 断言都会当场全红。第 4 项的做法是——**以真实 pom 为准重写 R1 为"分层白名单 + 无环"**，并在 iron-rules.md 记录这次纠正；具体落点见 plan，本文不展开。
+
+## 6. 遗留（本次不做，需显式跟踪）
+
+| 项 | 说明 | 触发时机 |
+|---|---|---|
+| 审批门同步轮询阻塞调用线程 | `ToolApprovalService.await()` 在 Agent 线程内 `Thread.sleep` 轮询，默认 `timeoutSeconds=300`；Agent 线程池 `core=4/max=8/queue=100`（RagAgentService.java:113-116），按 JDK 语义队列未满不扩容，**有效并发=4**。4 个并发待审批即让后续请求排队 | 当前 `approval.enabled=false` 处于休眠；**启用审批门前必须先做**，届时单独出 spec |
+| 存量 `args_json` 明文 | 历史审批单入参未脱敏 | 有合规要求时另案 |
+| 工具异常被降级为字符串返回 | `invokeTool()` catch-all 返回 `"工具调用失败："`，无指标无告警 | 待有告警需求时 |
+| harness 规则引擎 | 见 `2026-10-24-agent-harness-runtime-design.md`（已标延后） | 出现第 4 条真有拦截价值的运行期规则时 |

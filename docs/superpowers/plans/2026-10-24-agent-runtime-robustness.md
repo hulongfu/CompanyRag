@@ -1,0 +1,93 @@
+# Agent 运行期稳健性与敏感信息落库修复 — 实施计划
+
+Spec: `docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md`
+验证策略：窄范围——只跑改动/新增的测试类，不跑全仓套件（888 个测试方法，全量非必需）。
+
+## 改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `company-rag-common/.../constant/SensitiveFields.java`（新增） | 敏感字段名共享常量（从 `DatabaseQueryTool.SENSITIVE_COLUMNS` 下沉） |
+| `company-rag-common/.../security/SensitiveDataRedactor.java`（新增） | 纯静态脱敏工具，fail-closed |
+| `company-rag-agent/.../tool/ExecuteTool.java` | 读流改守护线程 + 32KB 保留上限 + 超时返回部分输出 |
+| `company-rag-agent/.../tool/DatabaseQueryTool.java` | `SENSITIVE_COLUMNS` 改为引用共享常量 |
+| `company-rag-agent/.../approve/ToolApprovalService.java` | `toJson()` 出口接脱敏 |
+| `company-rag-common/.../tool/ToolCallRecorder.java` | 入参日志改为「先脱敏后截断」 |
+| `company-rag-common/src/test/.../security/SensitiveDataRedactorTest.java`（新增） | 正常/边界/异常三类 |
+| `company-rag-agent/src/test/.../tool/ExecuteToolTest.java` | 追加输出链路用例 |
+| `company-rag-agent/src/test/.../approve/ToolApprovalServiceTest.java` | 追加脱敏落库断言 |
+| `scripts/verify.sh`（新增） | 本地一键门禁：编译 + 受影响模块测试 + 依赖方向检查 |
+| `scripts/check-module-deps.sh`（新增） | 解析 pom 校验 R1 无环 + 分层白名单（R7） |
+| `.gientech/harness/iron-rules.md` | R1 依真实 pom 重写为「无环 + 分层白名单」 |
+| `.githooks/pre-push`（新增） | 调 `scripts/verify.sh`，失败阻断 push |
+
+## 前置决策（已定，实施时不再讨论）
+
+**不引入 ArchUnit。** 实测本地 `~/.m2/repository/com/tngtech` 不存在，项目一贯用 `mvn -o`（离线）构建；为一个 10 条规则的静态检查引入需联网拉取的新依赖，与"GitHub 经常不通"的约束冲突。改用**解析 pom 的 shell 脚本**实现 R1/R7：零依赖、离线可跑、失败信息直读。
+
+## 任务顺序（TDD）
+
+### Task 1 — 红：SensitiveDataRedactor 单测
+新建 `SensitiveDataRedactorTest`，覆盖：
+- 正常：`{"password":"p@ss","keyword":"合同"}` → password 值变 `***`，keyword 原样保留（证明不是无差别打码）。
+- 正常：`python run.py --token sk-abcdefgh12345678` → `sk-` 串被遮盖；`Bearer abc.def.ghi` 被遮盖。
+- 边界：null / 空串 / 纯中文 → 原样返回，不抛。
+- 边界：幂等——`redact(redact(x)).equals(redact(x))`。
+- 边界：截断交互——敏感串位于第 40~60 字符，先 `redact` 再 `substring(0,50)` 后不含原文（锁定"先脱敏后截断"顺序）。
+- 异常：构造使内部正则抛错的输入（如非法 JSON 片段）→ 返回 `[REDACTED]`，绝不返回原文。
+跑 `mvn -o -q -pl company-rag-common test -Dtest=SensitiveDataRedactorTest` → 编译失败 = 红。
+
+### Task 2 — 绿：SensitiveFields + SensitiveDataRedactor
+- `SensitiveFields.NAMES`：取 `DatabaseQueryTool.SENSITIVE_COLUMNS` 原集合（password, salt, secret, email, phone, mobile, contact_phone, contact_mobile, api_key, access_token, refresh_token），**逐字照搬不改集合**。
+- `redact(String)`：① JSON 形态 `"(key)"\s*:\s*"([^"]*)"`；② `key=value` 形态；③ 值特征 `sk-[A-Za-z0-9]{8,}`、`Bearer\s+\S{8,}`、`(?i)password\s*=\s*\S+`。整体 try/catch → `[REDACTED]`。
+- `DatabaseQueryTool` 删本地 `SENSITIVE_COLUMNS`，改 `SensitiveFields.NAMES`（行为不变，`DatabaseQueryToolTest` 必须保持全绿，作为下沉回归保护）。
+重跑 Task 1 → 绿。
+
+### Task 3 — 红→绿：两个真实出口接入
+先在 `ToolApprovalServiceTest` 追加：`createRequest` 传入含 `password` 的 params，`ArgumentCaptor` 捕获 insert 实体，断言 `argsJson` 不含原文、含 `"password"` 键名与 `***`。跑 → 红。
+再改：
+- `ToolApprovalService.toJson()` 返回 `SensitiveDataRedactor.redact(json)`（单点收口，所有审批单入参都过）。
+- `ToolCallRecorder.recordStart()`：`redact(arguments.toString())` **再** `substring(0, 50)`（长度判断用脱敏后的串）。
+重跑 → 绿。风险点：`approval-center.html:53/161` 展示脱敏后 JSON，需人工确认审批人仍能判断（spec §2 已定：保留 key 名与结构）。
+
+### Task 4 — 红：ExecuteTool 输出链路用例
+`ExecuteToolTest` 追加（用 python 命令构造，与现有用例同款解释器约定）：
+- 输出 200KB 的脚本 → 断言返回**不含**"超时"、含截断标记、长度受控在 32KB + 标记范围内。
+- 输出 < 1KB → 断言返回与脚本输出逐字节一致（回归保护）。
+- 立即失败（exit≠0）且无输出 → 断言仍是"命令执行失败（退出码=…）"文案不变。
+跑 → 红（大输出用例会因现有 waitFor 顺序而超时/丢输出）。
+
+### Task 5 — 绿：runWithTimeout 改造
+按 spec §3.1：守护线程 `execute-tool-output-drain` 持续读，前 `MAX_OUTPUT_RETAINED_BYTES=32768` 累积、超出只累加 `totalBytes`；主线程 `waitFor(60s)`；两分支均 `join(2000)`；读线程 IOException 静默视为终止；超时分支返回"超时提示 + 已捕获片段"。
+注意：**超限后必须继续读并丢弃**，否则子进程仍阻塞——这是本任务唯一易错点，单测 Task 4 第一条专门锁它。
+重跑 Task 4 → 绿。
+
+### Task 6 — R1 文档纠正 + 依赖方向脚本
+- 先跑 `scripts/check-module-deps.sh` 输出**当前真实依赖图**并与 pom 对照，确认无环（实测：rag→agent、mcp→agent、mcp-client→mcp、web→*、bootstrap→web/mcp/mcp-client，无环）。
+- 脚本断言两条：① 内部模块依赖图无环；② 分层白名单——`common` 不得依赖任何内部模块、`tenant` 只依赖 common、`agent` 只依赖 common/tenant、`document`/`workflow` 只依赖 common/tenant、`rag` 允许 common/tenant/document/agent/mcp-client、`web` 允许除 bootstrap 外全部、`bootstrap` 不限制。白名单从当前 pom 实测结果生成，**只紧不松**（禁止新增反向边）。
+- `iron-rules.md` R1 改写为「内部模块依赖无环 + 分层白名单，白名单由 `scripts/check-module-deps.sh` 机器校验」，删除与 pom 矛盾的线性链表述，并注明本次纠正原因。
+
+### Task 7 — 本地门禁（替代 GitHub Actions）
+- `scripts/verify.sh`：`mvn -o -q -pl <改动模块> -am test` + `check-module-deps.sh` + `preflight.sh`（存在 .env 时）。支持 `--full` 才跑全仓。风格对齐 `scripts/preflight.sh`（`set -uo pipefail`、退出码约定、中文注释头）。
+- `.githooks/pre-push`：调 `scripts/verify.sh`（默认窄范围），失败 exit 1 阻断。
+- 启用方式写入脚本头注释：`git config core.hooksPath .githooks`（**该命令属本地仓库配置，实施时由你确认后我再执行，不擅自改你的 git 配置**）。
+- 可选后置：`.github/workflows/ci.yml`（跑 `verify.sh --full`）——网络可用时是免费增益，不可用也不影响门禁生效。**默认不做**，等你要时再加。
+
+## 验收（对应 spec §4）
+
+逐条跑，记录命令 + 退出码 + 关键输出：
+1. `mvn -o -q -pl company-rag-common test -Dtest=SensitiveDataRedactorTest`
+2. `mvn -o -q -pl company-rag-agent test -Dtest=ExecuteToolTest`
+3. `mvn -o -q -pl company-rag-agent test -Dtest=ToolApprovalServiceTest`
+4. `mvn -o -q -pl company-rag-agent test -Dtest=DatabaseQueryToolTest`（下沉回归）
+5. `bash scripts/check-module-deps.sh`
+6. `bash scripts/verify.sh`
+
+全绿后提交，spec 状态由「待实现」改为「已实现」。
+
+## 明确不做
+
+- 审批门异步化（spec §6 遗留，启用审批门前另案）。
+- 存量 `args_json` 清洗（不可逆 DB 写，需你单独批准）。
+- 引入 ArchUnit / 任何新依赖。
+- harness 规则内核（另一份 spec，已延后）。
