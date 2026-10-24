@@ -1,0 +1,5 @@
+# 开发机为 Windows 且 core.autocrlf=true，若不加约束，仓库内 shell 脚本会被检出/提交为 CRLF，
+# 在 Linux（docker-compose 部署侧）执行时报 "bad interpreter"，门禁与部署脚本直接失效。
+# 故对所有 shell 脚本强制 LF。
+*.sh    text eol=lf
+.githooks/* text eol=lf

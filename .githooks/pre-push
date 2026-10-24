@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# pre-push —— 推送前本地门禁
+#
+# 启用方式（本地仓库配置，需自行执行一次；不会随 clone 自动生效）：
+#   git config core.hooksPath .githooks
+#
+# 失败即阻断推送。需临时绕过时自行 git push --no-verify，但请只在明确知道后果时使用。
+
+set -uo pipefail
+
+cd "$(git rev-parse --show-toplevel)" || exit 1
+exec bash scripts/verify.sh
