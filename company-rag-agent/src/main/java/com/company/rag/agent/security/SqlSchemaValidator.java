@@ -1,6 +1,7 @@
 package com.company.rag.agent.security;
 
 import com.company.rag.agent.config.Nl2sqlSchemaValidationProperties;
+import com.company.rag.common.constant.SensitiveFields;
 import lombok.extern.slf4j.Slf4j;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.statement.Statement;
@@ -35,8 +36,11 @@ public class SqlSchemaValidator {
 
     private static final int MAX_CANDIDATES = 3;
     /** 敏感标识符集合（脱敏，避免把表结构细节回显给 LLM） */
-    private static final Set<String> SENSITIVE_NAMES =
-            Set.of("password", "passwd", "secret", "token", "api_key", "apikey", "access_key");
+    /**
+     * SQL 报错文本里需要遮蔽的标识符名（命中则显示 [脱敏列]，不回显真实列名）。
+     * 词表与 DatabaseQueryTool 共用 {@link SensitiveFields#NAMES}，避免两套表各自漂移。
+     */
+    private static final Set<String> SENSITIVE_NAMES = SensitiveFields.NAMES;
 
     private final JdbcTemplate jdbcTemplate;
     private final Nl2sqlSchemaValidationProperties properties;

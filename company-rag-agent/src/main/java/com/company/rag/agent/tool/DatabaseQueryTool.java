@@ -2,6 +2,7 @@ package com.company.rag.agent.tool;
 
 import com.company.rag.agent.security.SqlSecurityValidator;
 import com.company.rag.agent.security.SqlSchemaValidator;
+import com.company.rag.common.constant.SensitiveFields;
 import com.company.rag.common.exception.BizException;
 import com.company.rag.common.model.AuditLogContext;
 import com.company.rag.common.service.AuditLogService;
@@ -54,12 +55,9 @@ public class DatabaseQueryTool implements AgentTool {
 
     /**
      * 结果返回时需脱敏的敏感列（防止密码/手机号/邮箱等泄露给 LLM 或前端）。
+     * 词表与 SqlSchemaValidator 共用 {@link SensitiveFields#NAMES}，避免两套表各自漂移。
      */
-    private static final Set<String> SENSITIVE_COLUMNS = Set.of(
-        "password", "salt", "secret", "email",
-        "phone", "mobile", "contact_phone", "contact_mobile",
-        "api_key", "access_token", "refresh_token"
-    );
+    private static final Set<String> SENSITIVE_COLUMNS = SensitiveFields.NAMES;
 
     @Autowired
     private AuditLogService auditLogService;
