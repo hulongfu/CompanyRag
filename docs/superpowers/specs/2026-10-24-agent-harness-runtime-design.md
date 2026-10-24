@@ -52,12 +52,16 @@ rules:
 
 ### 2.2 守卫内核（common）
 
-- `HarnessGuard.evaluate(GuardContext)` → `GuardVerdict`：PASS / BLOCK(reason) / WARN(findings)。
+- `HarnessGuard.evaluate(GuardContext)` → `GuardVerdict`：`PASS` / `BLOCK(blockFindings, warnFindings)` / `WARN(warnFindings)`。BLOCK 携带**全部** BLOCK findings（不只首个），供 §3 聚合回喂与审计使用。
 - `GuardContext`：`{invocationType(TOOL/SKILL/WORKFLOW), targetName, params, tenantSnapshot}`——三条链路共用同一评估入口。
 - 违规的上报由守卫内核统一完成（经 `HarnessViolationReporter` 接口，bootstrap 提供实现）：BLOCK 与 WARN 都上报指标，BLOCK 额外落审计；调用方只处理 verdict。
-- **全量评估 + 结论聚合，不短路**：命中 BLOCK 违规后**继续评估剩余规则**，最后聚合出结论（存在任一 BLOCK 违规 → BLOCK，否则有 WARN findings → WARN，否则 PASS）。理由：短路会让排在 BLOCK 之后的 WARN 规则完全不被评估，同一规则集调整声明顺序就少一批观测数据，且回喂 LLM 的拦截原因也会随顺序漂移。首期仅个位数纯内存规则，全量评估开销可忽略。
-- **评估顺序与结论无关，但仍固定化以便日志可复现**：按 `mode（BLOCK 先于 WARN）→ 规则 id 字典序` 排序后评估。不引入 `priority` 数字属性——首期规则数不需要优先级调参，固定排序已足以消除顺序不确定性，加 priority 属提前复杂化。
-- BLOCK 回喂 LLM 的原因取"排序后首个 BLOCK 违规"，其余 BLOCK/WARN findings 一并写入审计 detail。
+- **全量评估 + 结论聚合，不短路**：命中 BLOCK 违规后**继续评估剩余规则**，最后聚合出结论（存在任一 BLOCK 违规 → BLOCK，否则有 WARN findings → WARN，否则 PASS）。理由：短路会让排在 BLOCK 之后的 WARN 规则完全不被评估，同一规则集调整声明顺序就少一批观测数据，且回喂 LLM 的拦截原因也会随顺序漂移。首期仅个位数规则，全量评估的结论确定性收益明确；执行开销由下一条的检查器设界控制，而非由短路控制。
+- **评估顺序与结论无关，但仍固定化以便日志可复现**：按 `检查器成本档（规模类廉价检查先跑）→ mode（BLOCK 先于 WARN）→ 规则 id 字典序` 排序后评估。不引入 `priority` 数字属性、也**不引入规则间互斥/依赖声明**（如"R8 命中则跳过 R5"）——首期仅个位数规则，依赖图机制属提前复杂化，且会让被跳过规则的违规永远无法反馈给 Agent（与 §3 的聚合回喂目标冲突）。
+- **检查器自身成本有界（替代规则间短路）**：全量评估不对攻击者可控的入参做无界扫描。
+  - 所有 `*_PATTERN` 类检查器对**单个参数值只扫描前 64KB**（常量 `MAX_SCANNED_BYTES_PER_ARG = 64 * 1024`，与 ExecuteTool 既有 `MAX_DIAG_READ_BYTES` 对齐），超出部分不参与匹配。
+  - 每个检查器单次评估产出**每参数至多 1 条 finding**，记录命中次数而非逐次列举，从源头封顶 findings 规模。
+  - 理由：真正的风险不是"多跑一次正则"的毫秒开销，而是对最大 1MB 的攻击者可控入参跑正则带来的 **CPU 放大 / ReDoS 攻击面**。R8 只是事后判定超限，并不能阻止正则真的去扫那 1MB，因此必须由检查器自身设界。
+- BLOCK 回喂 LLM 的原因**聚合全部命中的 BLOCK 违规**（见 §3），BLOCK/WARN 全部 findings 一并写入审计 detail（截断规则见 §8）。
 
 ### 2.3 敏感信息脱敏（非规则，链路必经步骤）
 
@@ -80,9 +84,11 @@ doCall() 时序：租户快照 apply → 【HarnessGuard.evaluate(TOOL, toolName
 
 - 守卫放在**租户快照恢复之后**（检查器能读到已 apply 的 TenantContext）、**审批门之前**（违规调用不产生 PENDING 审批单污染审批中心）。
 - 参数复用 `doCall` 中已解析的 `Map<String, Object> params`，不重复解析。
-- **BLOCK 回喂 LLM**：沿用该文件"工具结果字符串即反馈"的既有约定（审批门拦截同款机制）。**固定模板渲染**——只填入规则 ID 与内置原因短语两个白名单字段，**禁止拼接任何入参内容**：
-  `harness 规则拦截：[R2-tenant-required] 当前调用缺少租户上下文，工具未执行。请补充租户信息后重试或告知用户。`
-  ReactAgent 将其作为普通工具结果读取，可自修正。注入防御边界见 §11。
+- **BLOCK 回喂 LLM（聚合全部 BLOCK 违规）**：沿用该文件"工具结果字符串即反馈"的既有约定（审批门拦截同款机制）。**固定模板渲染**——每条 BLOCK 违规渲染为 `[规则ID] 内置原因短语`，多条目以 `；` 连接，**禁止拼接任何入参内容**：
+  `harness 规则拦截：[R2-tenant-required] 当前调用缺少租户上下文；[R5-sensitive-arg] 入参含敏感特征。工具未执行。请全部修正后重试或告知用户。`
+  聚合动机：若只报首个违规，Agent 修正租户后重试会再次被 R5 拦下，多轮无效重试的 Token/延迟成本高于"文本略长"的代价，且 findings 本已在 verdict 中，零额外计算。
+  **条目上限**：最多渲染前 3 条 BLOCK 违规，超出追加 `（另有 N 项违规）`，防止反馈文本无界。
+  ReactAgent 将其作为普通工具结果读取，可一次性修正全部违规项。注入防御边界见 §11。
 
 ## 4. Skill 链路挂接（一期）
 
@@ -125,7 +131,9 @@ R1/R3/R6/R7 明确不在运行链路内；R4/R10 由守卫层自动满足（统�
 ## 8. 可观测性
 
 - **指标**：`harness_violation_total{rule, target, mode}`（Micrometer Counter，基建已有），BLOCK 与 WARN 都计数，mode 标签区分。顺带满足 R10。
-- **审计**：BLOCK 必落 `AuditLogService.recordAsync()`，actionType=`HARNESS_VIOLATION`，detail 含规则 ID + 目标名 + 原因 + 全部 findings；detail 由 Reporter 经 `SensitiveDataRedactor` 无条件脱敏后落库（遵守 R9，只存参数名列表与截断哈希，不存参数值）。
+- **审计**：BLOCK 必落 `AuditLogService.recordAsync()`，actionType=`HARNESS_VIOLATION`，detail 含规则 ID + 目标名 + 原因 + findings；detail 由 Reporter 经 `SensitiveDataRedactor` 无条件脱敏后落库（遵守 R9，只存参数名列表与截断哈希，不存参数值）。
+- **detail 体积上限（防审计队列被挤占）**：findings 数量上限 10 条，超出截断并附 `...及另外 N 条 findings 被截断`；detail 序列化后总长上限 4KB，超限时先截 findings 列表、再截哈希字段。
+  真实风险不是列溢出（`public.audit_log.detail` 为 `TEXT`，见 sql/init.sql），而是**大对象迅速占满 `recordAsync` 的有界队列 → 背压丢弃 → 同期合法审计记录丢失**；即攻击者可用一条构造调用挤掉他人的审计留痕。
 - **日志**：BLOCK 打 WARN 级、WARN 违规打 INFO 级，均用 `{}` 占位符并带租户 ID。
 
 ## 9. 测试策略（JUnit 5 + Mockito，各模块自有 test 目录）
@@ -133,7 +141,9 @@ R1/R3/R6/R7 明确不在运行链路内；R4/R10 由守卫层自动满足（统�
 | 测试类 | 模块 | 覆盖场景（正常 / 边界 / 异常） |
 |---|---|---|
 | `RuleRegistryTest` | common | 正常解析 YAML；文件缺失 fail-fast；未知 check 类型报错 |
-| `HarnessGuardTest` | common | PASS；**多条 BLOCK+WARN 混合时全部 findings 均被记录**；结论与 YAML 声明顺序无关（同一规则集打乱顺序，verdict 与 findings 集合完全一致）；BLOCK 类检查器异常按 fail-closed 计违规、WARN 类按 fail-open 不计违规 |
+| `HarnessGuardTest` | common | PASS；**多条 BLOCK+WARN 混合时全部 findings 均被记录**；结论与 YAML 声明顺序无关（同一规则集打乱顺序，verdict 与 findings 集合完全一致）；BLOCK 类检查器异常按 fail-closed 计违规、WARN 类按 fail-open 不计违规；**单参数超 64KB 时仅前 64KB 参与匹配（尾部命中不算命中）**；**单规则多参数命中时 findings 数为参数数而非命中次数** |
+| `HarnessVerdictFeedbackTest` | common | 多个 BLOCK 违规聚合为一条文本、含全部规则 ID；**超过 3 条时截断并附"另有 N 项违规"**；渲染结果不含任何入参内容 |
+| `HarnessReporterTest` | bootstrap | detail 含全部 findings；**findings > 10 条时截断并附计数**；detail 超 4KB 时按"先截 findings、再截哈希"顺序收敛 |
 | `SensitiveDataRedactorTest` | common | 正常命中脱敏；无敏感内容原样返回；**脱敏内部异常时整字段替换为 `[REDACTED]`（不返回原文）** |
 | `AggregatedToolCallbackProviderHarnessTest` | rag | BLOCK 时工具不执行且返回文本含规则 ID；WARN 时工具正常执行 |
 | `ExecuteToolHarnessTest` | agent | 白名单通过后被 harness 拦截；SKILL.md 无 harness 声明只 WARN；**路径结构不符（层级不足 / 越出 skillBase）时 targetName=`unknown-skill` 且不 BLOCK** |
@@ -149,11 +159,15 @@ R1/R3/R6/R7 明确不在运行链路内；R4/R10 由守卫层自动满足（统�
 6. 规则文件被破坏（删文件 / 改坏 YAML）时应用启动失败并给出明确报错。
 7. 打乱 harness-rules.yml 中规则声明顺序，同一输入的 verdict 与 findings 集合不变（由 `HarnessGuardTest` 断言覆盖）。
 8. 审计 detail 中检索不到被配置为敏感模式的原文串；人为让脱敏抛异常时，落库字段为 `[REDACTED]` 而非原文。
+9. 一次调用同时命中多条 BLOCK 规则时，回喂文本一次性列出全部违规（上限 3 条 + 计数），Agent 无需多轮重试。
+10. 构造 1MB 入参调用工具，守卫评估耗时可忽略（毫秒级）且无 CPU 飙升；敏感特征位于 64KB 之后的入参**不被 R5 判定命中**——该行为是有意的设界权衡（§11），需明确验证并知悉。
+11. 单条违规事件即使构造出海量命中，落库 detail 长度 ≤ 4KB，且不因该条记录导致 `recordAsync` 队列丢弃同期其他审计记录。
 
 ## 11. 风险点说明（数据库 / 权限 / 安全）
 
-- **审计表写入**：BLOCK 审计走既有 `AuditLogService`（REQUIRES_NEW），不新增表、不改 schema；风险为审计量增大，已由 recordAsync 有界队列 + 背压丢弃兜底。
+- **正则 CPU 放大 / ReDoS（安全边界）**：`SENSITIVE_ARG_PATTERN` 的入参由调用方（可被 LLM 影响）提供，最大可达 R8 阈值 1MB。缓解措施为检查器自身设界：单参数仅扫描前 64KB（§2.2），且 patterns 全部来自受版本控制的 YAML、由开发维护，禁用嵌套量词等易回溯结构。该设界意味着**超过 64KB 的入参其尾部不参与敏感词匹配**，是有意的安全-性能权衡，需在 §10 验收标准下明确验证；若后续要求全量扫描，应改用线性时间匹配算法而非放宽上限。
+- **审计表写入**：BLOCK 审计走既有 `AuditLogService`（REQUIRES_NEW），不新增表、不改 schema；风险为审计量增大，已由 recordAsync 有界队列 + 背压丢弃兜底，并由 §8 的 detail 体积上限防止单条大对象挤占队列导致他人审计被丢弃。
 - **租户隔离**：TENANT_CONTEXT_PRESENT 检查器只读取 `TenantContext`，不写；跨线程快照传播沿用 `TenantContextSnapshot` 既有机制，不新增传播路径。
-- **敏感信息**：`SENSITIVE_ARG_PATTERN` 的 patterns 来自受版本控制的 YAML（非用户输入），正则由开发维护，无反射式注入面；BLOCK 返回文本只含规则 ID 与原因短语，不回显参数值，避免经 LLM 泄露敏感入参。落库脱敏为 Reporter 无条件步骤，不可经配置关闭（§2.3）。
+- **敏感信息**：BLOCK 返回文本只含规则 ID 与内置原因短语，不回显参数值，避免经 LLM 泄露敏感入参。落库脱敏为 Reporter 无条件步骤，不可经配置关闭（§2.3）。
 - **Prompt 注入防御边界（明确声明）**：守卫层**不做** prompt 注入检测（如"忽略之前的指令"类文本），这与 ExecuteTool 既有威胁模型一致——"LLM/用户相对可信 + 仅内部 RAG Agent 编排"，注入防线在 ExecuteTool 的命令白名单 / 无 Shell / canonical 路径校验上。本设计对注入的**唯一新增承诺**是：BLOCK 回喂文本由固定模板渲染，仅注入规则 ID 与内置原因短语两个白名单字段，绝不回显入参，因此拒绝文本本身不会成为新的注入载体。若后续威胁模型变化（对外暴露 Agent），注入检测需单独立项，不在本设计范围内。
 - **误拦风险**：R5 为 BLOCK，存在合法参数命中敏感词的可能；缓解：规则 ID 化 + 首周观察 WARN-only 灰度可选（部署时把 mode 临时改 WARN 即可，无需改代码）。注意该灰度只适用于规则，**不适用于 §2.3 的脱敏**（脱敏无开关）。
