@@ -97,6 +97,32 @@ Spec: `docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md`
 
 全绿后提交，spec 状态由「待实现」改为「已实现」。
 
+## 验收记录（实测，cwd = 仓库根）
+
+| # | 命令 | 退出码 | 关键输出 |
+|---|---|---|---|
+| 1 | `mvn -o -pl company-rag-common test -Dtest=SensitiveDataRedactorTest` | 0 | Tests run: 13, Failures: 0, Errors: 0 |
+| 2 | `mvn -o -pl company-rag-agent test -Dtest=ExecuteToolTest` | 0 | Tests run: 27, Failures: 0（改造前同命令 2 failures，大输出用例耗时 60.07s） |
+| 3 | `mvn -o -pl company-rag-agent test -Dtest=ToolApprovalServiceTest` | 0 | Tests run: 16, Failures: 0 |
+| 4 | `mvn -o -pl company-rag-agent test -Dtest=DatabaseQueryToolTest` | 0 | Tests run: 38, Failures: 0 |
+| 5 | `mvn -o -pl company-rag-agent test -Dtest=SqlSchemaValidatorTest` | 0 | Tests run: 19, Failures: 0 |
+| 6 | `bash scripts/check-module-deps.sh` | 0 | 已校验 10 个模块；无环且全部落在白名单内 |
+| 7 | `bash scripts/verify.sh` | 0 | 门禁通过（受影响模块 agent/common，约 66s） |
+
+补充证据（spec §4 逐条）：
+
+- 验收 1：`python -c "print('x'*200000)"` 形态用例返回截断头部 + 截断标记，用例耗时从 60.07s 降到 0.94s。
+- 验收 2：60s 不退出且持续输出的命令，实测 60.19s 返回，含超时提示与 2399 字符已捕获输出。
+  该用例需真等 60s，不常驻测试套件，用一次性探针验证后删除。
+- 验收 3：小输出逐字节一致用例通过。
+- 验收 4/5：红→绿双向锁定——未脱敏时 `args_json` 含密钥原文（红），接入后检索不到（绿）。
+- 验收 6：redactor 规则内抛异常 → 输出 `[REDACTED]`，不回落原文。
+- 验收 7：`email` 在校验器侧、`apikey` 在 redactor 侧均被识别，证明并集生效。
+
+一处偏离 plan 的取舍：`preflight.sh` 在 `verify.sh` 中降级为**告警不阻断**。
+它校验的是 `.env` 填写完整性（本机 `POSTGRES_SUPERUSER_PASSWORD` 仍是占位符），属部署期约束而非代码正确性；
+据此阻断推送会让没配全部署变量的人无法提交代码。部署前仍需单独跑通 `scripts/preflight.sh`。
+
 ## 明确不做
 
 - 审批门异步化（spec §6 遗留，启用审批门前另案）。
