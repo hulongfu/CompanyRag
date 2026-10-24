@@ -1,5 +1,6 @@
 package com.company.rag.common.tool;
 
+import com.company.rag.common.security.SensitiveDataRedactor;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 import org.springframework.stereotype.Component;
@@ -30,9 +31,12 @@ public class ToolCallRecorder {
      */
     public long recordStart(String toolName, Map<String, Object> arguments) {
         String traceId = traceIdFromMdc();
-        String inputSummary = arguments != null
-                ? arguments.toString().substring(0, Math.min(arguments.toString().length(), MAX_INPUT_LENGTH))
-                : "";
+        // 必须先脱敏再截断：反序会把密钥切成不再命中特征规则的残片，等于既没脱敏也没删掉
+        String inputSummary = "";
+        if (arguments != null) {
+            String redacted = SensitiveDataRedactor.redact(arguments.toString());
+            inputSummary = redacted.substring(0, Math.min(redacted.length(), MAX_INPUT_LENGTH));
+        }
         log.info("[TOOL_START] traceId={}, tool={}, input={}", traceId, toolName, inputSummary);
         return System.currentTimeMillis();
     }
