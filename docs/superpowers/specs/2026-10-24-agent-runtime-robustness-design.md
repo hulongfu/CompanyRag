@@ -64,7 +64,7 @@ String output = reader.lines().collect(Collectors.joining("\n"));               
 | 值特征规则 | 补 `sk-[A-Za-z0-9]{8,}`、`Bearer\s+[A-Za-z0-9\-._~+/]{8,}`、`(?i)password\s*=\s*\S+` 三类 | 覆盖命令行参数与 Header 形态，键名规则覆盖不到 `--token sk-xxx` 这类无键名场景。Bearer 用显式字符类而非 `\S+`，避免吞掉尾随标点/空格边界歧义 |
 | 脱敏失败时的行为 | **整个字段替换为 `[REDACTED]`**（fail-closed），不落原文 | 与"脱敏是安全边界"的定位一致；与 harness spec §2.3 的结论一致，此处独立成立无需依赖该 spec |
 | 先脱敏还是先截断 | **先脱敏后截断** | `ToolCallRecorder` 现状先 `substring(0,50)`，敏感串跨越截断边界会漏脱敏；顺序固定为"脱敏 → 截断" |
-| 审批人可读性 | 脱敏**只遮盖 value，保留 key 名与结构**（`{"password":"***"}`） | 审批人需要看到"这次调用带了 password 参数"才能判断是否放行；整条抹掉会让审批门失去意义 |
+| 审批人可读性 | 脱敏**只遮盖 value，保留 key 名与结构**（`{"password":"***"}`） | 审批人需要看到"这次调用带了 password 参数"才能判断是否放行；整条抹掉会让审批门失去意义。**已实测收口**：审批中心列表页 `args-cell` 省略号截断 + `:title` 悬浮全文（approval-center.html:53），详情弹窗全文展示（:161）；`ToolApprovalServiceTest` 断言命令意图（`curl`、域名）与非敏感字段保留，审批判断依据不受损 |
 | 存量 `args_json` 历史数据 | **本次不清洗**，列为遗留风险 | 不可逆 DB 写；且历史审批单已看过即无新增暴露，收益低、风险高。若后续有合规要求另案处理 |
 | CI 形态 | **不依赖 GitHub Actions**：本地 `scripts/verify.sh` + `core.hooksPath` pre-push 钩子；workflow 文件作为"网络可用时的免费增益"可选后置 | 用户环境 GitHub 经常不通，把质量门禁建在不可达的基础设施上等于没有门禁 |
 | R1 依赖方向断言 | **先纠正文档再落断言**（见 §5） | 现有 pom 与 iron-rules.md R1 的链条矛盾，照文档写断言会当场全红 |
@@ -162,8 +162,8 @@ R1 原文（iron-rules.md:5-6）：「依赖方向必须为：common → tenant/
 
 | 项 | 说明 | 触发时机 |
 |---|---|---|
-| 审批门同步轮询阻塞调用线程 | `ToolApprovalService.await()` 在 Agent 线程内 `Thread.sleep` 轮询，默认 `timeoutSeconds=300`；Agent 线程池 `core=4/max=8/queue=100`（RagAgentService.java:113-116），按 JDK 语义队列未满不扩容，**有效并发=4**。4 个并发待审批即让后续请求排队 | 当前 `approval.enabled=false` 处于休眠；**启用审批门前必须先做**，届时单独出 spec |
-| 存量 `args_json` 明文 | 历史审批单入参未脱敏 | 有合规要求时另案 |
+| 审批门同步轮询阻塞调用线程 | `ToolApprovalService.await()` 在 Agent 线程内 `Thread.sleep` 轮询，默认 `timeoutSeconds=300`；Agent 线程池 `core=4/max=8/queue=100`（RagAgentService.java:113-116），按 JDK 语义队列未满不扩容，**有效并发=4**。4 个并发待审批即让后续请求排队 | 当前 `approval.enabled=false` 处于休眠；**启用审批门前必须先做**，届时单独出 spec。**已处置**：`application.yml:278` 审批段补"启用前必读"警示注释，防止误开 |
+| 存量 `args_json` 明文 | **2026-10-24 实测盘点后关闭**：全库 8 个租户 schema 共 135 条，逐条按脱敏器同款规则扫描（值特征 sk-/Bearer/password= + 15 个敏感键名），**零命中**——存量全是文件管理/探测类命令，无密钥入参。清洗无对象，决策维持不清洗 | 已关闭，无触发条件；若未来开启审批门后积累了含密钥的真实入参再议 |
 | 工具异常被降级为字符串返回 | `invokeTool()` catch-all 返回 `"工具调用失败："`，无指标无告警 | 待有告警需求时 |
 | harness 规则引擎 | 见 `2026-10-24-agent-harness-runtime-design.md`（已标延后） | 出现第 4 条真有拦截价值的运行期规则时 |
 | **NL2SQL 无列名可依据** | LLM 全程拿不到列名清单：全仓无 NL2SQL prompt 组装器（system prompt 仅通用约束 `AgentConfig.java:96-120`），工具描述只举 2 个表名（`DatabaseQueryTool.java:133`）；`describeTable()`（:281）无 `@Tool`、无调用方，LLM 无法触发。`SqlSchemaValidator` 错误文本只给「可用表 + 表的近似候选」，**无「可用列」**，与 `2026-09-14-nl2sql-tool-hardening-design.md:104` 要求不一致。后果是列名写错基本靠撞 | 出现真实"SQL 反复失败"观测时；正解是补可用列提示（并让 `describeTable` 成为可调用工具），而非回退词表 |

@@ -275,6 +275,9 @@ agent:
   # 默认关闭：关闭时全部工具直接执行、不走审批门（向后兼容，主链路零变化）。
   # 开启后命中审批的工具调用会落 PENDING 单并同步等待人工 approve/deny，
   # 超时自动转 DENIED；execute 为高危工具兜底集（强制审批）。
+  # ⚠ 启用前必读：await() 为同步轮询阻塞，Agent 线程池有效并发=4，
+  #   4 个并发待审批即阻塞后续请求。先完成审批门异步化改造再开启本开关，
+  #   见 docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md §6。
   approval:
     enabled: ${AGENT_APPROVAL_ENABLED:false}
     # 同步等待人工审批的上限（秒），超时自动转 DENIED
