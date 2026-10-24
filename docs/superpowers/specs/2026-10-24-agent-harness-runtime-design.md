@@ -113,8 +113,9 @@ invokeTool() 内部时序（被 doCall 在租户快照 apply 之后调用）：
 - **精确插入位置**：守卫插在 `invokeTool()` 内 **params 解析之后、审批门（`toolApprovalService.needsApproval`）之前**。注意 `doCall()` 手上只有 JSON 字符串 `input`，`params` 在 `invokeTool()` 内才解析出来（AggregatedToolCallbackProvider.java 约 :150-160），因此**不能**把守卫写在 `doCall()` 里（约 :119），否则要么重复解析 JSON、要么拿不到 params。
 - 守卫仍在**租户快照恢复之后**执行（`doCall` 已 apply，检查器能读到 `TenantContext`）、**审批门之前**（违规调用不产生 PENDING 审批单污染审批中心）。
 - **BLOCK 回喂 LLM（聚合全部 BLOCK 违规）**：沿用该文件"工具结果字符串即反馈"的既有约定（审批门拦截同款机制）。**固定模板渲染**——每条 BLOCK 违规渲染为 `[规则ID] 内置原因短语`，多条目以 `；` 连接，**禁止拼接任何入参内容**：
-  `harness 规则拦截：[R2-tenant-required] 当前调用缺少租户上下文；[secret-in-arg] 入参含敏感特征。工具未执行。请全部修正后重试或告知用户。`
-  聚合动机：若只报首个违规，Agent 修正租户后重试会再次被 secret-in-arg 拦下，多轮无效重试的 Token/延迟成本高于"文本略长"的代价，且 findings 本已在 verdict 中，零额外计算。
+  `harness 规则拦截：[R2-tenant-required] 当前调用缺少租户上下文；[arg-size-limit] 入参体积超限。工具未执行。请全部修正后重试或告知用户。`
+  （示例仅取首期 mode=BLOCK 的规则；`secret-in-arg` 灰度期为 WARN，按本模板规则**不会**出现在拦截文本中，见 §6 / §11。）
+  聚合动机：若只报首个违规，Agent 修正租户后重试会再次被 arg-size-limit 拦下，多轮无效重试的 Token/延迟成本高于"文本略长"的代价，且 findings 本已在 verdict 中，零额外计算。
   **条目上限**：最多渲染前 3 条 BLOCK 违规，超出追加 `（另有 N 项违规）`，防止反馈文本无界。
   ReactAgent 将其作为普通工具结果读取，可一次性修正全部违规项。注入防御边界见 §11。
 
@@ -131,11 +132,12 @@ invokeTool() 内部时序（被 doCall 在租户快照 apply 之后调用）：
 **改法：技能元数据自检移到启动期。** 新增 `SkillMetaStartupChecker`（company-rag-agent），在应用启动时扫描 `app.skill-base` 下各 `*/SKILL.md`：
 
 - 解析 frontmatter，检查是否含可选 `harness:` 声明（如 `allowed-paths`、`network: true/false`）。
+  **本期只检查"是否声明"，不消费这些字段的值**——`allowed-paths` / `network` 是为二期 SKILL 运行期守卫预留的 schema，一期不产生任何权限约束效果。需在 `SKILL.md` 模板注释与本节明确标注，避免被误读为"声明了 allowed-paths 就等于限制了文件访问"；一期的文件访问边界仍完全由 ExecuteTool 既有的 canonical 路径校验承担。
 - **未声明只 WARN，绝不影响启动**（向后兼容存量 8 个技能），每条未声明技能打一条 WARN 日志并计数。
 - 指标：`harness_skill_meta_missing{skill=<目录名>}`（Gauge，0=已声明 / 1=未声明），使"哪些技能还没有 harness 元数据"可被看板长期跟踪。
 - 理由：技能"是否声明 harness 元数据"是**静态属性**，与运行时入参无关，无需每次调用重复判定；启动期一次扫描即可，运行期零开销。
 
-**运行期的技能安全由谁保证**：技能执行必经 `execute` 工具（唯一入口），因此入参层面的安全（租户、密钥、体积）已由 §3 的 TOOL 守卫完整覆盖，无遗漏。
+**运行期的技能安全由谁保证**：技能执行必经 `execute` 工具（唯一入口），因此入参层面的检查（租户、密钥、体积）已由 §3 的 TOOL 守卫统一覆盖，无遗漏——但各条规则的实际强度取决于其 mode：一期 `R2-tenant-required` / `arg-size-limit` 为 BLOCK，`secret-in-arg` 为 WARN（只观测不拦截，见 §11）。
 
 **`applies-to` 的 `SKILL` 维度保留在枚举中但一期无规则使用**，与 `WORKFLOW`（§5）一并在二期接入；`HarnessGuard` 内核与 `GuardContext` 无需为此改动。
 
@@ -199,7 +201,7 @@ iron-rules.md 需补两段：① "各规则执行层归属"（构建期 / 启动
 | `TenantContextCheckerTest` | tenant | 线程有租户上下文放行；无租户上下文判违规；**只读不写 `TenantContext`（评估后 ThreadLocal 值不变）** |
 | `HarnessReporterTest` | bootstrap | detail 含全部 findings；**findings > 10 条时截断并附计数**；detail 超 4KB 时按"先截 findings、再截哈希"顺序收敛；**截断发生在脱敏之后——构造"敏感串恰好跨越 4KB 截断边界"的用例，断言落库内容不含原文**；**单个 verdict 只上报一次指标（回归防线：防止未来重引入双链路时重复计数）** |
 | `AggregatedToolCallbackProviderHarnessTest` | rag | BLOCK 时工具不执行且返回文本含规则 ID；WARN 时工具正常执行；**BLOCK 时审批门未被调用（`verify(approvalService, never()).createRequest(...)`）**；**守卫位于 params 解析之后（断言拿到的 params 与 JSON 入参一致）** |
-| `SkillMetaStartupCheckerTest` | agent | 有 `harness:` 声明的技能不计缺失；无声明的技能记 WARN 且 Gauge 置 1；**SKILL.md 缺失 / frontmatter 解析失败时只 WARN，不抛异常、不影响启动** |
+| `SkillMetaStartupCheckerTest` | agent | 有 `harness:` 声明的技能不计缺失；无声明的技能记 WARN 且 Gauge 置 1；**SKILL.md 缺失 / frontmatter 解析失败时只 WARN，不抛异常、不影响启动**；**声明了 `allowed-paths` 但内容非法时一期不校验其值（锁定"惰性预留"语义，防止实现者提前引入未设计的权限判定）** |
 | `HarnessDocConsistencyTest` | common | ① 以 `R<n>-` 开头的 YAML 规则 ID 必须能映射到 iron-rules.md 的 `### R<n>:` 标题，且**必须在该测试内显式维护的"已人工确认语义等价"白名单中（首期白名单只含 `R2`）**——这是对"R 前缀劫持"的机械化防线，新增 R 前缀规则若未同步白名单则测试失败，强制开发者做一次语义核对；② 无 R 前缀的派生规则必须登记在"运行期派生规则"小节，两侧集合相等；③ **YAML 中的 mode 必须与 iron-rules.md 运行期小节表格里标注的 mode 严格相等**；④ YAML 不得出现已移出规则表的能力（如日志脱敏、`skill-meta-declared`），且 `applies-to` 不得出现一期未启用的 `SKILL` |
 
 ## 10. 验收标准
@@ -225,6 +227,7 @@ iron-rules.md 需补两段：① "各规则执行层归属"（构建期 / 启动
   - 可观测：§2.2 的 INFO 观测日志暴露"存在超大入参未被全量扫描"这一事实。
   - **上线路径（明确开关）**：`secret-in-arg` **首期以 `mode: WARN` 灰度上线**，观察一周确认误拦率与盲区日志后，再改 `mode: BLOCK`（只改 YAML 一行，无需改代码）。理由：该规则同时存在误拦（合法入参含 `password=`）与漏检（盲区）两类风险，先以 WARN 收集真实分布再决定阻断，比直接 BLOCK 更稳。iron-rules.md 运行期派生规则小节的 mode 列必须同步为灰度期实际值，由 `HarnessDocConsistencyTest` 断言严格相等（§9③）。
   - 若后续要求全量扫描，应改用线性时间匹配算法（如 Aho-Corasick）而非放宽 64KB 上限。
+  - **灰度期的保护强度（务必勿高估）**：`mode: WARN` 阶段 `secret-in-arg` **不提供执行前拦截**——命中后工具照常执行，含密钥的入参仍会原样传给工具，进而可能出现在工具 stdout、第三方服务日志等本设计管不到的位置。§2.3 的 R9 脱敏**仅覆盖 harness 自己的审计落库**，不兜底上述任何一处。即灰度期的价值是"事后告警 + 留痕"，不是"阻止密钥外流"；若某场景要求密钥绝不出境，须等 mode 转 BLOCK 后再上线。（注：WARN 的违规上报本就发生在工具执行之前，因此若观测期内出现明确滥用，把"是否升级为 BLOCK"的决策提前于"一周"是允许的。）
 - **审计表写入**：BLOCK 审计走既有 `AuditLogService`（REQUIRES_NEW），不新增表、不改 schema；风险为审计量增大，已由 recordAsync 有界队列 + 背压丢弃兜底，并由 §8 的 detail 体积上限防止单条大对象挤占队列导致他人审计被丢弃。
 - **租户隔离**：TENANT_CONTEXT_PRESENT 检查器只读取 `TenantContext`，不写（§9 有断言）；跨线程快照传播沿用 `TenantContextSnapshot` 既有机制，不新增传播路径。检查器实现落点在 tenant 模块，common 保持零模块依赖（§2.4，R1）。
 - **敏感信息**：BLOCK 返回文本只含规则 ID 与内置原因短语，不回显参数值，避免经 LLM 泄露敏感入参。落库脱敏为 Reporter 无条件步骤，不可经配置关闭（§2.3）。
