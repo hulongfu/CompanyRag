@@ -3,7 +3,23 @@
 ## 规则列表
 
 ### R1: 禁止循环依赖
-任何模块间不允许出现循环依赖。依赖方向必须为：common → tenant/document → rag → agent → web → bootstrap。
+内部模块依赖图必须无环，且每条内部依赖边必须落在分层白名单内。白名单由 `scripts/check-module-deps.sh` 机器校验，以真实 pom 为准：
+
+| 模块 | 允许依赖的内部模块 |
+|---|---|
+| common | 无 |
+| tenant | common |
+| document / workflow / agent | common, tenant |
+| rag | agent, common, document, mcp-client, tenant |
+| mcp | agent, tenant |
+| mcp-client | agent, mcp |
+| web | agent, document, rag, tenant, workflow |
+| bootstrap | mcp, mcp-client, web |
+
+> 本条原文曾把方向写为线性链 `common → tenant/document → rag → agent → web → bootstrap`，与真实 pom 矛盾：
+> `rag` 依赖 `agent`（`AgentTool` / `AgentToolRegistry` 接口定义在 agent 模块），方向与描述相反；
+> 且原描述完全遗漏 mcp / mcp-client / workflow。图本身无环，属文档漂移。
+> 现改为「无环 + 白名单」并交由脚本校验，避免再次漂移；放宽白名单必须显式改动脚本，改动即评审点。
 
 ### R2: 所有数据访问必须经过租户隔离
 任何 SQL 查询、数据写入操作必须携带 `tenant_id` 过滤条件。Schema 级隔离由 MyBatis-Plus 拦截器自动处理，但业务代码也要显式传递租户上下文。
