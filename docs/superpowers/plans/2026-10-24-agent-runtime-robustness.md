@@ -32,7 +32,8 @@ Spec: `docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md`
 ### Task 1 — 红：SensitiveDataRedactor 单测
 新建 `SensitiveDataRedactorTest`，覆盖：
 - 正常：`{"password":"p@ss","keyword":"合同"}` → password 值变 `***`，keyword 原样保留（证明不是无差别打码）。
-- 正常：`python run.py --token sk-abcdefgh12345678` → `sk-` 串被遮盖；`Authorization: Bearer abc.def.ghi` 被遮盖。
+- 真实命令形态（**本组是有效性主证据**，因现有工具入参名无一命中词表，见 spec §3.2）：`curl -H "Authorization: Bearer sk-abcdefgh12345678" http://x` → 密钥被遮盖；`UPDATE users SET password='p@ss123'` → 值被遮盖；`python run.py --api-key sk-abcdefgh12345678` → 被遮盖。
+- 已知边界（断言"不假装能覆盖"）：base64 编码密钥、拆串拼接 → 原样保留，用测试固化该边界，避免误以为脱敏是万能防线。
 - 正常：`{"apikey":"xxx","refresh_token":"yyy"}` → 两个值都变 `***`（`apikey` 只存在于旧 `SENSITIVE_NAMES`、`refresh_token` 只存在于旧 `SENSITIVE_COLUMNS`，双向证明并集生效）。
 - 边界：null / 空串 / 纯中文 → 原样返回，不抛。
 - 边界：幂等——`redact(redact(x)).equals(redact(x))`。
@@ -51,7 +52,10 @@ Spec: `docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md`
 重跑 Task 1 → 绿。
 
 ### Task 3 — 红→绿：两个真实出口接入
-先在 `ToolApprovalServiceTest` 追加：`createRequest` 传入含 `password` 的 params，`ArgumentCaptor` 捕获 insert 实体，断言 `argsJson` 不含原文、含 `"password"` 键名与 `***`。跑 → 红。
+先在 `ToolApprovalServiceTest` 追加两条（对应 spec §3.2 的两类规则各有真实证据）：
+- `createRequest` 传 `{"command":"curl -H \"Authorization: Bearer sk-abcdefgh12345678\" http://x"}` → `ArgumentCaptor` 捕获 insert 实体，断言 `argsJson` **不含 `sk-abcdefgh12345678`**、仍含 `curl` 与 `command` 键名（有效性主证据：值特征规则）。
+- `createRequest` 传 `{"password":"p@ss","keyword":"合同"}` → 断言 `argsJson` 不含 `p@ss`、含 `"password"` 与 `***`、`keyword` 原样（键名规则 + 不误伤）。
+跑 → 红。
 再改：
 - `ToolApprovalService.toJson()` 返回 `SensitiveDataRedactor.redact(json)`（单点收口，所有审批单入参都过）。
 - `ToolCallRecorder.recordStart()`：`redact(arguments.toString())` **再** `substring(0, 50)`（长度判断用脱敏后的串）。

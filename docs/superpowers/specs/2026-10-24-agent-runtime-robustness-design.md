@@ -102,6 +102,12 @@ public final class SensitiveDataRedactor {
 - 幂等：对已脱敏文本再次 redact 结果不变（由单测锁定）。
 - 敏感名常量下沉：`SensitiveFields.NAMES` = `DatabaseQueryTool.SENSITIVE_COLUMNS` ∪ `SqlSchemaValidator.SENSITIVE_NAMES`（15 个，见 §1 表格）。`DatabaseQueryTool` 与 `SqlSchemaValidator` 均改为引用它，**三套词表收敛为一套**（`JwtSecurityValidator` 语义不同，保持独立）。
 - 两个消费方的**脱敏形态不同但共用同一词表**：`DatabaseQueryTool` 遮盖结果**值**，`SqlSchemaValidator.mask()` 遮盖标识符**名**（→ `[脱敏列]`）。本次只统一词表来源，不统一输出形态。
+**为什么必须同时有"值特征"规则（关键，否则本次脱敏基本无效）**：实测全部工具的入参名为 `command` / `content` / `contentType` / `ext` / `filename` / `filter` / `keyword` / `limit` / `question` / `sql` / `topK`——**没有一个会命中敏感字段名表**。真实风险形态是密钥藏在 `command` 或 `sql` 的**值**里（如 `curl -H "Authorization: Bearer sk-xxx"`、`UPDATE users SET password='…'`）。因此：
+
+- 键名规则（①②）对**当前**工具集几乎不生效，保留是为了防未来新增带 password/token 参数的工具。
+- 值特征规则（③）才是本次真正起作用的部分，其覆盖度直接决定脱敏是否达标，单测必须按真实命令形态构造用例。
+- 已知无法覆盖的形态：base64 编码后密钥、拆串拼接、非 `sk-` 前缀的自定义密钥。列为脱敏能力边界，不做混淆式补救（无意义且不解决根因）。
+
 - 接入点（**只有这两处**，不做全局拦截）：
   1. `ToolApprovalService.toJson()` 返回前 `redact(...)`。
   2. `ToolCallRecorder.recordStart()`：改为 `redact(arguments.toString())` **再** `substring(0, 50)`。
@@ -117,7 +123,7 @@ public final class SensitiveDataRedactor {
 1. 构造输出 > 64KB 的命令（如 `python -c "print('x'*200000)"`）：命令**正常退出**、不被误判超时、返回头部 32KB + 截断标记与真实总字节数。
 2. 构造 60s 不退出但有输出的命令：返回超时提示**且包含已捕获的输出**。
 3. 输出 < 32KB 时返回文本与改动前逐字节一致（回归保护，不破坏现有 `ExecuteToolTest` 断言）。
-4. 含 `password`/`sk-xxx` 的入参走审批门：`args_json` 中检索不到原文敏感值，但 key 名保留；审批中心页面显示 `{"password":"***"}` 而非整条丢失。
+4. 入参为含密钥的真实命令（`command` = `curl -H "Authorization: Bearer sk-…"`）走审批门：`args_json` 中检索不到密钥原文，但 `command` 键名与普通部分保留；审批中心页面能看到"这是一条 curl 命令"，只是密钥被 `***` 替换。
 5. `ToolCallRecorder` 的 INFO 日志中检索不到敏感值原文。
 6. 人为让 redactor 内部抛异常：落库/落日志字段为 `[REDACTED]`，不出现原文。
 7. 词表统一回归：`SqlSchemaValidatorTest` 全绿（其 `passwd` 用例必须仍命中 `[脱敏列]`）；`DatabaseQueryToolTest` 全绿；新增断言证明 `email` 列在校验器侧也被脱敏、`apikey` 在 redactor 侧也被识别（双向证明并集真的生效）。
