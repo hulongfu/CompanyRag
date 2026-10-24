@@ -353,6 +353,65 @@ class ExecuteToolTest {
         return (String) ReflectionTestUtils.invokeMethod(tool, "rejectUnsafePath", command);
     }
 
+    // ---------- 输出读取与上限（runWithTimeout） ----------
+
+    @Test
+    void largeOutput_returnsTruncatedHead_notTimeout() throws IOException {
+        // 400 行 × 200 字符 ≈ 80KB，超过 Windows 管道缓冲（约 64KB）。
+        // 旧实现先 waitFor 再读流：子进程写满管道被阻塞 → 60 秒假超时 → 输出全丢。
+        File big = Files.createTempFile("exec-big-output", ".txt").toFile();
+        try {
+            StringBuilder sb = new StringBuilder();
+            String body = "x".repeat(190);
+            for (int i = 0; i < 400; i++) {
+                sb.append("line-").append(String.format("%03d", i)).append('-').append(body).append('\n');
+            }
+            Files.write(big.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
+
+            String out = runCmd("type", big.getAbsolutePath());
+
+            assertFalse(out.contains("超时"), "大输出不得被误判为超时：" + head(out));
+            assertTrue(out.contains("line-000"), "应保留输出头部：" + head(out));
+            assertFalse(out.contains("line-399"), "超限部分应被丢弃：" + head(out));
+            assertTrue(out.contains("字节，仅返回前"), "应带截断标记说明总字节数：" + head(out));
+            assertTrue(out.length() <= 32 * 1024 + 200, "返回长度应受控，实际=" + out.length());
+        } finally {
+            big.delete();
+        }
+    }
+
+    @Test
+    void smallOutput_returnedVerbatim_withNoMarker() {
+        String out = runCmd("echo", "hello-world");
+
+        assertEquals("hello-world", out, "未超限输出必须逐字节不变（回归保护）");
+    }
+
+    @Test
+    void nonZeroExit_keepsFailurePrefix() {
+        String out = runCmd("exit", "/b", "3");
+
+        assertTrue(out.startsWith("命令执行失败（退出码=3）"), "失败文案契约不得变化，实际=" + head(out));
+    }
+
+    /** 走 cmd.exe 执行，只验证 runWithTimeout 的输出读取，不经过命令白名单。 */
+    private String runCmd(String... argsAfterSlashC) {
+        String[] cmd = new String[argsAfterSlashC.length + 2];
+        cmd[0] = "cmd.exe";
+        cmd[1] = "/c";
+        System.arraycopy(argsAfterSlashC, 0, cmd, 2, argsAfterSlashC.length);
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        return (String) ReflectionTestUtils.invokeMethod(executeTool, "runWithTimeout", pb, String.join(" ", cmd));
+    }
+
+    private static String head(String s) {
+        if (s == null) {
+            return "null";
+        }
+        return s.substring(0, Math.min(80, s.length()));
+    }
+
     private File tempCwd() throws IOException {
         return Files.createTempDirectory("cwd-root").toFile();
     }
