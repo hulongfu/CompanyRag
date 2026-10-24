@@ -39,7 +39,15 @@ String output = reader.lines().collect(Collectors.joining("\n"));               
 1. **审批单入参原文入库**：`ToolApprovalService.createRequest()` → `req.setArgsJson(toJson(params))`（ToolApprovalService.java:57, 167-172），`args_json TEXT` 无脱敏。且 `approval-center.html:53` 与 `:161` 把它直接渲染给审批人浏览器——泄露面不止数据库，还包括前端。
 2. **工具入参进 INFO 日志**：`ToolCallRecorder.recordStart()` 把 `arguments.toString()` 前 50 字符打进 INFO（ToolCallRecorder.java:31-35），调用点 `KnowledgeBaseTool.java:69`。这是 R9「日志禁止记录敏感信息」的字面违规。
 
-项目其它位置已有成熟脱敏约定（`DatabaseQueryTool.SENSITIVE_COLUMNS`：password/salt/secret/email/phone/api_key/access_token/refresh_token，DatabaseQueryTool.java:58-62；`SqlSchemaValidator.mask()`），唯独这两处出口漏了。
+项目其它位置已有脱敏约定，但**词表实际存在三套、彼此基本不重叠**，唯独本次两个出口完全没脱敏：
+
+| 词表 | 位置 | 成员 | 用途 |
+|---|---|---|---|
+| `DatabaseQueryTool.SENSITIVE_COLUMNS` | DatabaseQueryTool.java:58-62 | **11 个**：password, salt, secret, email, phone, mobile, contact_phone, contact_mobile, api_key, access_token, refresh_token | SQL 查询**结果值**脱敏 |
+| `SqlSchemaValidator.SENSITIVE_NAMES` | SqlSchemaValidator.java:38-39 | **7 个**：password, passwd, secret, token, api_key, apikey, access_key | SQL 报错文本里**标识符名**脱敏（`mask()` → `[脱敏列]`，:334-335） |
+| `JwtSecurityValidator` 弱密钥特征 | JwtSecurityValidator.java:95-97 | 弱口令/占位符特征串 | 启动期密钥强度校验 |
+
+前两套交集只有 password / secret / api_key 三个：`passwd`、`token`、`apikey`、`access_key` 只在校验器有；`salt`、`email`、`phone`、`mobile`、`contact_phone`、`contact_mobile`、`refresh_token` 只在查询工具有。第三套是"密钥强度特征"，语义与"敏感字段名"不同。
 
 ## 2. 决策记录
 
@@ -51,7 +59,9 @@ String output = reader.lines().collect(Collectors.joining("\n"));               
 | 超时分支是否返回部分输出 | **返回**：`超时提示 + 已捕获的输出片段` | 超时最需要诊断信息，现状 100% 丢弃是纯损失；改动量约 3 行 |
 | 输出上限放在工具层还是守卫层 | **放在 ExecuteTool 内部**（唯一产生无界输出的工具），不建通用出参守卫 | 其余工具已有各自上限（`DatabaseQueryTool.MAX_ROWS=100`、`KnowledgeBaseTool` 的 topK）。为单一工具建通用机制属提前抽象 |
 | 脱敏实现形态 | common 新增 `SensitiveDataRedactor`，**纯静态无依赖工具类**，在出口处显式调用 | 与 `JwtSecurityValidator.maskKey()` 同类定位；不引入规则引擎、不引入配置开关（脱敏必须无条件生效，可配置=可被关闭） |
-| 脱敏规则来源 | 键名集合**复用 `DatabaseQueryTool.SENSITIVE_COLUMNS` 的取值**（下沉到 common 作为共享常量），值特征补 `sk-…` / `Bearer …` / `password=` 三类 | 与项目既有约定同源，避免两套敏感词表各自漂移 |
+| 脱敏词表统一 | 三套中**前两套取并集**（11 ∪ 7 = **15** 个，交集 3 个）下沉为 common 的单一共享常量 `SensitiveFields.NAMES`，`DatabaseQueryTool`、`SqlSchemaValidator`、`SensitiveDataRedactor` 三方共同引用；`JwtSecurityValidator` 的弱密钥特征**不并入** | 前两套交集仅 3 个词，任一方单独扩充都会静默漂移，正是本次要消除的隐患。JwtSecurityValidator 判定的是"密钥强度是否合格"，语义不同，并进来会让"敏感字段名表"变成语义混杂的二义表 |
+| 并集对 `SqlSchemaValidator` 的行为影响 | **接受脱敏范围变宽**（新增 email/phone/mobile/salt/contact_*/refresh_token 等列名也显示为 `[脱敏列]`） | 并集是各旧集合的**超集**，脱敏只变严不变松，既有 `SqlSchemaValidatorTest.sensitiveColumn_appearsAsMasked_notRaw`（用 `passwd`）必然保持绿。代价：LLM 收到「缺失列：[脱敏列]」时看不到列名，自我修正 SQL 的提示变弱（`buildErrorText` 只对表给近似候选，列无候选）。若实测修正率下降，正确做法是给列也加候选提示，而不是回退词表 |
+| 值特征规则 | 补 `sk-[A-Za-z0-9]{8,}`、`Bearer\s+[A-Za-z0-9\-._~+/]{8,}`、`(?i)password\s*=\s*\S+` 三类 | 覆盖命令行参数与 Header 形态，键名规则覆盖不到 `--token sk-xxx` 这类无键名场景。Bearer 用显式字符类而非 `\S+`，避免吞掉尾随标点/空格边界歧义 |
 | 脱敏失败时的行为 | **整个字段替换为 `[REDACTED]`**（fail-closed），不落原文 | 与"脱敏是安全边界"的定位一致；与 harness spec §2.3 的结论一致，此处独立成立无需依赖该 spec |
 | 先脱敏还是先截断 | **先脱敏后截断** | `ToolCallRecorder` 现状先 `substring(0,50)`，敏感串跨越截断边界会漏脱敏；顺序固定为"脱敏 → 截断" |
 | 审批人可读性 | 脱敏**只遮盖 value，保留 key 名与结构**（`{"password":"***"}`） | 审批人需要看到"这次调用带了 password 参数"才能判断是否放行；整条抹掉会让审批门失去意义 |
@@ -90,7 +100,8 @@ public final class SensitiveDataRedactor {
 - 键名规则：JSON 形态 `"key"\s*:\s*"value"` 与 `key=value` 两种形态，key 命中共享敏感名集合 → value 替换为 `***`（保留长度信息不必要，统一 `***`）。
 - 值特征规则：`sk-[A-Za-z0-9]{8,}`、`Bearer\s+[A-Za-z0-9\-._~+/]{8,}`、`(?i)password\s*=\s*\S+`。
 - 幂等：对已脱敏文本再次 redact 结果不变（由单测锁定）。
-- 敏感名常量从 `DatabaseQueryTool.SENSITIVE_COLUMNS` 下沉为 common 的共享常量，`DatabaseQueryTool` 改为引用它（消除两套表）。
+- 敏感名常量下沉：`SensitiveFields.NAMES` = `DatabaseQueryTool.SENSITIVE_COLUMNS` ∪ `SqlSchemaValidator.SENSITIVE_NAMES`（15 个，见 §1 表格）。`DatabaseQueryTool` 与 `SqlSchemaValidator` 均改为引用它，**三套词表收敛为一套**（`JwtSecurityValidator` 语义不同，保持独立）。
+- 两个消费方的**脱敏形态不同但共用同一词表**：`DatabaseQueryTool` 遮盖结果**值**，`SqlSchemaValidator.mask()` 遮盖标识符**名**（→ `[脱敏列]`）。本次只统一词表来源，不统一输出形态。
 - 接入点（**只有这两处**，不做全局拦截）：
   1. `ToolApprovalService.toJson()` 返回前 `redact(...)`。
   2. `ToolCallRecorder.recordStart()`：改为 `redact(arguments.toString())` **再** `substring(0, 50)`。
@@ -109,7 +120,8 @@ public final class SensitiveDataRedactor {
 4. 含 `password`/`sk-xxx` 的入参走审批门：`args_json` 中检索不到原文敏感值，但 key 名保留；审批中心页面显示 `{"password":"***"}` 而非整条丢失。
 5. `ToolCallRecorder` 的 INFO 日志中检索不到敏感值原文。
 6. 人为让 redactor 内部抛异常：落库/落日志字段为 `[REDACTED]`，不出现原文。
-7. 新增单测全部通过，且只跑受影响的测试类（不跑全仓套件）。
+7. 词表统一回归：`SqlSchemaValidatorTest` 全绿（其 `passwd` 用例必须仍命中 `[脱敏列]`）；`DatabaseQueryToolTest` 全绿；新增断言证明 `email` 列在校验器侧也被脱敏、`apikey` 在 redactor 侧也被识别（双向证明并集真的生效）。
+8. 新增单测全部通过，且只跑受影响的测试类（不跑全仓套件）。
 
 ## 5. 附带发现：iron-rules.md R1 与真实 pom 矛盾（需在写断言前先定）
 

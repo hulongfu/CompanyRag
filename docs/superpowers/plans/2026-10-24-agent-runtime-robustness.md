@@ -7,15 +7,17 @@ Spec: `docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md`
 
 | 文件 | 改动 |
 |---|---|
-| `company-rag-common/.../constant/SensitiveFields.java`（新增） | 敏感字段名共享常量（从 `DatabaseQueryTool.SENSITIVE_COLUMNS` 下沉） |
+| `company-rag-common/.../constant/SensitiveFields.java`（新增） | 敏感字段名共享常量 = `DatabaseQueryTool.SENSITIVE_COLUMNS` ∪ `SqlSchemaValidator.SENSITIVE_NAMES`（15 个） |
 | `company-rag-common/.../security/SensitiveDataRedactor.java`（新增） | 纯静态脱敏工具，fail-closed |
 | `company-rag-agent/.../tool/ExecuteTool.java` | 读流改守护线程 + 32KB 保留上限 + 超时返回部分输出 |
 | `company-rag-agent/.../tool/DatabaseQueryTool.java` | `SENSITIVE_COLUMNS` 改为引用共享常量 |
+| `company-rag-agent/.../security/SqlSchemaValidator.java` | `SENSITIVE_NAMES` 改为引用共享常量（脱敏范围变宽，见 spec §2） |
 | `company-rag-agent/.../approve/ToolApprovalService.java` | `toJson()` 出口接脱敏 |
 | `company-rag-common/.../tool/ToolCallRecorder.java` | 入参日志改为「先脱敏后截断」 |
 | `company-rag-common/src/test/.../security/SensitiveDataRedactorTest.java`（新增） | 正常/边界/异常三类 |
 | `company-rag-agent/src/test/.../tool/ExecuteToolTest.java` | 追加输出链路用例 |
 | `company-rag-agent/src/test/.../approve/ToolApprovalServiceTest.java` | 追加脱敏落库断言 |
+| `company-rag-agent/src/test/.../security/SqlSchemaValidatorTest.java` | 追加并集生效断言（`email` 列也被脱敏） |
 | `scripts/verify.sh`（新增） | 本地一键门禁：编译 + 受影响模块测试 + 依赖方向检查 |
 | `scripts/check-module-deps.sh`（新增） | 解析 pom 校验 R1 无环 + 分层白名单（R7） |
 | `.gientech/harness/iron-rules.md` | R1 依真实 pom 重写为「无环 + 分层白名单」 |
@@ -30,7 +32,8 @@ Spec: `docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md`
 ### Task 1 — 红：SensitiveDataRedactor 单测
 新建 `SensitiveDataRedactorTest`，覆盖：
 - 正常：`{"password":"p@ss","keyword":"合同"}` → password 值变 `***`，keyword 原样保留（证明不是无差别打码）。
-- 正常：`python run.py --token sk-abcdefgh12345678` → `sk-` 串被遮盖；`Bearer abc.def.ghi` 被遮盖。
+- 正常：`python run.py --token sk-abcdefgh12345678` → `sk-` 串被遮盖；`Authorization: Bearer abc.def.ghi` 被遮盖。
+- 正常：`{"apikey":"xxx","refresh_token":"yyy"}` → 两个值都变 `***`（`apikey` 只存在于旧 `SENSITIVE_NAMES`、`refresh_token` 只存在于旧 `SENSITIVE_COLUMNS`，双向证明并集生效）。
 - 边界：null / 空串 / 纯中文 → 原样返回，不抛。
 - 边界：幂等——`redact(redact(x)).equals(redact(x))`。
 - 边界：截断交互——敏感串位于第 40~60 字符，先 `redact` 再 `substring(0,50)` 后不含原文（锁定"先脱敏后截断"顺序）。
@@ -38,9 +41,13 @@ Spec: `docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md`
 跑 `mvn -o -q -pl company-rag-common test -Dtest=SensitiveDataRedactorTest` → 编译失败 = 红。
 
 ### Task 2 — 绿：SensitiveFields + SensitiveDataRedactor
-- `SensitiveFields.NAMES`：取 `DatabaseQueryTool.SENSITIVE_COLUMNS` 原集合（password, salt, secret, email, phone, mobile, contact_phone, contact_mobile, api_key, access_token, refresh_token），**逐字照搬不改集合**。
-- `redact(String)`：① JSON 形态 `"(key)"\s*:\s*"([^"]*)"`；② `key=value` 形态；③ 值特征 `sk-[A-Za-z0-9]{8,}`、`Bearer\s+\S{8,}`、`(?i)password\s*=\s*\S+`。整体 try/catch → `[REDACTED]`。
-- `DatabaseQueryTool` 删本地 `SENSITIVE_COLUMNS`，改 `SensitiveFields.NAMES`（行为不变，`DatabaseQueryToolTest` 必须保持全绿，作为下沉回归保护）。
+- `SensitiveFields.NAMES` = **两套旧集合的并集，共 15 个**（交集 3 个：password/secret/api_key）：
+  - 来自 `DatabaseQueryTool.SENSITIVE_COLUMNS`（11）：password, salt, secret, email, phone, mobile, contact_phone, contact_mobile, api_key, access_token, refresh_token
+  - 来自 `SqlSchemaValidator.SENSITIVE_NAMES` 新增（4）：passwd, token, apikey, access_key
+  - 并集是各旧集合的**超集**，脱敏只变严不变松；`JwtSecurityValidator` 的弱密钥特征不并入（语义不同）。
+- `redact(String)`：① JSON 形态 `"(key)"\s*:\s*"([^"]*)"`；② `key=value` 形态；③ 值特征 `sk-[A-Za-z0-9]{8,}`、`Bearer\s+[A-Za-z0-9\-._~+/]{8,}`（与 spec §2 逐字一致，不用 `\S+`，避免吞掉尾随标点）、`(?i)password\s*=\s*\S+`。整体 try/catch → `[REDACTED]`。
+- `DatabaseQueryTool` 删本地 `SENSITIVE_COLUMNS`、`SqlSchemaValidator` 删本地 `SENSITIVE_NAMES`，两者均改引用 `SensitiveFields.NAMES`。注意两者**脱敏形态不同但共用同一词表**：前者遮盖结果值，后者 `mask()` 遮盖标识符名（→ `[脱敏列]`），本次不改形态。
+- 回归保护：`DatabaseQueryToolTest` 与 `SqlSchemaValidatorTest` 必须保持全绿（后者 `sensitiveColumn_appearsAsMasked_notRaw` 用 `passwd`，并集下必然仍命中）。
 重跑 Task 1 → 绿。
 
 ### Task 3 — 红→绿：两个真实出口接入
@@ -79,9 +86,10 @@ Spec: `docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md`
 1. `mvn -o -q -pl company-rag-common test -Dtest=SensitiveDataRedactorTest`
 2. `mvn -o -q -pl company-rag-agent test -Dtest=ExecuteToolTest`
 3. `mvn -o -q -pl company-rag-agent test -Dtest=ToolApprovalServiceTest`
-4. `mvn -o -q -pl company-rag-agent test -Dtest=DatabaseQueryToolTest`（下沉回归）
-5. `bash scripts/check-module-deps.sh`
-6. `bash scripts/verify.sh`
+4. `mvn -o -q -pl company-rag-agent test -Dtest=DatabaseQueryToolTest`（词表下沉回归）
+5. `mvn -o -q -pl company-rag-agent test -Dtest=SqlSchemaValidatorTest`（词表并集回归，含新增 email 脱敏断言）
+6. `bash scripts/check-module-deps.sh`
+7. `bash scripts/verify.sh`
 
 全绿后提交，spec 状态由「待实现」改为「已实现」。
 
