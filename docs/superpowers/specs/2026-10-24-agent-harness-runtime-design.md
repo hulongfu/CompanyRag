@@ -59,9 +59,11 @@ rules:
 - **评估顺序与结论无关，但仍固定化以便日志可复现**：按 `检查器成本档（规模类廉价检查先跑）→ mode（BLOCK 先于 WARN）→ 规则 id 字典序` 排序后评估。不引入 `priority` 数字属性、也**不引入规则间互斥/依赖声明**（如"R8 命中则跳过 R5"）——首期仅个位数规则，依赖图机制属提前复杂化，且会让被跳过规则的违规永远无法反馈给 Agent（与 §3 的聚合回喂目标冲突）。
 - **检查器自身成本有界（替代规则间短路）**：全量评估不对攻击者可控的入参做无界扫描。
   - 所有 `*_PATTERN` 类检查器对**单个参数值只扫描前 64KB**（常量 `MAX_SCANNED_BYTES_PER_ARG = 64 * 1024`，与 ExecuteTool 既有 `MAX_DIAG_READ_BYTES` 对齐），超出部分不参与匹配。
+    **盲区可观测**：因截断导致尾部未扫描时，检查器输出一条 INFO 观测日志（`入参体积超过扫描上限，尾部未参与敏感词扫描`，带参数名与长度，不带参数值）。动机：R8 阈值为 1MB，64KB~1MB 区间的大参数存在敏感词盲区，需给运维留一条可用于识别绕过尝试的线索。该日志仅为观测，不改变判定结果。
   - 每个检查器单次评估产出**每参数至多 1 条 finding**，记录命中次数而非逐次列举，从源头封顶 findings 规模。
   - 理由：真正的风险不是"多跑一次正则"的毫秒开销，而是对最大 1MB 的攻击者可控入参跑正则带来的 **CPU 放大 / ReDoS 攻击面**。R8 只是事后判定超限，并不能阻止正则真的去扫那 1MB，因此必须由检查器自身设界。
-- BLOCK 回喂 LLM 的原因**聚合全部命中的 BLOCK 违规**（见 §3），BLOCK/WARN 全部 findings 一并写入审计 detail（截断规则见 §8）。
+- **BLOCK 回喂 LLM 的原因**聚合全部命中的 BLOCK 违规（见 §3），BLOCK/WARN 全部 findings 一并写入审计 detail（截断规则见 §8）。
+- **成本档位的维护约定**：`检查器成本档` 目前由检查器实现类自带声明（Java 侧常量），不写进 YAML——首期个位数规则，人工分配成本可控。**二期若规则扩展到数十条**，再改为 YAML 显式标注 `cost_tier: LOW/MEDIUM/HIGH`，由 `RuleRegistry` 校验档位合法性，以避免依赖开发者记忆导致档位隐式退化。本期不引入该字段。
 
 ### 2.3 敏感信息脱敏（非规则，链路必经步骤）
 
@@ -132,7 +134,7 @@ R1/R3/R6/R7 明确不在运行链路内；R4/R10 由守卫层自动满足（统�
 
 - **指标**：`harness_violation_total{rule, target, mode}`（Micrometer Counter，基建已有），BLOCK 与 WARN 都计数，mode 标签区分。顺带满足 R10。
 - **审计**：BLOCK 必落 `AuditLogService.recordAsync()`，actionType=`HARNESS_VIOLATION`，detail 含规则 ID + 目标名 + 原因 + findings；detail 由 Reporter 经 `SensitiveDataRedactor` 无条件脱敏后落库（遵守 R9，只存参数名列表与截断哈希，不存参数值）。
-- **detail 体积上限（防审计队列被挤占）**：findings 数量上限 10 条，超出截断并附 `...及另外 N 条 findings 被截断`；detail 序列化后总长上限 4KB，超限时先截 findings 列表、再截哈希字段。
+- **detail 体积上限（防审计队列被挤占）**：**截断只发生在脱敏之后**——顺序固定为"构造 detail → `SensitiveDataRedactor` 脱敏 → 4KB 物理截断"，绝不先截断再脱敏（截断可能切断敏感正则的匹配窗口，使尾部敏感串漏脱敏）。findings 数量上限 10 条，超出截断并附 `...及另外 N 条 findings 被截断`；detail 序列化后总长上限 4KB，超限时先截 findings 列表、再截哈希字段（保留下来的哈希失去 findings 上下文是可接受的，因为哈希本身即为不可逆摘要，不承载可还原信息）。
   真实风险不是列溢出（`public.audit_log.detail` 为 `TEXT`，见 sql/init.sql），而是**大对象迅速占满 `recordAsync` 的有界队列 → 背压丢弃 → 同期合法审计记录丢失**；即攻击者可用一条构造调用挤掉他人的审计留痕。
 - **日志**：BLOCK 打 WARN 级、WARN 违规打 INFO 级，均用 `{}` 占位符并带租户 ID。
 
@@ -143,7 +145,7 @@ R1/R3/R6/R7 明确不在运行链路内；R4/R10 由守卫层自动满足（统�
 | `RuleRegistryTest` | common | 正常解析 YAML；文件缺失 fail-fast；未知 check 类型报错 |
 | `HarnessGuardTest` | common | PASS；**多条 BLOCK+WARN 混合时全部 findings 均被记录**；结论与 YAML 声明顺序无关（同一规则集打乱顺序，verdict 与 findings 集合完全一致）；BLOCK 类检查器异常按 fail-closed 计违规、WARN 类按 fail-open 不计违规；**单参数超 64KB 时仅前 64KB 参与匹配（尾部命中不算命中）**；**单规则多参数命中时 findings 数为参数数而非命中次数** |
 | `HarnessVerdictFeedbackTest` | common | 多个 BLOCK 违规聚合为一条文本、含全部规则 ID；**超过 3 条时截断并附"另有 N 项违规"**；渲染结果不含任何入参内容 |
-| `HarnessReporterTest` | bootstrap | detail 含全部 findings；**findings > 10 条时截断并附计数**；detail 超 4KB 时按"先截 findings、再截哈希"顺序收敛 |
+| `HarnessReporterTest` | bootstrap | detail 含全部 findings；**findings > 10 条时截断并附计数**；detail 超 4KB 时按"先截 findings、再截哈希"顺序收敛；**截断发生在脱敏之后——构造"敏感串恰好跨越 4KB 截断边界"的用例，断言落库内容不含原文** |
 | `SensitiveDataRedactorTest` | common | 正常命中脱敏；无敏感内容原样返回；**脱敏内部异常时整字段替换为 `[REDACTED]`（不返回原文）** |
 | `AggregatedToolCallbackProviderHarnessTest` | rag | BLOCK 时工具不执行且返回文本含规则 ID；WARN 时工具正常执行 |
 | `ExecuteToolHarnessTest` | agent | 白名单通过后被 harness 拦截；SKILL.md 无 harness 声明只 WARN；**路径结构不符（层级不足 / 越出 skillBase）时 targetName=`unknown-skill` 且不 BLOCK** |
