@@ -60,7 +60,7 @@ String output = reader.lines().collect(Collectors.joining("\n"));               
 | 输出上限放在工具层还是守卫层 | **放在 ExecuteTool 内部**（唯一产生无界输出的工具），不建通用出参守卫 | 其余工具已有各自上限（`DatabaseQueryTool.MAX_ROWS=100`、`KnowledgeBaseTool` 的 topK）。为单一工具建通用机制属提前抽象 |
 | 脱敏实现形态 | common 新增 `SensitiveDataRedactor`，**纯静态无依赖工具类**，在出口处显式调用 | 与 `JwtSecurityValidator.maskKey()` 同类定位；不引入规则引擎、不引入配置开关（脱敏必须无条件生效，可配置=可被关闭） |
 | 脱敏词表统一 | 三套中**前两套取并集**（11 ∪ 7 = **15** 个，交集 3 个）下沉为 common 的单一共享常量 `SensitiveFields.NAMES`，`DatabaseQueryTool`、`SqlSchemaValidator`、`SensitiveDataRedactor` 三方共同引用；`JwtSecurityValidator` 的弱密钥特征**不并入** | 前两套交集仅 3 个词，任一方单独扩充都会静默漂移，正是本次要消除的隐患。JwtSecurityValidator 判定的是"密钥强度是否合格"，语义不同，并进来会让"敏感字段名表"变成语义混杂的二义表 |
-| 并集对 `SqlSchemaValidator` 的行为影响 | **接受脱敏范围变宽**（新增 email/phone/mobile/salt/contact_*/refresh_token 等列名也显示为 `[脱敏列]`） | 并集是各旧集合的**超集**，脱敏只变严不变松，既有 `SqlSchemaValidatorTest.sensitiveColumn_appearsAsMasked_notRaw`（用 `passwd`）必然保持绿。代价：LLM 收到「缺失列：[脱敏列]」时看不到列名，自我修正 SQL 的提示变弱（`buildErrorText` 只对表给近似候选，列无候选）。若实测修正率下降，正确做法是给列也加候选提示，而不是回退词表 |
+| 并集对 `SqlSchemaValidator` 的行为影响 | **接受脱敏范围变宽**（新增 email/phone/mobile/salt/contact_*/refresh_token 等列名也显示为 `[脱敏列]`） | 并集是各旧集合的**超集**，脱敏只变严不变松，既有 `SqlSchemaValidatorTest.sensitiveColumn_appearsAsMasked_notRaw`（用 `passwd`）必然保持绿。**实现后实测修正：原先预估的代价不成立**，见下方 §5.1 |
 | 值特征规则 | 补 `sk-[A-Za-z0-9]{8,}`、`Bearer\s+[A-Za-z0-9\-._~+/]{8,}`、`(?i)password\s*=\s*\S+` 三类 | 覆盖命令行参数与 Header 形态，键名规则覆盖不到 `--token sk-xxx` 这类无键名场景。Bearer 用显式字符类而非 `\S+`，避免吞掉尾随标点/空格边界歧义 |
 | 脱敏失败时的行为 | **整个字段替换为 `[REDACTED]`**（fail-closed），不落原文 | 与"脱敏是安全边界"的定位一致；与 harness spec §2.3 的结论一致，此处独立成立无需依赖该 spec |
 | 先脱敏还是先截断 | **先脱敏后截断** | `ToolCallRecorder` 现状先 `substring(0,50)`，敏感串跨越截断边界会漏脱敏；顺序固定为"脱敏 → 截断" |
@@ -148,6 +148,16 @@ R1 原文（iron-rules.md:5-6）：「依赖方向必须为：common → tenant/
 
 结论：任何照抄 R1 文本的 ArchUnit 断言都会当场全红。第 4 项的做法是——**以真实 pom 为准重写 R1 为"分层白名单 + 无环"**，并在 iron-rules.md 记录这次纠正；具体落点见 plan，本文不展开。
 
+### 5.1 实现后实测：并集脱敏不影响 LLM 自我修正（推翻 §3 的预估代价）
+
+写这份 spec 时预估「LLM 收到`缺失列：[脱敏列]`后看不到列名，自我修正提示变弱」。实现后回查调用链，该预估不成立：
+
+1. `buildErrorText` 的 `mask()` 只作用于 `missingTables` / `missingColumns`（SqlSchemaValidator.java:317、328），即**LLM 自己写错、库里根本不存在的名字**。真实列名走不到这个遮罩分支——它若存在就不会进 missing 列表。
+2. 因此并集变宽遮蔽的仍是"LLM 凭空编造的名字"，与旧 7 词集合语义一致，只是覆盖面变宽；LLM 本就无法从"不存在的名字"获得修正信息。
+3. 真正给修正提示的是 `可用表`（全量未过滤）与 `近似候选`（表名编辑距离前 3），二者均不经 `mask()`。
+
+同时暴露两个**既有问题**（非本次改动引入，本次不修，见 §6）：LLM 全程无列名清单可依据，且结果表头会把敏感列名原样回吐。
+
 ## 6. 遗留（本次不做，需显式跟踪）
 
 | 项 | 说明 | 触发时机 |
@@ -156,3 +166,7 @@ R1 原文（iron-rules.md:5-6）：「依赖方向必须为：common → tenant/
 | 存量 `args_json` 明文 | 历史审批单入参未脱敏 | 有合规要求时另案 |
 | 工具异常被降级为字符串返回 | `invokeTool()` catch-all 返回 `"工具调用失败："`，无指标无告警 | 待有告警需求时 |
 | harness 规则引擎 | 见 `2026-10-24-agent-harness-runtime-design.md`（已标延后） | 出现第 4 条真有拦截价值的运行期规则时 |
+| **NL2SQL 无列名可依据** | LLM 全程拿不到列名清单：全仓无 NL2SQL prompt 组装器（system prompt 仅通用约束 `AgentConfig.java:96-120`），工具描述只举 2 个表名（`DatabaseQueryTool.java:133`）；`describeTable()`（:281）无 `@Tool`、无调用方，LLM 无法触发。`SqlSchemaValidator` 错误文本只给「可用表 + 表的近似候选」，**无「可用列」**，与 `2026-09-14-nl2sql-tool-hardening-design.md:104` 要求不一致。后果是列名写错基本靠撞 | 出现真实"SQL 反复失败"观测时；正解是补可用列提示（并让 `describeTable` 成为可调用工具），而非回退词表 |
+| **敏感列名随结果表头回吐** | `formatResult()` 直接 `String.join(" | ", rows.get(0).keySet())`（`DatabaseQueryTool.java:659`），值被 `maskSensitive()` 遮成 `***`，但**列名本身原样进入 LLM 上下文**。等于向模型确认"该表存在名为 password 的列" | 属既有行为、本次未改动；若要收口需连同表头一并遮名，注意会削弱 LLM 对结果集的理解，需单独评估 |
+| **PG 原始报错未脱敏回灌** | `DatabaseQueryTool.java:214` 兜底分支 `"查询失败：" + e.getMessage()` 把数据库原始异常直接返回，绕过 `SqlSchemaValidator.mask()`；PG 报错常含 schema/列名甚至 SQL 片段 | 同上，既有行为。收口方式是在该分支套一层标识符遮蔽，需先确认不吞掉 LLM 修正所需的错误信息 |
+
