@@ -1232,7 +1232,41 @@ public ToolCallbackProvider toolCallbackProvider(
 2. 在方法上添加 `@Tool(name = "...", description = "...")` 注解
 3. Spring AI 自动发现并注册
 
-## 性能优化要点
+### 🛡️ Agent 运行期稳健性（Robustness）
+
+> 围绕工具输出链路与敏感信息出口的一次加固，详见 `docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md`。
+
+**1. 子进程输出边跑边读（消灭假超时）**
+
+`ExecuteTool` 原实现在超时前先 `waitFor(60s)`，进程退出后才读 stdout/stderr。脚本输出一旦超过管道缓冲就会阻塞写端，表现为「莫名超时 + 零诊断信息」，Agent 无法自我修正，运维无法定位。
+
+重构后由守护线程 `OutputCapture` 边跑边读，进程侧永不阻塞：
+- 保留输出**前 32KB**（超过部分丢弃，避免全文进入 LLM 上下文）；
+- 超时返回「超时提示 + 已捕获的输出片段」，仍保留诊断信息；
+- 实测同一大输出场景：改造前约 60s 假超时 → 改造后约 `0.94s` 返回截断头部；真超时分支约 `60.19s` 返回并携带已捕获输出。
+
+**2. 敏感信息统一脱敏**
+
+- 敏感字段词表收敛为共享常量 `SensitiveFields.NAMES`（15 词，由原 `DatabaseQueryTool` / `SqlSchemaValidator` 两套取并集下沉），`DatabaseQueryTool`、`SqlSchemaValidator`、`SensitiveDataRedactor` 三方共同引用，杜绝漂移。
+- 新增纯静态脱敏器 `SensitiveDataRedactor`（无配置开关，脱敏必须无条件生效），支持键名规则 + 值特征规则（`sk-`、`Bearer xxx`、`password=` 等），fail-closed（脱敏失败整字段置 `[REDACTED]`）。脱敏顺序固定「先脱敏、后截断」，避免敏感串跨截断边界漏脱敏。
+- **落库出口**：审批单 `args_json` 落库前缀 `redact()`，只遮 value、保留 key 名与结构——审批人仍能判断「这次调用带了 password 参数」，详见 `ToolApprovalService.toJson()`。
+- **日志出口**：`ToolCallRecorder.recordStart()` 先脱敏再截断，避免含令牌的入参摘要写入 INFO 日志。
+- **查询结果**：`database_query` 命中敏感列的值遮成 `***`。
+- 实测结论：审批中心列表省略号 + `title` 悬浮全文、详情弹窗全文，命令意图（`curl`、域名）、非敏感字段正常保留，`ToolApprovalServiceTest` 已锁定判断依据。
+
+**3. 审批门启用护栏**
+
+`agent.approval` 同步轮询实现会阻塞调用线程，Agent 线程池有效并发=4，4 个并发待审批即阻塞后续请求。`application.yml` 审批段已加「启用前必读」警示，正式开启 `AGENT_APPROVAL_ENABLED=true` 前需先完成审批门异步化改造（见 spec §6）。
+
+**4. 本地提交门禁（替代外部 CI）**
+
+无外部 CI 时由本地门禁兜底质量：
+- `scripts/verify.sh`：窄范围编译 + 受影响模块测试 + 模块依赖校验，`--full` 全量；`pre-push` hook 在执行推送时自动触发。
+- `scripts/check-module-deps.sh`：机器校验 R1（模块依赖无环 + 分层白名单）。
+- 启用方式：`git config core.hooksPath .githooks`。
+- 配套 `.gitattributes` 锁定 shell 脚本为 LF（Windows `core.autocrlf` 防 `bad interpreter`）。
+
+
 
 ### Token成本优化
 1. **语义切分**减少冗余块，提升Token利用率
