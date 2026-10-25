@@ -139,6 +139,21 @@
 - **权限与租户**：三接口均 `@PreAuthorize(hasAnyRole('ADMIN','USER'))`（viewer 只读不可评），租户经 `TenantContext`（JWT 过滤器解析，不读 `X-Tenant-Id`），`dataset`/`regression` 0 样本返回 `R.fail(200,"无匹配样本")`（data=null 语义）
 - **实现路径**：Superpowers 工作流（spec `2026-09-27-answer-quality-loop-design.md` v5.15 + plan），代码见 `company-rag-rag/.../eval/answer/`（`AnswerEvaluationService` 的 `dataset/regression/history`、`EvalRegressionReportEntity/Mapper`），页面入口见 `eval.html`「回归闭环」卡片
 
+### 🧩 通用工作流底座（company-rag-workflow）
+
+> 基于 Spring AI `CompiledGraph` 的流程编排底座，支撑「文档发布审批」等业务流。详见 spec `2026-10-19-workflow-infra-design.md`。
+
+- **能力**：按 `(graphId, tenantId)` 缓存已编译图与 checkpoint 持久化器；启动流程、在人工门挂起、审批决策后自动 resume、超时对账收敛。
+- **多租户安全**：`TenantAwareDataSource` 在取连接时按租户设 `search_path` + `app.tenant_id`（与 `TenantSchemaInterceptor` 同构，空租户 fail-fast）；`TenantAwarePostgresSaver` 仅覆写连接注入，checkpoint 表按租户去重创建（容忍已存在/无属主权限）。
+- **checkpoint 两张表**（工作流基础设施专用）：
+  - `workflow_instance`：流程实例（id / graph_id / status：RUNNING·INTERRUPTED·COMPLETED·FAILED·EXPIRED / current_node / thread_id 等）
+  - `workflow_approval_task`：审批单（instance_id / node_id / approver_role / status：PENDING·APPROVED·REJECTED·EXPIRED / payload_json / decision_reason / document_id 等）
+- **对账收敛**：`WorkflowReconcileJob`（每小时）把超时（`publish.approval.timeout-hours`，默认 24h）的 PENDING 单连同实例置 EXPIRED；带 `document_id` 时经 common 事件 `ApprovalExpiredEvent` 解耦（workflow 模块不依赖 document，满足 R1）。
+- **API**（`/api/workflow`、`/api/approvals`）：
+  - `POST /api/workflow/{graphId}/start`、`GET /api/workflow/{instanceId}`、`GET /api/approvals?role=` 待办列表、`POST /api/approvals/{id}/approve|reject`、`POST /api/approvals/{id}/resume-retry`、`GET /api/approvals/history`
+- **与 Agent 工具审批门的区别（两套独立机制，刻意不合并）**：工具审批走 `tool_approval_request` 表 +「工具审批」Tab（Agent 高危工具执行前人工门，`AgentTool.requiresApproval()`）；通用工作流走 workflow 两表 +「发布审批」Tab（围绕 `rag_document.publish_status` 状态机）。均按 `X-Tenant-Id` 隔离，页面在 `approval-center.html` 分 Tab。
+- **实现路径**：Superpowers 工作流，代码见 `company-rag-workflow/.../`（`engine/`：`WorkflowGraphRegistry`·`TenantAwareDataSource`·`TenantAwarePostgresSaver`·`WorkflowStateSerializer`；`service/`：`WorkflowInstanceService`·`WorkflowApprovalService`；`job/WorkflowReconcileJob`）。
+
 ### 🛂 工具审批门（Agent 高危工具人工确认）
 - **能力**：Agent 强制调用某些高危工具前，落一条 PENDING 审批单并同步阻塞等待，人工 approve 才继续执行、deny 则返回拒绝文案给 LLM
 - **判定规则**：总开关关闭时全部工具直接执行（向后兼容、主链路零变化）；开启后 = **高危兜底集** 或 工具自身的 `requiresApproval()`
@@ -388,6 +403,14 @@ docker exec docker-pgvector-1 psql -U postgres -d company_rag -c \
 ```
 
 > 说明：`<POSTGRES_PASSWORD>` 为 `.env` 中的 `POSTGRES_PASSWORD`。若在宿主机装有 psql，亦可用 `psql -U postgres -d company_rag -f sql/migrations/V4__rag_etl_pipeline.sql` 直接执行；确认无误后可删除容器内备份 `docker exec docker-pgvector-1 rm -f /tmp/company_rag_backup.dump`。
+
+#### 5.0.2 手动执行 V5 / V6 迁移（文档发布审批接入工作流）
+
+> 与 V4 相同，V5/V6 之后 Flyway 均已禁用，需手动执行（或用数据库迁移 runner）。
+
+- **V5 `document_publish_approval.sql`**：为每个租户 schema 的 `rag_document` 增加 `publish_status` 列（六态：NONE / PENDING_APPROVAL / PUBLISHING / PUBLISHED / REJECTED / EXPIRED，默认 NONE），承载文档发布审批状态机；与既有 `status`（ETL 进度）语义解耦，用 `ADD COLUMN IF NOT EXISTS` 保持幂等。
+- **V6 `document_approval_readability.sql`**：为每个租户 schema 兜底创建工作流两表 `workflow_instance` / `workflow_approval_task`（含 checkpoint 相关表），为审批单补 `decision_reason` / `document_id` 列，创建「同一文档只允许一张待审批单」的部分唯一索引，配置 RLS 与授权，并把「已向量化但仍 NONE」的历史数据回填为 PUBLISHED。
+- **自动生效 vs 需 DBA 兜底**：应用启动 runner（`SchemaMigrationConfig.migrateWorkflowTables` / `migratePublishStatusBackfill`）会自动建这两块结构；但生产以非属主 `company_rag_app` 启动时 DDL 会因 `must be owner` 被降级为告警而不落地，**因此生产环境必须由 DBA 以 superuser 手动执行 `sql/migrations/V5__document_publish_approval.sql` 与 `V6__document_approval_readability.sql`**。
 
 ---
 
@@ -880,6 +903,17 @@ X-Tenant-Id: 1
 file: @document.pdf
 ```
 
+> **发布审批链路（接入通用工作流底座，`publish.approval.enabled` 控制，默认免审）**
+>
+> 上传后管道前置段（解析→切分→入库）与发布态解耦：`rag_document.status` 描述 ETL 进度（-1/0/1/2），`rag_document.publish_status` 描述"是否对检索可见"（六态，唯一权威源，见 sql/init.sql）。
+>
+> - **免审模式**（默认 `enabled=false`）：管道跑完直接异步向量化并 `markPublished` 上架，全自动。
+> - **审批模式**（`enabled=true`）：前置段后置 `PENDING_APPROVAL`，发 `DocumentChunkReadyEvent` 由 `DocPublishApprovalTrigger` 自动送审 → 工作流 `doc-publish-approval` 图在人工门 `approvalGate` 挂起（落 checkpoint + PENDING 审批单）→ 审批人在审批中心「发布审批」Tab 决策：通过 → `DocPublishApplyResultNode` 置 `PUBLISHING` 并投递后置异步向量化；拒绝 → `REJECTED`；超时 → `WorkflowReconcileJob` 三表联动置 `EXPIRED`。
+> - 运行期切换 `publish.approval.enabled` 只影响新上传，在途任务按提交时的路径跑完。
+> - 手动补送/查询入口：`POST /api/document/{id}/publish-approval`。
+>
+> 详见上节「🧩 通用工作流底座」。
+
 ### 会话管理
 ```bash
 # 创建会话
@@ -1301,6 +1335,7 @@ company-rag/
 │   ├── tool/                  # 数据库查询/代码检索/API文档/执行工具
 │   ├── approve/               # 工具审批门(审批单/服务/超时收敛器)
 │   └── service/               # Agent编排服务
+├── company-rag-workflow/      # 通用工作流底座(CompiledGraph引擎/checkpoint/审批)
 ├── company-rag-web/           # Web层(Controller + 前端页面)
 ├── company-rag-bootstrap/     # 启动模块(配置/入口)
 ├── sql/                       # 数据库初始化脚本
