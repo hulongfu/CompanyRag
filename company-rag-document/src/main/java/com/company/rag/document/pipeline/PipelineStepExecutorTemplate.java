@@ -246,7 +246,8 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         s.setTenantId(task.getTenantId());
         s.setStep(step);
         s.setStatus(status.name());
-        s.setRetryCount(0);
+        // 注意：不得在这里清零 retry_count —— 该列由发布态自愈收敛器承载「生效失败自动重投上限」，
+        // 每步推进都清零会让上限永远达不到，坏文档无限重试打外部 Embedding API。
         s.setUpdateTime(LocalDateTime.now());
         // 按主键精确更新（避免整表/其他行误更）
         stateMapper.updateById(s);

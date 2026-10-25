@@ -790,6 +790,42 @@ docker run -d \
 - 使用 `--break-system-packages` 绕过 PEP 668
 - 使用清华镜像源加速下载
 
+#### 6. 文档审批通过后一直停在「处理中 / 生效中」
+
+**现象：** 文档审批已通过，但文档状态长时间停在「处理中」、发布状态长时间停在 `PUBLISHING`（生效中）。
+`document_pipeline_state` 中该文档为 `status=FAILED, error_step=VECTORIZE`，日志报：
+
+```
+NonTransientAiException: 400 - {"code":20015,"message":"The parameter is invalid. Please check again.","data":null}
+```
+
+**根因：** 硅基流动免费 Embedding 模型（`BAAI/bge-large-zh-v1.5`）服务端**间歇性**对合法输入返回
+`400/20015`，实测约 4~5% 概率。**与并发无关，也与 chunk 长度无关**——单线程 1 QPS 下失败率与 20 QPS 相同，
+失败 chunk 单独重试即成功。致命点在于 Spring AI 把所有 4xx 包成 `NonTransientAiException`（判定不可重试），
+整步直接失败 → `markPublished` 不执行 → 发布态永久停在 `PUBLISHING`。
+
+单文档必然卡死：单 chunk 成功率约 96%，整篇全过概率约 `0.96^N`（509 个 chunk 时约 10⁻⁹），
+因此整步重试（`vectorize-max-attempts`）无效，重试必须下沉到 **chunk 粒度**。
+
+**已有防护（无需人工干预）：**
+- `VectorizeStep` 对单个 chunk 最多重试 4 次、线性退避，仅按错误特征（`20015` / `parameter is invalid`）判定可重试，
+  鉴权、维度等真实错误立即抛出
+- `DocumentPublishingSelfHealer` 周期性扫描 `FAILED + error_step=VECTORIZE + publish_status=PUBLISHING`
+  的文档并自动重投后置段，受冷却期与 `retry_count` 上限（默认 3 次）保护，超限后留人工
+- 日志出现 `Embedding 瞬时失败，准备重试` 属**正常自愈痕迹**，不是故障；实测 96% 以上在第 1 次重试即恢复
+
+**手工补跑（自愈额度耗尽时）：**
+
+```bash
+# 先登录取 token，再按文档所属租户补跑（会清零 retry_count）
+curl -X POST "http://localhost:8081/api/document/{taskId}/retry-step" \
+  -H "Authorization: Bearer <token>" \
+  -H "X-Tenant-Id: <tenantId>"
+```
+
+**注意：** 若后续更换为付费 Embedding 服务或出现真实限流（HTTP 429、`rate limit`、超时），
+需扩展 `VectorizeStep.isTransientEmbeddingError` 的可重试判定，否则会退化为同样的卡死现象。
+
 ### 清理和重置
 
 ```bash

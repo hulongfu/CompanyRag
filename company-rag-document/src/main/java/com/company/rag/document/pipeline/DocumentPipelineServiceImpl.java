@@ -145,6 +145,8 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
             state.setErrorStep(null);
             state.setErrorMsg(null);
             state.setStatus(PipelineStatus.VECTORIZING.name());
+            // 人工补跑视为重新给一轮自愈额度；同时状态已离开 FAILED，自愈收敛器的 CAS 自然让路
+            state.setRetryCount(0);
             state.setUpdateTime(LocalDateTime.now());
             stateMapper.updateById(state);
             submitVectorize(taskId, tenantId);

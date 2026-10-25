@@ -329,6 +329,17 @@ document:
       vectorize-max-attempts: 3
     # 崩溃补偿并发上限
     compensate-concurrency: 2
+    # 发布态自愈收敛器：周期扫描「生效失败」（FAILED+VECTORIZE+PUBLISHING）并自动重投后置段，
+    # 修复审批通过后外部 Embedding 调用失败导致发布态永久停在 PUBLISHING（生效中）的问题
+    self-healing:
+      # 总开关：false=回到仅人工 retryStep 的旧行为
+      enabled: ${PUBLISHING_SELF_HEALING_ENABLED:true}
+      # 扫描周期（分钟）
+      scan-interval-minutes: ${PUBLISHING_SELF_HEALING_SCAN_MINUTES:5}
+      # 终态冷却（分钟）：FAILED 停留超过该时长才自动重投，避开人工补跑竞争窗口
+      stale-threshold-minutes: ${PUBLISHING_SELF_HEALING_STALE_MINUTES:5}
+      # 自动重投上限（由 retry_count 承载）：超限永久留人工处理，防坏文档打爆外部 API
+      max-retries: ${PUBLISHING_SELF_HEALING_MAX_RETRIES:3}
     # 上传文件临时落盘目录
     file-temp-dir: ${UPLOAD_TEMP_DIR:./data/uploads}
 
