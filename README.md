@@ -83,6 +83,11 @@
 - **代码检索**：在项目源码中搜索代码片段
 - **API文档生成**：动态扫描Spring端点生成文档
 
+### 🌐 MCP 服务器状态（管理员专属）
+- **页面**：`http://localhost:8080/mcp-status`（首页顶栏 🌐 按钮），表格展示每个 MCP 客户端的 `clientId`、连接状态、工具数、已注册工具名列表、最近一次探活结果。
+- **接口**：`GET /api/mcp/status`（`@PreAuthorize(hasRole('ADMIN'))`），数据来自 `McpClientRegistry.statusSnapshots()` 内存快照。
+- **用途与判读**：Agent 报「找不到某个 MCP 工具」时，先看这里对应 `clientId` 是否「已连接」以及工具数是否为 0。配置了 MCP server 但进程未启动时，这里显示未连接，同时日志会周期性打印 `MCP Client [xxx] 获取工具列表失败/初始化失败`——**该报错只影响对应 MCP 工具，与文档发布、评估等链路无关**，把对应 server 起起来即可。
+
 ### 📊 可观测性
 - Prometheus 指标埋点：请求数/延迟/召回率/Token消耗
 - Grafana 可视化面板
@@ -98,7 +103,16 @@
 - 多轮对话会话管理（`rag_session_meta` 会话元信息 + `rag_session` 对话明细，父子结构）
 - 会话列表查询（分页 + 关键词/标签搜索）、详情查看、创建 / 删除 / 更新
 - 混合保存策略：首次实时落库，后续异步批量更新；多租户 RLS 行级安全
+- **回答反馈（👍 / 👎）**：首页每条助手回答下方有一对反馈按钮，点击调 `POST /api/chat/feedback`（参数 `sessionId` / `sessionRowId` / `feedback`），写入 `rag_session.feedback`（1=赞、-1=踩、0=无）。**同一按钮再点一次即取消**（置 0）。这是「答案质量闭环」唯一的样本来源，不打反馈则回归抽不到样本，详见下文评估页使用说明。
 - 实现路径：Superpowers 工作流（设计稿 + 实现计划 + 代码），REST API 见 `/api/session`
+
+### 📄 文档管理页（`/documents`）
+- **入口**：该页**没有首页顶栏按钮**，需直达 URL 或从审批中心页的「文档管理」跳转进入。首页侧栏另有轻量文档列表（用于选库对话），功能不及本页完整。
+- **列表**：分页展示本租户文档，同时呈现两个互不替代的状态——ETL 处理进度（`status`：处理中 / 已完成）与发布状态（`publish_status`：NONE / PENDING_APPROVAL / PUBLISHING / PUBLISHED / REJECTED / EXPIRED）。上传解析进度看前者，能否被检索命中看后者。
+- **送审发布**：`POST /api/document/{id}/publish-approval`，仅当当前 `publish_status` 允许送审时按钮才出现（前端按状态判定）。审批模式（`publish.approval.enabled=true`）下进入「发布审批」流程；免审模式下走全流程直接生效。
+- **下架**：仅 admin 且文档为 `PUBLISHED` 时可见，`POST /api/document/{id}/unpublish?reason=...`。
+- **删除**：`DELETE /api/document/{id}`。
+- **失败补跑**：页面无按钮，用接口 `POST /api/document/{taskId}/retry-step`（admin/user）。卡在「处理中 / 生效中」的排查见「常见问题排查 → 6」。
 
 ### 👤 用户管理（管理员专属）
 - **多租户关联**：用户可以关联多个租户（通过 `sys_user_tenant_rel` 表多对多关联）
@@ -122,7 +136,10 @@
 - **三维评估**：relevancy（相关性）/ correctness（正确性）/ faithfulness（忠实度）三个维度独立判定，合成综合 pass（三维全过）与平均 score（0~1）
 - **判定算法**：中文免分词的**字符二元组覆盖**度量（与 LLM 解耦的可观测规则式启发式）——relevancy 看回答命中查询的比例，faithfulness 看回答命中检索正文的比例（阈值 0.15 + `citations=` 来源门槛，防「答非所问仍判忠实」）
 - **双写存储**：Redis 即时缓冲层（租户键前缀 + 24h TTL）+ 每租户 Schema 的 `answer_eval_result` 表落库（RLS 租户隔离，含 `idx_answer_eval_tenant_time` 索引）
-- **两种触发**：手动评估（评估页/接口，source=manual）；在线自动评估（对话后异步，source=online，`rag.eval.enabled=true` 开启，默认关闭）
+- **两种触发**：手动评估（评估页/接口，source=manual）；在线自动评估（对话后异步，source=online）
+- **两个开关别混淆**（缺一即整块功能不可用）：
+  - `rag.eval.enabled`（默认 **true**）：评估能力**装配总开关**。`EvalController` 上是 `@ConditionalOnProperty(name="rag.eval.enabled", havingValue="true")`，置 false 则 `/api/eval/**` 全部 404、评估页所有请求报错；同时 `rule-version` 变非必填（否则启动即 `IllegalStateException`）。
+  - `rag.eval.online-enabled`（默认 **false**，环境变量 `RAG_EVAL_ONLINE_ENABLED`）：只管**对话后在线自动抽样评估**是否触发，与端点装配无关。想让每轮对话自动产生 `source=online` 记录需显式打开（`application-dev.yml` 已开）。
 - **落库铁律**：跨线程落库强制校验 `AnswerCase.tenantId` 非空，杜绝异步线程 ThreadLocal 丢失租户导致 `tenant_id=0` 永久不可见
 - **实现路径**：Superpowers 工作流，代码见 `company-rag-rag/.../eval/answer/`，评估页见 `eval.html`
 
@@ -136,8 +153,53 @@
 - **历史查询** `GET /api/eval/history`：手写 `LIMIT/OFFSET` + 独立 count 分页（`page<=0→1`、`pageSize<=0→50`、超 `historyPageMax` 收敛 200），返回 `{records, total, size, current}`
 - **表**：每租户 Schema 的 `eval_regression_report`（HNSW 无关，RLS 租户隔离 + `idx_..._eval_rep_tenant_time` 索引），迁移由 `SchemaMigrationConfig` 第 6 份 runner `migrateEvalRegressionReportTable` 对所有存量租户 Schema 执行
 - **配置**（`rag.eval.*`，见 `EvalProperties`）：`dataset-limit-default=50`/`dataset-limit-max=200`/`history-page-max=200`/`regression-lock-timeout-ms=30000`/`rule-version`（`enabled=true` 时必填）
-- **权限与租户**：三接口均 `@PreAuthorize(hasAnyRole('ADMIN','USER'))`（viewer 只读不可评），租户经 `TenantContext`（JWT 过滤器解析，不读 `X-Tenant-Id`），`dataset`/`regression` 0 样本返回 `R.fail(200,"无匹配样本")`（data=null 语义）
+- **权限与租户**：写侧三接口 `run` / `dataset` / `regression` 与 `history` 为 `@PreAuthorize(hasAnyRole('ADMIN','USER'))`；读侧 `result` / `results` / `stats` 仅 `isAuthenticated()`（viewer 可看结果与统计，不能手动评估与跑回归）。`run` 的租户取 `X-Tenant-Id` 请求头（缺失直接报错），`dataset` / `regression` / `history` 走 `TenantContext`（JWT 过滤器解析，**不读** `X-Tenant-Id`），`dataset`/`regression` 0 样本返回 `R.fail(200,"无匹配样本")`（data=null 语义）
 - **实现路径**：Superpowers 工作流（spec `2026-09-27-answer-quality-loop-design.md` v5.15 + plan），代码见 `company-rag-rag/.../eval/answer/`（`AnswerEvaluationService` 的 `dataset/regression/history`、`EvalRegressionReportEntity/Mapper`），页面入口见 `eval.html`「回归闭环」卡片
+
+##### 📖 评估页使用说明（操作步骤）
+
+> 入口：登录后首页右上角「📊 评估」按钮，或直达 `http://localhost:8080/eval`。页面上半部分是「手动评估 + 评估结果」，下半部分是「🔄 回归闭环」卡片（viewer 角色看不到该卡片）。所有数据均按**当前租户**隔离，切换租户后需刷新页面。
+
+**A. 手动评估一条回答**
+
+1. 在「从会话带入」下拉里选一条历史会话，问题 / 回答 / 上下文会自动填入（取该会话**最后一条**助手回答；旧版本遗留的裸 32 位 hex / UUID 脏上下文会被自动置空，不会污染评估）。也可不选会话、直接手工粘贴三段文本。
+2. `query` 与 `answer` 为必填，`context` 可留空——但留空时**忠实度（faithfulness）无检索正文可比**，结果会明显偏低甚至判不通过，属预期而非缺陷；要评估忠实度请把当时的检索上下文一并贴上。
+3. 点「提交评估」→ 弹窗/列表出现该条记录（`source=手动`），同时写入 Redis 缓冲与 `answer_eval_result` 表。
+4. 想看某条为什么没过：点该行「详情」，可对照三维分与当时的 query / answer / context 原文。
+
+**B. 看评估结果与统计**
+
+- 顶部四个卡片（评估总数 / 通过率 / 平均分 / 平均相关性）是**全量统计**，不随下方筛选变化。
+- 「评估结果」筛选区：`来源` 为前端二次过滤；`开始/结束时间` 也在前端比对；点「查询」重新拉取，「刷新」重载统计 + 列表。
+- ⚠️ 已知边界：列表固定拉最近 **200** 条再在前端过滤，超出 200 条的历史记录不在筛选范围内。要查更早数据或做全量统计，直接用接口 `GET /api/eval/results?from=2026-09-01T00:00:00&to=2026-09-30T23:59:59&limit=200`（后端支持 `from/to`，可翻页式缩小时间窗）。
+
+**C. 回归闭环（重点：改完评估规则后验证质量有没有退化）**
+
+按顺序做，缺一步都会得到空结果：
+
+1. **先攒人工标签**：回首页对话，在助手回答气泡下方点 👍 / 👎（写入 `rag_session.feedback`，1=赞、-1=踩、再点一次取消=0）。这是唯一的样本来源，**没有打过分的评价，回归时一条都抽不到**。
+2. **让样本有评估记录**：抽数据集要求该会话**已经存在评估结果**。所以要么打开 `rag.eval.online-enabled=true` 让对话自动生成在线评估，要么回到 A 步把这条会话手动评估一遍。
+3. 在「回归闭环」卡片选**时间范围**（必填，不选会提示「请选择时间范围」；后端 `from/to` 缺省会 400）与**样本数**（1~200，默认 50）。
+4. 点「抽取数据集」→ 核对表格：`人工标签` 是你打的赞/踩，`落库通过`/`落库分` 是**当时**的评估结论。条数为 0 说明第 1、2 步没做到，或时间窗太窄。
+5. 点「回归重跑」→ 用**当前**规则对同一批样本重算（不写 Redis、不落 `answer_eval_result`，不污染主链路），落一份快照并自动刷新历史。提示「无匹配样本，未落快照」= 没抽到样本。
+6. 看回归报告：
+   - `准确率 accuracy` = 判定与人工标签一致的比例，**改规则前后主要盯这个**。
+   - `混淆矩阵 TP/TN/FP/FN`：以「人工 👍 = 正类」为基准。TP=人赞且系统判过；TN=人踩且系统判不过；**FP=人踩但系统判过（放水）**；**FN=人赞但系统判不过（过严）**。四格之和 = 样本数。
+   - `精确率/召回率/F1` 针对正类（好回答）；`负类召回 negativeRecall` 看「踩的回答有多少真被抓出来」；`落库一致率 persistedPassAgree` 是重跑结论与当时落库结论的一致比例，**换规则版本后它下降是正常现象**（说明新规则确实改了判定）。
+   - `指纹 datasetFingerprint` 由样本 `sessionRowId` 排序拼接取 MD5：**两次回归只有指纹相同，指标才可直接对比**；指纹变了说明样本集变了，指标差异不能归因于规则。
+   - `规则版本 ruleVersion` 来自 `rag.eval.rule-version`。改判定逻辑必须同步升版本号（v1.0→v1.1），否则历史快照会被误标成同一批规则。
+7. 点「刷新历史」分页回看历次快照（默认每页 20 条，上限 200），对比不同 `规则` 列的准确率/F1 走势。
+
+**D. 常见报错对照**
+
+| 现象 | 原因与处理 |
+|------|-----------|
+| `/api/eval/**` 全 404 | `rag.eval.enabled=false`，评估端点未装配。置 true 后重启（此时 `rule-version` 也必填）。 |
+| 启动即 `IllegalStateException: rule-version 缺失` | `enabled=true` 但没配 `rag.eval.rule-version`，补一个版本号。 |
+| 手动评估提示「无权限执行该操作」 | 当前是 viewer 角色（只读）。用 admin/user 账号。 |
+| 回归提示 409 / 锁等待超时 | 同租户已有回归在跑，默认等 30s（`regression-lock-timeout-ms`）。稍后重试即可。 |
+| 回归报告分数与之前手动评估那次不一样 | 属预期：回归走 `evaluateNoCache` 且用**当前**规则重算，缓存与旧规则结论不参与。 |
+| 「抽取数据集」一直 0 条 | 该时间窗内没有「点过赞/踩 **且** 有评估记录」的会话。回到 C 的第 1、2 步。 |
 
 ### 🧩 通用工作流底座（company-rag-workflow）
 
@@ -149,10 +211,35 @@
   - `workflow_instance`：流程实例（id / graph_id / status：RUNNING·INTERRUPTED·COMPLETED·FAILED·EXPIRED / current_node / thread_id 等）
   - `workflow_approval_task`：审批单（instance_id / node_id / approver_role / status：PENDING·APPROVED·REJECTED·EXPIRED / payload_json / decision_reason / document_id 等）
 - **对账收敛**：`WorkflowReconcileJob`（每小时）把超时（`publish.approval.timeout-hours`，默认 24h）的 PENDING 单连同实例置 EXPIRED；带 `document_id` 时经 common 事件 `ApprovalExpiredEvent` 解耦（workflow 模块不依赖 document，满足 R1）。
-- **API**（`/api/workflow`、`/api/approvals`）：
-  - `POST /api/workflow/{graphId}/start`、`GET /api/workflow/{instanceId}`、`GET /api/approvals?role=` 待办列表、`POST /api/approvals/{id}/approve|reject`、`POST /api/approvals/{id}/resume-retry`、`GET /api/approvals/history`
+- **API**（`/api/workflow`、`/api/approvals`；类级 `@PreAuthorize(hasAnyRole('ADMIN','USER'))`）：
+  - `POST /api/workflow/{graphId}/start`、`GET /api/workflow/{instanceId}`
+  - `GET /api/approvals?role=`：待办列表
+  - `POST /api/approvals/{id}/approve`、`POST /api/approvals/{id}/reject?reason=`
+  - `POST /api/approvals/{id}/resume-retry?decision=`：**resume 失败重试**。`decision` 默认 `false` 是 fail-closed——宁可让审批人多点一次「通过」，也绝不因重试把拒绝翻成通过
+  - `GET /api/approvals/history`：**仅 ADMIN**（比类级更严，防 USER 看到全租户审批记录与拒绝理由）
 - **与 Agent 工具审批门的区别（两套独立机制，刻意不合并）**：工具审批走 `tool_approval_request` 表 +「工具审批」Tab（Agent 高危工具执行前人工门，`AgentTool.requiresApproval()`）；通用工作流走 workflow 两表 +「发布审批」Tab（围绕 `rag_document.publish_status` 状态机）。均按 `X-Tenant-Id` 隔离，页面在 `approval-center.html` 分 Tab。
 - **实现路径**：Superpowers 工作流，代码见 `company-rag-workflow/.../`（`engine/`：`WorkflowGraphRegistry`·`TenantAwareDataSource`·`TenantAwarePostgresSaver`·`WorkflowStateSerializer`；`service/`：`WorkflowInstanceService`·`WorkflowApprovalService`；`job/WorkflowReconcileJob`）。
+
+#### 📖 审批中心使用说明（两个 Tab）
+
+页面 `http://localhost:8080/approval-center`，首页「🛂 审批中心」按钮新窗口打开。
+
+**Tab 1「工具审批」（全部角色可见）**
+1. 前提：`AGENT_APPROVAL_ENABLED=true`，否则不会有单进来（工具直接执行）。
+2. 列表出现 PENDING 单（含工具名与参数快照）→ 点「批准」`POST /api/tool-approval/{id}/approve` 唤醒等待线程继续执行；点「拒绝」`POST .../deny`（可填 reason）则把拒绝文案回给 LLM。
+3. 没人点会怎样：同步等待上限 `AGENT_APPROVAL_TIMEOUT`（默认 300s）后自动转 DENIED；会话已断开残留的 PENDING 由后台 `ToolApprovalConverger` 收敛。
+4. 重复点不会出错：状态更新是 `WHERE id=? AND status=PENDING` 的原子条件更新，天然幂等。
+
+**Tab 2「发布审批」（仅 admin 可见）**
+1. ⚠️ **可见性坑**：该 Tab 前端条件是 `role === 'admin' || role === 'manager'`。当前账号体系只有 admin/user/viewer 三种角色（`manager` 只存在于流程定义的 `approverRole` 声明里，不是账号角色），所以**普通用户看不到这个 Tab**，审批请用 admin 账号。
+2. 前提：`PUBLISH_APPROVAL_ENABLED=true`。免审模式下文档不会进入待审批。
+3. 待办列表来自 `GET /api/approvals`；文件名靠 `/api/document/list` 按 `documentId` 补齐。
+4. 决策：
+   - 「通过」→ 流程 resume，置 `PUBLISHING` 并异步投递向量化，向量化成功后变 `PUBLISHED`（**不是点完就立刻可用**，大文档要等向量化跑完）。
+   - 「拒绝」（填理由，落 `decision_reason`）→ 文档置 `REJECTED`。
+   - 「重试 resume」→ 用于「已通过但流程没往下走」的场景（如审批时向量化投递异常）；注意 `decision` 默认 false 是 fail-closed。
+5. 超时：PENDING 超过 `publish.approval.timeout-hours`（默认 24h）由 `WorkflowReconcileJob` 每小时对账，连同流程实例置 `EXPIRED`，需重新送审。
+6. 「审批历史」需 admin，可看历次决策与拒绝理由。
 
 ### 🛂 工具审批门（Agent 高危工具人工确认）
 - **能力**：Agent 强制调用某些高危工具前，落一条 PENDING 审批单并同步阻塞等待，人工 approve 才继续执行、deny 则返回拒绝文案给 LLM
@@ -186,7 +273,7 @@ AGENT_APPROVAL_HIGH_RISK_TOOLS=execute  # 高危兜底集（逗号分隔工具�
 - **落库与评估语义**（宁缺不残）：`saveConversation` 与在线评估**只在收到 `DONE` 时触发**（controller 侧 `doOnNext`）；客户端在 `DONE` 前断开 → 不落库、不评估，避免半截答案污染会话记忆与评估统计。轨迹随最终结果落 `rag_session.context` 列，历史会话可回看执行过程，**不新增列、不改表结构**。
 - **线程模型与取消**：流式专用线程池（复用 `rag.agent.executor.*` 参数，与阻塞超时池**分离**，长期占用含审批等待也不互相饿死）；池满/熔断打开等**建流前**失败由方法体内同步抛出 → controller 转 `R.fail` 标准响应（不建半开 SSE，守统一响应惯例），不依赖 `subscribeOn`（否则池拒绝发生在订阅后才无法降级）。客户端断线：`doOnCancel` 置 `cancelled` 标志，池任务每次事件先检查、为真即终止且**不发 DONE**，`finally` 中 `recorder.clearRecords()` + `TenantContext.clear()` 防线程池串扰。
 - **熔断（建流入口手动门控）**：流式入口用 `circuitBreakerRegistry.circuitBreaker("rag-agent")` 手动 `tryAcquirePermission()`，熔断打开即抛 `CallNotPermittedException` → `R.fail`；建流成功立即 `onSuccess` 归还许可（不等流结束，防 HALF_OPEN 探测名额被长流占满）。统计口径为「建流阶段成败率」，**不衡量流内失败率**（流内失败已优雅降级为 `ERROR` 事件，且 `onErrorResume` 会令流以 `onComplete` 正常终止，挂回调记账会被静默记成成功），流内失败走独立计数器 `rag.agent.stream.error`。
-- **配置**（`rag.agent.stream.*`，基段 `application.yml` 显式写出）：`enabled`（默认 `false`，关闭时端点命中返回 `R.fail(503)` 而非 404）；`idle-timeout-seconds`（默认 `60`，相邻事件最大间隔，超时推 `ERROR` 并正常结束；真机 6 轮工具任务曾撞过 60s，生产建议调至 `180`）；整体上限复用 `rag.agent.executor.timeout-minutes`。
+- **配置**（`rag.agent.stream.*`，基段 `application.yml` 显式写出）：`enabled`（当前基段为 `true`；置 `false` 时端点命中返回 `R.fail(503)` 而非 404）；`idle-timeout-seconds`（当前基段为 `180`，相邻事件最大间隔，超时推 `ERROR` 并正常结束；真机 6 轮工具任务曾撞过 60s，故从 60 上调）；整体上限复用 `rag.agent.executor.timeout-minutes`。
 - **API**：`POST /api/chat/stream`（SSE，成功 `Flux<AgentStreamEvent>` → `text/event-stream`；失败返回 `R<T>` JSON；不声明 `produces`，由返回类型走 `ReactiveTypeHandler` 自动识别）。前端 `index.html` 以 `fetch` + `getReader` 接入（原生 `EventSource` 不支持 POST 与自定义 `Authorization`/`X-Tenant-Id` 头），渲染工具轨迹卡片并支持 DONE 后服务端断连不误报网络错误。
 - **实现路径**：Superpowers 工作流，spec 见 `docs/superpowers/specs/2026-10-01-agent-stream-and-trace-design.md` v1.1，代码见 `company-rag-agent/.../stream/`（`AgentStreamEvent` / `AgentStreamEventType` / `NodeOutputMapper`）、`company-rag-agent/.../executor/StreamingAgentExecutor.java`、`ChatController#postChatStream`；测试见 `NodeOutputMapperTest` / `StreamingAgentExecutorStreamTest` / `ChatControllerStreamTest`
 
@@ -260,6 +347,23 @@ GRAFANA_ADMIN_PASSWORD=your_grafana_admin_password
 # CODE_SEARCH_SRC_BASE=/path/to/your/source/code
 ```
 
+**功能开关类环境变量（都有默认值，按需覆盖）：**
+
+| 环境变量 | 配置键 | 默认 | 关掉后的表现 |
+|----------|--------|------|--------------|
+| `RAG_EVAL_ENABLED` | `rag.eval.enabled` | `true` | `/api/eval/**` 全部 404，评估页不可用（评估能力的装配总开关） |
+| `RAG_EVAL_ONLINE_ENABLED` | `rag.eval.online-enabled` | `false` | 对话后不再自动产生 `source=online` 评估记录（手动评估不受影响） |
+| `RAG_EVAL_LOCK_TIMEOUT_MS` | `rag.eval.regression-lock-timeout-ms` | `30000` | 同租户并发回归的等锁时长，超时返回 409 |
+| `RAG_EVAL_DATASET_LIMIT_MAX` | `rag.eval.dataset-limit-max` | `200` | 单次抽取/回归的样本条数上限 |
+| `RAG_EVAL_HISTORY_PAGE_MAX` | `rag.eval.history-page-max` | `200` | 回归历史每页上限 |
+| `RAG_EVAL_GATE_ENABLED` | `rag.eval.regression-gate-enabled` | `false` | 回归门控（当前为占位开关，未接入拦截逻辑） |
+| `AGENT_APPROVAL_ENABLED` | `agent.approval.enabled` | `false` | Agent 高危工具不再落审批单、直接执行 |
+| `PUBLISH_APPROVAL_ENABLED` | `publish.approval.enabled` | `false` | 文档免审全流程（上传即走完前置段 + 向量化 + 生效） |
+| `PUBLISHING_SELF_HEALING_ENABLED` | `document.pipeline.self-healing.enabled` | `true` | 关闭「生效中」卡死文档的周期自愈重投 |
+| `SERVER_PORT` | `server.port` | `8080` | 应用监听端口（改了要同步换上面所有访问地址） |
+
+> `rag.eval.rule-version` 无环境变量占位，需在配置文件里显式给值；`rag.eval.enabled=true` 时该键缺失会导致**启动失败**（`rule_version` 是快照非空列，装配期即暴露）。
+
 **重要提示**：
 - `JWT_SECRET` 未配置或使用默认值会导致应用拒绝启动（安全保护机制）
 - 数据库密码、Grafana 密码在生产环境必须使用强密码
@@ -279,11 +383,45 @@ java -jar company-rag-bootstrap/target/company-rag-bootstrap-1.0.0-SNAPSHOT.jar
 
 | 地址 | 说明 |
 |------|------|
-| http://localhost:8080 | 知识库首页（需登录） |
+| http://localhost:8080 | 知识库首页（对话主界面，需登录） |
 | http://localhost:8080/login | 登录页 |
-| http://localhost:8080/admin | 管理后台（需 admin 权限） |
+| http://localhost:8080/documents | 文档管理（列表 / 送审发布 / 下架 / 删除） |
+| http://localhost:8080/eval | 回答评估（手动评估、结果列表、回归闭环） |
+| http://localhost:8080/approval-center | 审批中心（「工具审批」+「发布审批」两个 Tab） |
+| http://localhost:8080/admin | 管理后台占位页（需 admin 权限，**当前为静态壳**，见下方说明） |
+| http://localhost:8080/audit-log.html | 审计日志查询（需 admin 权限） |
+| http://localhost:8080/mcp-status | MCP 服务器连接状态（需 admin 权限） |
 | http://localhost:9090 | Prometheus |
 | http://localhost:3000 | Grafana (admin/admin) |
+
+> 端口以 `server.port`（环境变量 `SERVER_PORT`）为准，默认 8080；若启动时改过端口，把上表端口一并替换。
+
+#### 首页导航与角色可见性
+
+首页顶栏（`index.html`）分两类按钮：
+
+**页内 Tab（切换主视图，不跳页）**
+
+| 按钮 | 可见角色 | 内容 |
+|------|----------|------|
+| 💬 对话 | 全部 | 主对话界面；「⚙️ 设置」可切聊天模式（智能自动 / 仅查文档 / Agent 模式），「📊 实时指标」看即时埋点 |
+| 🏢 租户 | 全部（创建表单与删除仅 admin） | 租户列表 / 创建 / 删除 / 详情 / 「选择」切换当前租户，接口 `/api/tenant`（无编辑入口） |
+| 👤 用户 | 仅 admin | 用户 CRUD、角色与多租户关联、按角色/租户/状态/用户名筛选，接口 `/api/user` |
+| 📤 上传文件 | admin / user（viewer 不可见） | 上传文档进 ETL 管道 |
+
+**跳转按钮**
+
+| 按钮 | 跳转 | 可见角色 | 说明 |
+|------|------|----------|------|
+| 🛂 审批中心 | `/approval-center` | 全部 | **新窗口**打开，便于边聊边关注审批 |
+| 📊 评估 | `/eval` | 全部 | viewer 进入后只能看结果与统计，不能手动评估/跑回归 |
+| 📋 日志 | `/audit-log.html` | 仅 admin | 审计日志查询 |
+| 🌐 | `/mcp-status` | 仅 admin | MCP 客户端连接状态、工具数与最近探活结果 |
+| 🚪 登出 | `/login` | 全部 | 清本地 token 并跳登录页 |
+
+> ⚠️ 按钮可见性只是前端体验层，**不是安全边界**；后端每个接口各自有 `@PreAuthorize` 与租户校验，直接输 URL 无法绕过权限。
+
+> ⚠️ **关于 `/admin`**：该页目前是**静态占位壳**——统计数字（文档数/切分块数/查询次数/租户数）为页面内硬编码，「保存配置」仅弹提示、**不请求任何后端接口**，改这里不会改变真实的向量维度 / 切分策略 / Top-K（这些以 `application.yml` 配置为准）。真正的用户与租户管理在**首页的「👤 用户」「🏢 租户」Tab**，不在 `/admin`。
 
 ### 5. 登录认证
 
@@ -312,24 +450,27 @@ java -jar company-rag-bootstrap/target/company-rag-bootstrap-1.0.0-SNAPSHOT.jar
 
 #### 5.0 首次部署说明
 
-**Flyway 会自动执行数据库初始化脚本，无需手动执行 SQL！**
+> ⚠️ **`db/migration/V*.sql` 全部不会被执行**。`application.yml` 里的 `spring.flyway.enabled: true` 也不代表 Flyway 在跑——`CompanyRagApplication` 显式 `exclude = {FlywayAutoConfiguration.class}`，自动配置被排除后该键无效。这些 V0~V4 脚本**仅作存档/DBA 手动通道**，`flyway_schema_history` 在存量环境可能根本不存在，不能用它判断初始化是否完成。
 
-首次启动应用时，Flyway 会自动按顺序执行以下迁移脚本：
-- `V1__fix_tenant_isolation_security.sql` - 多租户隔离安全修复
-- `V2__fix_database_query_tool_cross_tenant_access.sql` - DatabaseQueryTool 跨租户访问修复
-- `V3__init_platform_admin.sql` - 系统初始化（创建 admin 账号和默认租户）
+**真实的初始化分两条路径：**
+
+| 时机 | 执行者 | 负责内容 |
+|------|--------|----------|
+| PostgreSQL **容器首次启动** | `sql/init.sql`（docker-compose 挂到 `/docker-entrypoint-initdb.d/`；K8s 用 `k8s/initdb-configmap.yaml`） | `public` 层平台表（`sys_user` / `sys_tenant` / `sys_user_tenant_rel` / `audit_log` 等）、默认租户及其 Schema 与业务表，并插入种子管理员 |
+| **应用每次启动** | `SchemaMigrationConfig` 的各 `ApplicationRunner`（幂等，逐租户 Schema 执行） | 后续增量：`rag_session.feedback` 列、`answer_eval_result`、`tool_approval_request`、`document_pipeline_state`、`eval_regression_report`、`vector_store` 关 RLS、workflow 两表、`publish_status` 回填等 |
+
+**种子账号（`sql/init.sql`，BCrypt 存储）：** `admin` / `admin123`，同时默认关联租户 1。
 
 **验证初始化完成：**
 ```bash
-# 检查 Flyway 迁移历史
-psql -U postgres -d company_rag -c "SELECT version, description, state FROM flyway_schema_history ORDER BY installed_rank;"
-
 # 验证 admin 账号创建成功
 psql -U postgres -d company_rag -c "SELECT username, role FROM sys_user WHERE username='admin';"
 
-# 验证默认租户创建成功
-psql -U postgres -d company_rag -c "SELECT tenant_code, tenant_name FROM sys_tenant WHERE tenant_code='tenant_default';"
+# 验证默认租户及其 schema
+psql -U postgres -d company_rag -c "SELECT id, tenant_code, schema_name FROM sys_tenant;"
 ```
+
+> ⚠️ 租户 Schema 名**不是** `tenant_<id>` 这种可推算格式（例如实际出现过 `tenant_concurrent_test_2`）。跨租户排查前必须先 `SELECT id, schema_name FROM public.sys_tenant` 反查真实 Schema 名。
 
 **初始化脚本会创建：**
 - ✅ 平台级超级管理员账号：`admin` / 密码：`admin123`
@@ -341,7 +482,7 @@ psql -U postgres -d company_rag -c "SELECT tenant_code, tenant_name FROM sys_ten
 - ⚠️ 首次登录后请立即修改 admin 密码
 - 📋 默认租户供 admin 首次登录使用，后续可通过租户管理创建其他租户
 - 🔒 admin 账号是平台级超级管理员，关联所有创建的租户
-- 🔄 Flyway 配置见 `application.yml` 中的 `flyway.*` 配置项
+- 🚫 不要指望改 `application.yml` 里的 `flyway.*` 来触发迁移：Flyway 自动配置已被 exclude，这些键当前无任何效果
 
 ---
 
