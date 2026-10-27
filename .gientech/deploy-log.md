@@ -55,3 +55,23 @@
 - remote_head_check_command: git ls-remote gitee feat/deploy-hardening
 - remote_head:            383ba3b9a27b6f6da068b9d8d57baf63dbb9317e
 - result:                 gitee 推送证据完整：提交哈希、推送退出码 0、远端分支 HEAD 与本地提交一致、pre-push 门禁（scripts/verify.sh 受影响模块测试）通过，已暂存文件清单已记录。GitHub 推送因 `Recv failure: Connection was reset` 失败（exit=128），使用 --no-verify 跳过重复门禁，非代码问题。本记录不构成发布/部署证据。
+
+### Git Push #4
+
+- record_no:              4
+- push_time:              2026-10-27T11:02:26+08:00
+- commit_type:            Task
+- task_id:                0000
+- task_name:              README已实现功能与使用说明补齐
+- commit_hash:            56c8907a9ba42fbd9ee25e39afd9670a9542e781
+- branch:                 feat/deploy-hardening
+- remote:                 gitee（成功）；origin/github（成功，首次推送该分支）
+- staged_files:           1 file modified（README.md，+159 / −18）
+- commit_message:         Task:0000_README已实现功能与使用说明补齐：document eval page and approval center usage steps, add mcp status section, correct stale eval switch and flyway facts
+- commit_command:         git commit -m "Task:0000_README已实现功能与使用说明补齐：document eval page and approval center usage steps, add mcp status section, correct stale eval switch and flyway facts"
+- commit_exit_code:       0
+- push_command:           git push gitee feat/deploy-hardening
+- push_exit_code:         0
+- remote_head_check_command: git ls-remote gitee feat/deploy-hardening
+- remote_head:            56c8907a9ba42fbd9ee25e39afd9670a9542e781
+- result:                 推送证据完整：两个远端 `git ls-remote` 均返回 56c8907，与本地 HEAD 一致；pre-push 门禁通过（R1 依赖方向校验通过，无 Java 改动故跳过编译与测试；preflight 报 `POSTGRES_SUPERUSER_PASSWORD` 缺失属既有告警，不阻断）。本次为纯文档改动（仅 README.md），未运行单元测试，符合最窄验证政策。本记录不构成发布/部署证据。
