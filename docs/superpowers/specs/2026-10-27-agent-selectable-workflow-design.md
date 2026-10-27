@@ -1,8 +1,8 @@
 # Agent 可选工作流（DB 定义 + JSON DSL + 租户级 Agent 实例）设计
 
-- **版本**：v1.1
+- **版本**：v1.2
 - **日期**：2026-10-27
-- **状态**：DRAFT_FOR_REVIEW（v1.0 四节设计经用户逐节确认后，自审发现「租户级定义 × 全局工具注册表」冲突，用户拍板选每租户一套 ReactAgent 实例，本版据此重构 §2/§4/§5/§6/§7/§8）
+- **状态**：DRAFT_FOR_REVIEW（v1.0 四节设计经用户逐节确认后，自审发现「租户级定义 × 全局工具注册表」冲突，用户拍板选每租户一套 ReactAgent 实例，v1.1 据此重构 §2/§4/§5/§6/§7/§8；v1.2 为写实现计划做事实核查，补掉 4 处可行性偏差：条件边无承载抽象（§3.3）、end 输出无约定键（§3.2）、异常类型与 HTTP 语义写错（§6）、改造面漏 3 个测试文件（§5.5））
 - **范围**：第一期。画布编辑器、版本管理、SSE 节点进度、失败步骤重试明确推迟到第二期。
 - **关联文档**：
   - `2026-10-19-workflow-infra-design.md` —— 本设计的地基。其 §1.3 非目标列的「JSON 图定义 / 动态图（本期图由 Java 代码定义）」正是本设计要补的那一块。
@@ -121,8 +121,8 @@ web      → agent, document, rag, tenant, workflow
 |---|---|
 | `company-rag-common` | `constant/WorkflowDefinitionDdl`（DDL 单一来源）、`event/WorkflowDefinitionChangedEvent` |
 | `company-rag-agent` | `tool/TenantToolSource`（SPI）、`executor/TenantReactAgentProvider`（SPI）、`config/AgentFactory`（由现 `AgentConfig` 的 Bean 方法改造）、`config/TenantAgentCache`（有界缓存实现） |
-| `company-rag-workflow` | `dsl/` 包（DSL 模型、校验器、handler SPI、编译器、变量解析器、`HandlerContext`）、`WorkflowDefinitionService`、定义实体与 Mapper、能力无关 handler ×8、`WorkflowGraphRegistry` 新增 `hasDef()`/`invalidate()`、`resilience4j-spring-boot3` 库依赖 |
-| `company-rag-rag` | `AggregatedToolCallbackProvider` 改造为支持租户维度取工具；`TenantToolCallbackProvider` 实现；`ReactAgentToolRefresher` 改为遍历租户实例刷新 |
+| `company-rag-workflow` | `dsl/` 包（DSL 模型、校验器、handler SPI、编译器、变量解析器、`HandlerContext`）、`WorkflowDefinitionService`、定义实体与 Mapper、能力无关 handler ×8、`WorkflowGraphRegistry` 新增 `hasDef()`/`invalidate()` 与 `GraphDef.conditionalEdges()`（§3.3，向后兼容）、`WorkflowKeys.FINAL_OUTPUT`（§3.2）、`resilience4j-spring-boot3` 库依赖 |
+| `company-rag-rag` | `AggregatedToolCallbackProvider` 改造为支持租户维度取工具；`TenantToolCallbackProvider` 实现；删除 `ReactAgentToolRefresher`（反射刷新通道，§4.3） |
 | `company-rag-web` | `WorkflowTool`、`WorkflowToolSource`（实现 `TenantToolSource`）、跨模块 handler ×3、`WorkflowDefinitionController` |
 | `company-rag-bootstrap` | `SchemaMigrationConfig` 新增 `migrateWorkflowDefinitionTable()` |
 
@@ -190,7 +190,7 @@ GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_a
 
 三个刻意取舍：
 
-1. **`graph_id` 租户内唯一，且与代码注册图共享命名空间**。好处是 `WorkflowGraphRegistry` 缓存键无需改造；代价是可能与内置图撞名。Service 层创建前检查 `registry.hasDef(graphId)`，撞内置名直接 409，**不允许覆盖内置图**。
+1. **`graph_id` 租户内唯一，且与代码注册图共享命名空间**。好处是 `WorkflowGraphRegistry` 缓存键无需改造；代价是可能与内置图撞名。Service 层创建前检查 `registry.hasDef(graphId)`，撞内置名抛 `BizException(409, ...)`（HTTP 仍 200，冲突码在 `R.code`，见 §6），**不允许覆盖内置图**。
 2. **不建 version / 草稿态**（D6）。但 `spec_json` 变更后必须让编译缓存与租户 Agent 实例同时失效（§3.4、§5.5）。
 3. `description` 与 `input_schema` 决定 Agent 能否正确选中，创建/更新接口强制 `description` 非空、`input_schema` 为合法 JSON Schema。
 
@@ -221,6 +221,7 @@ GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_a
 
 - 节点输出写回 state 的键为 `<nodeId>_output`。
 - 条件路由键为 `_route_<nodeId>`。
+- 最终输出键为 **`__final_output__`**（新增 `WorkflowKeys.FINAL_OUTPUT`）。**这是必需的，不是可选便利**：`WorkflowInstanceService` 的 `WorkflowResult.completed(instanceId, out)` 里 `out` 是框架 `NodeOutput`，`EndNodeHandler` 若不把 `config.outputVariable` 指向的值显式写进一个**约定键**，`WorkflowTool` 就没有任何稳定途径从 `NodeOutput.state()` 里取到「用户指定的那个变量」。故约定：`EndNodeHandler` 读 `outputVariable` → 取该键的 state 值 → 以 `__final_output__` 写回；`WorkflowTool` 只认 `__final_output__`。
 - 中断审核意见键为 `review_<nodeId>`（对齐 workflow-engine 的坑：只认单一入参键会让模板静默渲染成空串，需同时接受 `userInput` 与 `review` 两个入参键）。
 - `interrupt` 节点的 `approverRole` 进入 `GraphDef.nodeRoles()`，由现有 `registry.approverRoleOf()` 消费，审批时 fail-closed 校验角色。
 
@@ -231,6 +232,36 @@ GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_a
 | 简单边 | 单出边，或全部指向 `end` | `sg.addEdge(from, to)` |
 | 条件边 | 多出边且存在 `sourceHandle` | `addConditionalEdges`，读 state 的 `_route_<nodeId>` |
 | 无条件扇出 | 多出边且全部无 `sourceHandle` | **校验期直接拒绝** |
+
+**前置改造（阻塞项，实证）：** 现有 `WorkflowGraphRegistry.GraphDef` **承载不了条件边** —— 内部类 `Edge` 只有 `from`/`to` 两个 public 字段，`compile()` 里只有 `sg.addEdge(e.from, e.to)`，全类无 `addConditionalEdges` 调用。框架侧 `StateGraph.addConditionalEdges(String, AsyncEdgeAction, Map<String,String>)` 可用（`AsyncEdgeAction extends Function<OverAllState, CompletableFuture<String>>`，返回串经 mapping 映射到目标节点）。
+
+因此 `GraphDef` 需**向后兼容地扩展**（default 方法，既有 `doc-publish-approval` / `demo-approval` 与 `WorkflowGraphRegistryTest` 零改动）：
+
+```java
+/** 条件边：运行时按 routeKey 的 state 值在 mapping 中选路。默认空，既有 Java 图不受影响。 */
+default List<ConditionalEdge> conditionalEdges() {
+    return List.of();
+}
+
+class ConditionalEdge {
+    public final String from;
+    /** state 键，约定为 _route_<nodeId>，其值即目标节点 id */
+    public final String routeKey;
+    /** 候选目标节点 id；编译成 identity mapping（路由值 -> 节点 id） */
+    public final List<String> targets;
+}
+```
+
+`compile()` 在既有 `for (Edge e : def.edges())` 之后追加一段：对每条 `ConditionalEdge` 调
+
+```java
+sg.addConditionalEdges(ce.from,
+        AsyncEdgeAction.edge_async(s ->
+                s.value(ce.routeKey).map(String::valueOf).orElse(ce.targets.get(0))),
+        ce.targets.stream().collect(Collectors.toMap(t -> t, t -> t)));  // identity mapping
+```
+
+注意 `OverAllState` 有两个重载：`<T> Optional<T> value(String)` 与 `<T> T value(String, T)`，只有前者支持 `.map(...)`。**兜底取 `targets.get(0)`**（而非抛异常）：路由缺失时走第一个分支，与 workflow-engine 行为一致，避免整条工作流因一个未覆盖的分支值直接 FAILED。
 
 禁并行不是「暂不支持」，而是硬约束：`AgentConfig.java:89-93` 明确禁止开启 `parallelToolExecution` 与图内并行节点——流式链路、`ToolCallRecorder`、租户上下文透传全部按「同一线程顺序记录」设计。`GraphSpecValidator` 把该形态列为拒绝项。
 
@@ -262,7 +293,7 @@ GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_a
 |---|---|
 | `tool/TenantToolSource`（接口） | `List<AgentTool> toolsFor(Long tenantId)`；由 web 实现，为指定租户追加工作流工具 |
 | `executor/TenantReactAgentProvider`（接口） | `ReactAgent agentFor(Long tenantId)`；替换 `StreamingAgentExecutor` 里对单例 `ReactAgent` 的直接依赖 |
-| `config/AgentFactory` | 由现 `AgentConfig.reactAgent(...)` 的 Bean 方法改造而来：入参 `(ChatModel, List<ToolCallback>, SkillsAgentHook)` → 产出 ReactAgent；systemPrompt 与线程模型注释原样保留 |
+| `config/AgentFactory` | 由现 `AgentConfig.reactAgent(...)` 的 Bean 方法改造而来。实测 `ReactAgent.builder()` 返回 `com.alibaba.cloud.ai.graph.agent.Builder`（抽象类，非内部类），同时支持 `.toolCallbackProviders(...)` 与 `.tools(List<ToolCallback>)`；多实例场景改用后者按租户传工具，`name`/`systemPrompt`/`model`/`hooks`/`enableLogging` 全部保持现值，**线程模型约束注释（现 `AgentConfig.java:89-93`）原样迁移，不得删** |
 | `config/TenantAgentCache` | `TenantReactAgentProvider` 默认实现：`ConcurrentHashMap` + 有界 LRU（`rag.agent.tenant-cache.max-entries`，默认 64），`invalidate(tenantId)` / `invalidateAll()` |
 
 `SkillsAgentHook` 与 `FileSystemSkillRegistry` 读的是文件系统全局技能目录，**无租户差异，全租户共享同一实例**，不随 Agent 实例数倍增。
@@ -285,11 +316,12 @@ GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_a
 
 - `AggregatedToolCallbackProvider` —— 工具来源从「`registry.getAllTools()` 全量」改为「共享工具 + `List<TenantToolSource>` 按租户追加」。`getToolCallbacks()` 无租户上下文时**只返回共享工具**（安全默认值，宁少不多）。
 - `TenantToolCallbackProvider` —— 暴露 `getToolCallbacks(Long tenantId)`，供 `TenantAgentCache` 构建每租户 Agent 时使用。审批门、租户快照还原、审计等既有横切逻辑保持在同一处，不分叉。
-- `ReactAgentToolRefresher` —— MCP 工具变更时从「反射刷单个实例」改为「`invalidateAll()` 后由后续请求重建」。放弃反射的逐实例刷新：反射本是为绕开单例冻结，实例化后「重建」比「反射改私有字段」更直白，且 MCP 工具变更同样是低频操作。
+- `ReactAgentToolRefresher` —— **整体废弃并删除**。它存在的唯一理由是「单例 ReactAgent 的工具集在 Bean 构建时被值快照冻结，无法换工具」，于是用反射改 `llmNode`/`toolNode` 的私有字段。多实例化后这个前提消失：工具集变更 = 让对应租户实例失效、下次请求按新工具集重建。反射通道（含 `ReactAgentToolRefresherTest`）随之删除，去掉一处随框架升级即失效的脆弱点。`McpToolRegistryChangedEvent` 的监听职责改由 `TenantAgentCache.invalidateAll()` 承接（MCP 工具变更影响所有租户的共享工具集，故全量失效）。
 
 ### 4.4 `company-rag-web`
 
 - `workflow/WorkflowTool`（实现 agent 的 `AgentTool`）—— `getName()` = 定义 graphId；`getDescription()` = 定义 description；`getParameterSchema()` = 定义 `input_schema`；`requiresApproval()` 返回 `true`（§5.3）；`execute()` 调 `WorkflowInstanceService`。
+  **禁止注册为 Spring Bean**（不加 `@Component`/`@Bean`，由 `WorkflowToolSource` 按租户 `new`）。原因：`AgentToolRegistry` 构造函数注入 `List<AgentTool>` 会自动收集容器内**所有** `AgentTool`，一旦 `WorkflowTool` 成为 Bean，全部租户的工作流工具会立刻回流到全局注册表，§5.5 想消除的跨租户泄漏原地复发，且 `graphId` 还会与租户内唯一性检查相互干扰。类注释必须写明这条约束，并在 `TenantAgentIsolationIT` 断言 `AgentToolRegistry.hasTool(租户工作流graphId) == false`。
 - `workflow/WorkflowToolSource`（实现 agent 的 `TenantToolSource`）—— 按 tenantId 查已启用定义，产出 `WorkflowTool` 列表。
 - `workflow/definition/` 下 `KnowledgeNodeHandler` / `ToolNodeHandler` / `AgentNodeHandler`。
 - `controller/WorkflowDefinitionController`：
@@ -326,7 +358,7 @@ GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_a
        → 顺序执行 knowledge → llm → interrupt …
        → 命中 interrupt：现有逻辑建 workflow_approval_task + 实例置 INTERRUPTED
          → 立即返回文本「工作流已执行至[人工审核]节点，实例ID=123，等待主管审批后自动继续」
-       → 无 interrupt：返回 end 节点 outputVariable 指向的值
+       → 无 interrupt：返回 state 的 __final_output__（由 end 节点写入，见 §3.2）
   ↓ 结果回给 LLM → 组织成人话 → SSE 推给前端
   ↓ 主管在 approval-center.html 点通过 → 现有 WorkflowApprovalController.approve
     → WorkflowInstanceService.resume → 图从中断点继续跑完
@@ -362,7 +394,7 @@ Agent 链路里工作流失败一律返回「给 LLM 看的可读文本」，让
 | `SkillsAgentHook`/`FileSystemSkillRegistry` 若每实例重建会重复扫盘 | 显式共享单例，只扫一次目录 |
 | 租户上下文缺失时无法取 Agent（如后台任务、评估器） | `agentFor(null)` 返回「仅共享工具」的默认实例，保持现有非会话链路行为不变 |
 
-**改造面（实测收敛）**：`ReactAgent` 的直接消费方只有两处 —— `agent/executor/StreamingAgentExecutor.java:60` 与 `rag/config/ReactAgentToolRefresher.java:36`；构建方只有 `agent/config/AgentConfig.java:49`。三处收口，其余文件不受影响。
+**改造面（实测收敛）**：`ReactAgent` 的**生产代码**消费方只有三处 —— 构建 `agent/config/AgentConfig.java:49`、阻塞与流式调用 `agent/executor/StreamingAgentExecutor.java:60`、反射刷新 `rag/config/ReactAgentToolRefresher.java:36`。另有 **3 个测试文件**需同步改造（易漏）：`agent/executor/StreamingAgentExecutorTest`、`agent/executor/StreamingAgentExecutorStreamTest`（两处 `mock(ReactAgent.class)` 注入被测对象）、`rag/config/ReactAgentToolRefresherTest`（真实 `ReactAgent.builder()` 构造 + 反射断言）。改造后前两者改为 mock `TenantReactAgentProvider`，第三者随反射通道删除而整体废弃。
 
 ### 5.6 不变量：线程模型不得破坏
 
@@ -375,7 +407,7 @@ Agent 链路里工作流失败一律返回「给 LLM 看的可读文本」，让
 | 场景 | 处理 | 落点 |
 |---|---|---|
 | 保存时 DSL 非法 | `BizException(400)`，msg 带节点 id 与原因，**不落库** | `GraphSpecValidator` |
-| `graph_id` 撞内置图或已存在 | `ConflictException` → 409 | `WorkflowDefinitionService` |
+| `graph_id` 撞内置图或已存在 | `BizException(409, msg)`。**注意**：仓库无 `ConflictException` 类，且 `GlobalExceptionHandler.handleBizException` 不加 `@ResponseStatus`，故 HTTP 状态恒为 200、冲突码只体现在 `R.code=409`（与全仓既有约定一致，不为本功能单开异常类型） | `WorkflowDefinitionService` |
 | LLM 入参不符合 `input_schema` | 返回可读错误文本让 LLM 重试，与现有工具失败语义一致 | `WorkflowTool` |
 | 节点执行抛异常 | 实例置 `FAILED`（现有逻辑），`WorkflowTool` 返回「工作流执行失败：{原因}」 | 复用现有 |
 | `llm` 节点模型不可用 | 熔断打开 → `CallNotPermittedException` → 转文本；实例名 `workflow-llm`（R3） | `LlmNodeHandler` |
@@ -424,9 +456,12 @@ Agent 链路里工作流失败一律返回「给 LLM 看的可读文本」，让
 改动落在 common/agent/workflow/rag/web，实现期按模块跑，**不跑全仓套件**：
 
 ```bash
-mvn -q -pl company-rag-workflow -am test
-mvn -q -pl company-rag-agent -am test
-mvn -q -pl company-rag-rag test -Dtest=AggregatedToolCallbackProviderTenantTest
+mvn -o -am -pl company-rag-workflow test
+mvn -o -am -pl company-rag-agent test
+# 实测坑：-pl 带 -am 时 -Dtest 会作用到上游模块，无匹配即 BUILD FAILURE，
+# 必须带 -Dsurefire.failIfNoSpecifiedTests=false（已实证）
+mvn -o -pl company-rag-rag -am test -Dtest=AggregatedToolCallbackProviderTenantTest \
+    -Dsurefire.failIfNoSpecifiedTests=false
 scripts/check-module-deps.sh        # R1 依赖方向机器校验
 ```
 
@@ -453,6 +488,7 @@ scripts/check-module-deps.sh        # R1 依赖方向机器校验
 | S7 | 中断语义变化：工作流中断不阻塞，用户可能误以为流程已结束 | 警告 | 返回文本必须显式带「等待审批」「实例 ID」；README 与 API 文档同步说明 |
 | S8 | 每租户 Agent 实例导致内存/重建成本上升 | 警告 | 有界 LRU + 命中率日志；实例构建复用现有逻辑，不引入新分配模式 |
 | S9 | 定义 `description` 写不好 → LLM 选错或永不选中 | 建议 | 创建接口强制非空；第二期提供「试跑」端点辅助调优 |
+| S10 | `WorkflowTool` 被误注册为 Spring Bean → `AgentToolRegistry` 的 `List<AgentTool>` 自动收集，跨租户泄漏原地复发 | 严重 | 类不加任何 stereotype 注解、只由 `WorkflowToolSource` 按租户 `new`；类注释写明约束 + `TenantAgentIsolationIT` 断言全局注册表不含该 graphId |
 
 ---
 
