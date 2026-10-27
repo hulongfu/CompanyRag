@@ -120,7 +120,7 @@ web      → agent, document, rag, tenant, workflow
 | 模块 | 新增内容 |
 |---|---|
 | `company-rag-common` | `constant/WorkflowDefinitionDdl`（DDL 单一来源）、`event/WorkflowDefinitionChangedEvent` |
-| `company-rag-agent` | `tool/TenantToolSource`（SPI）、`executor/TenantReactAgentProvider`（SPI）、`config/AgentFactory`（由现 `AgentConfig` 的 Bean 方法改造）、`config/TenantAgentCache`（有界缓存实现） |
+| `company-rag-agent` | `tool/TenantToolSource`（SPI）、`tool/TenantToolCallbackProvider`（SPI）、`executor/TenantReactAgentProvider`（SPI）、`config/AgentFactory`（由现 `AgentConfig` 的 Bean 方法改造）、`config/TenantAgentCache`（有界缓存实现） |
 | `company-rag-workflow` | `dsl/` 包（DSL 模型、校验器、handler SPI、编译器、变量解析器、`HandlerContext`）、`WorkflowDefinitionService`、定义实体与 Mapper、能力无关 handler ×8、`WorkflowGraphRegistry` 新增 `hasDef()`/`invalidate()` 与 `GraphDef.conditionalEdges()`（§3.3，向后兼容）、`WorkflowKeys.FINAL_OUTPUT`（§3.2）、`resilience4j-spring-boot3` 库依赖 |
 | `company-rag-rag` | `AggregatedToolCallbackProvider` 改造为支持租户维度取工具；`TenantToolCallbackProvider` 实现；删除 `ReactAgentToolRefresher`（反射刷新通道，§4.3） |
 | `company-rag-web` | `WorkflowTool`、`WorkflowToolSource`（实现 `TenantToolSource`）、跨模块 handler ×3、`WorkflowDefinitionController` |
@@ -292,6 +292,7 @@ sg.addConditionalEdges(ce.from,
 | 类 | 职责 |
 |---|---|
 | `tool/TenantToolSource`（接口） | `List<AgentTool> toolsFor(Long tenantId)`；由 web 实现，为指定租户追加工作流工具 |
+| `tool/TenantToolCallbackProvider`（接口） | `List<ToolCallback> getToolCallbacks(Long tenantId)`；由 rag 实现，供 `TenantAgentCache` 按租户取工具（§4.3，解决 agent 不依赖 rag 的方向问题） |
 | `executor/TenantReactAgentProvider`（接口） | `ReactAgent agentFor(Long tenantId)`；替换 `StreamingAgentExecutor` 里对单例 `ReactAgent` 的直接依赖 |
 | `config/AgentFactory` | 由现 `AgentConfig.reactAgent(...)` 的 Bean 方法改造而来。实测 `ReactAgent.builder()` 返回 `com.alibaba.cloud.ai.graph.agent.Builder`（抽象类，非内部类），同时支持 `.toolCallbackProviders(...)` 与 `.tools(List<ToolCallback>)`；多实例场景改用后者按租户传工具，`name`/`systemPrompt`/`model`/`hooks`/`enableLogging` 全部保持现值，**线程模型约束注释（现 `AgentConfig.java:89-93`）原样迁移，不得删** |
 | `config/TenantAgentCache` | `TenantReactAgentProvider` 默认实现：`ConcurrentHashMap` + 有界 LRU（`rag.agent.tenant-cache.max-entries`，默认 64），`invalidate(tenantId)` / `invalidateAll()` |
@@ -314,8 +315,8 @@ sg.addConditionalEdges(ce.from,
 
 ### 4.3 `company-rag-rag`（改造）
 
-- `AggregatedToolCallbackProvider` —— 工具来源从「`registry.getAllTools()` 全量」改为「共享工具 + `List<TenantToolSource>` 按租户追加」。`getToolCallbacks()` 无租户上下文时**只返回共享工具**（安全默认值，宁少不多）。
-- `TenantToolCallbackProvider` —— 暴露 `getToolCallbacks(Long tenantId)`，供 `TenantAgentCache` 构建每租户 Agent 时使用。审批门、租户快照还原、审计等既有横切逻辑保持在同一处，不分叉。
+- `AggregatedToolCallbackProvider` —— 工具来源从「`registry.getAllTools()` 全量」改为「共享工具 + `List<TenantToolSource>` 按租户追加」。`getToolCallbacks()` 无租户上下文时**只返回共享工具**（安全默认值，宁少不多）。构造函数将从 3 参变 4 参，需同步改既有 `AggregatedToolCallbackProviderTenantTest:69` 的 `new AggregatedToolCallbackProvider(...)` 调用点。
+- `TenantToolCallbackProvider` —— **接口定义在 agent**（`tool/TenantToolCallbackProvider`：`List<ToolCallback> getToolCallbacks(Long tenantId)`），**实现落在 rag**。原因：`TenantAgentCache` 在 agent 模块，而 agent 不依赖 rag（§2.2），只能依赖 agent 内的接口，由 rag 提供实现、Spring 注入，与 `TenantToolSource` 同一套 SPI 手法。实现内部复用 `AggregatedToolCallbackProvider` 的 `AgentTool → ToolCallback` 转换与审批门、租户快照还原、审计等既有横切逻辑，**保持同一处不分叉**。
 - `ReactAgentToolRefresher` —— **整体废弃并删除**。它存在的唯一理由是「单例 ReactAgent 的工具集在 Bean 构建时被值快照冻结，无法换工具」，于是用反射改 `llmNode`/`toolNode` 的私有字段。多实例化后这个前提消失：工具集变更 = 让对应租户实例失效、下次请求按新工具集重建。反射通道（含 `ReactAgentToolRefresherTest`）随之删除，去掉一处随框架升级即失效的脆弱点。`McpToolRegistryChangedEvent` 的监听职责改由 `TenantAgentCache.invalidateAll()` 承接（MCP 工具变更影响所有租户的共享工具集，故全量失效）。
 
 ### 4.4 `company-rag-web`
@@ -441,7 +442,7 @@ Agent 链路里工作流失败一律返回「给 LLM 看的可读文本」，让
 | `WorkflowToolSourceTest` | 仅返回 `ENABLED` 定义；DISABLED 不出现；查询异常降级为空列表 |
 | `WorkflowDefinitionServiceTest` | 撞内置 graphId 拒绝；非法 spec 不落库；更新后发事件且事件带正确变更类型 |
 | `TenantAgentCacheTest` | 同租户复用同一实例；不同租户实例工具集互不含对方工作流；`invalidate` 后重建；LRU 超上限淘汰 |
-| `AggregatedToolCallbackProviderTenantTest` | 无租户上下文时只返回共享工具；有租户时追加该租户工作流工具；审批门仍生效 |
+| `AggregatedToolCallbackProviderTenantScopedTest` | 无租户上下文时只返回共享工具；有租户时追加该租户工作流工具；审批门仍生效。**注意命名**：`AggregatedToolCallbackProviderTenantTest` 已存在（commit `4b4da18`，验租户快照跨线程传播与还原），**不可复用该名**，否则会把既有回归覆盖掉 |
 
 ### 7.2 集成测试
 
@@ -460,7 +461,7 @@ mvn -o -am -pl company-rag-workflow test
 mvn -o -am -pl company-rag-agent test
 # 实测坑：-pl 带 -am 时 -Dtest 会作用到上游模块，无匹配即 BUILD FAILURE，
 # 必须带 -Dsurefire.failIfNoSpecifiedTests=false（已实证）
-mvn -o -pl company-rag-rag -am test -Dtest=AggregatedToolCallbackProviderTenantTest \
+mvn -o -pl company-rag-rag -am test -Dtest=AggregatedToolCallbackProviderTenantScopedTest \
     -Dsurefire.failIfNoSpecifiedTests=false
 scripts/check-module-deps.sh        # R1 依赖方向机器校验
 ```
