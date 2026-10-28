@@ -1,8 +1,8 @@
 # Agent 可选工作流（DB 定义 + JSON DSL + 租户级 Agent 实例）设计
 
-- **版本**：v1.2
+- **版本**：v1.3
 - **日期**：2026-10-27
-- **状态**：DRAFT_FOR_REVIEW（v1.0 四节设计经用户逐节确认后，自审发现「租户级定义 × 全局工具注册表」冲突，用户拍板选每租户一套 ReactAgent 实例，v1.1 据此重构 §2/§4/§5/§6/§7/§8；v1.2 为写实现计划做事实核查，补掉 4 处可行性偏差：条件边无承载抽象（§3.3）、end 输出无约定键（§3.2）、异常类型与 HTTP 语义写错（§6）、改造面漏 3 个测试文件（§5.5））
+- **状态**：DRAFT_FOR_REVIEW（v1.0 四节设计经用户逐节确认后，自审发现「租户级定义 × 全局工具注册表」冲突，用户拍板选每租户一套 ReactAgent 实例，v1.1 据此重构 §2/§4/§5/§6/§7/§8；v1.2 为写实现计划做事实核查，补掉 4 处可行性偏差；v1.3 按外部评审复核修订 6 处，其中 3 处为严重：条件边路由语义与参考实现背离（§3.3）、中断结果无人回传（§5.2.2）、跨模块事件监听器无落点（§4.3.1））
 - **范围**：第一期。画布编辑器、版本管理、SSE 节点进度、失败步骤重试明确推迟到第二期。
 - **关联文档**：
   - `2026-10-19-workflow-infra-design.md` —— 本设计的地基。其 §1.3 非目标列的「JSON 图定义 / 动态图（本期图由 Java 代码定义）」正是本设计要补的那一块。
@@ -64,7 +64,7 @@
 - 定义版本管理、草稿/发布/下线状态机、回滚、灰度。
 - 执行过程 SSE 节点级进度推送。
 - 失败步骤的人工定位与 `retry-step`（document pipeline 已有该语义，第二期移植）。
-- 并行/扇出/循环节点（见 §3.4 硬约束）。
+- 并行/扇出/循环节点（见 §3.3.1 硬约束）。
 - `code`/`database`/`extractor`/`classifier`/`text` 节点。
 - 平台级共享定义与租户覆盖。
 
@@ -119,11 +119,11 @@ web      → agent, document, rag, tenant, workflow
 
 | 模块 | 新增内容 |
 |---|---|
-| `company-rag-common` | `constant/WorkflowDefinitionDdl`（DDL 单一来源）、`event/WorkflowDefinitionChangedEvent` |
+| `company-rag-common` | `constant/WorkflowDefinitionDdl`（DDL 单一来源）、`event/WorkflowDefinitionChangedEvent`（**必须自带 `tenantId` 与 `changeType` 字段**：rag 侧监听器要按租户失效 Agent 实例，而事件消费发生在可能的异步线程上，不能靠 `TenantContext` 现取）、`event/WorkflowCompletedEvent`（§5.2.2 回传） |
 | `company-rag-agent` | `tool/TenantToolSource`（SPI）、`tool/TenantToolCallbackProvider`（SPI）、`executor/TenantReactAgentProvider`（SPI）、`config/AgentFactory`（由现 `AgentConfig` 的 Bean 方法改造）、`config/TenantAgentCache`（有界缓存实现） |
-| `company-rag-workflow` | `dsl/` 包（DSL 模型、校验器、handler SPI、编译器、变量解析器、`HandlerContext`）、`WorkflowDefinitionService`、定义实体与 Mapper、能力无关 handler ×8、`WorkflowGraphRegistry` 新增 `hasDef()`/`invalidate()` 与 `GraphDef.conditionalEdges()`（§3.3，向后兼容）、`WorkflowKeys.FINAL_OUTPUT`（§3.2）、`resilience4j-spring-boot3` 库依赖 |
-| `company-rag-rag` | `AggregatedToolCallbackProvider` 改造为支持租户维度取工具；`TenantToolCallbackProvider` 实现；删除 `ReactAgentToolRefresher`（反射刷新通道，§4.3） |
-| `company-rag-web` | `WorkflowTool`、`WorkflowToolSource`（实现 `TenantToolSource`）、跨模块 handler ×3、`WorkflowDefinitionController` |
+| `company-rag-workflow` | `dsl/` 包（DSL 模型、校验器、handler SPI、编译器、变量解析器、`HandlerContext`）、`WorkflowDefinitionService`、定义实体与 Mapper、能力无关 handler ×8、`WorkflowGraphRegistry` 新增 `hasDef()`/`invalidate()` 与 `GraphDef.conditionalEdges()`（§3.3，向后兼容）、`WorkflowKeys.FINAL_OUTPUT`（§3.2）、**租户快照节点基类下沉（§2.3）**、`resilience4j-spring-boot3` 库依赖 |
+| `company-rag-rag` | `AggregatedToolCallbackProvider` 改造为支持租户维度取工具；`TenantToolCallbackProvider` 实现；新增 `WorkflowDefinitionRefresher` 监听器（§4.3.1）；删除 `ReactAgentToolRefresher`（反射刷新通道，§4.3） |
+| `company-rag-web` | `WorkflowTool`、`WorkflowToolSource`（实现 `TenantToolSource`）、跨模块 handler ×3、`SessionWorkflowResultListener`（监听 `WorkflowCompletedEvent` 回写会话，§5.2.2）、`WorkflowDefinitionController` |
 | `company-rag-bootstrap` | `SchemaMigrationConfig` 新增 `migrateWorkflowDefinitionTable()` |
 
 ### 2.3 节点 handler SPI 与归属
@@ -144,10 +144,18 @@ web      → agent, document, rag, tenant, workflow
 | `http` | `HttpNodeHandler` | workflow | `RestClient` + 熔断（§8.1）+ 域名白名单（S3） |
 | `template` / `setvar` | `TemplateNodeHandler` / `SetVarNodeHandler` | workflow | 无 |
 | `knowledge` | `KnowledgeNodeHandler` | **web** | rag 检索服务 |
-| `tool` | `ToolNodeHandler` | **web** | `AgentToolRegistry`（排除工作流工具，见 S5） |
-| `agent` | `AgentNodeHandler` | **web** | `ReactAgent`（图内再跑一轮 ReAct，D4 要求的能力） |
+| `tool` | `ToolNodeHandler` | **web** | `AgentToolRegistry`（**工具源只能用它**，天然不含 `WorkflowTool`，见 S6） |
+| `agent` | `AgentNodeHandler` | **web** | 自建子 `ReactAgent`，工具源同样必须是 `AgentToolRegistry`（见 S6，**绝不能用 `TenantReactAgentProvider`**） |
 
 `HandlerContext` 是 workflow 侧 handler 获取外部能力的唯一入口，内部按需懒取 Spring bean，避免 workflow 出现对 rag/agent 类型的编译期引用。
+
+#### 租户快照包装：基类必须下沉到 workflow
+
+框架不自动透传 `ThreadLocal` 租户上下文，节点可能跑在框架调度线程上，必须由 start 时写入 state 的 `TenantContextSnapshot` 显式恢复。仓库已有两套成熟实现：`TenantAwareNodeAction`（web）与 `HybridRetrievalWorkflow` 各节点（rag），二者都处理了两个非显然的坑 —— ① 节点**也可能就跑在请求线程**，此时须保存并还原调用方上下文、不能无条件 `clear()`；② 跨进程 resume 时快照经 checkpoint JSON 反序列化变成 `Map`，两种形态都要还原，否则审批通过后节点 fail-closed 卡死。
+
+**问题**：`TenantAwareNodeAction` 在 **web**，而 workflow 侧的 8 个 handler（`llm`/`http` 需落审计与熔断日志、`template`/`setvar` 需读 state）无法继承它。若各自手写 apply/clear，等于把上述两个坑复制 8 遍。
+
+**处置**：把该基类**下沉到 `company-rag-workflow/engine`**（它只依赖 `tenant` 模块，与 workflow 的依赖方向一致，不违反 R1），web 侧现有 `TenantAwareNodeAction` 改为继承或替换为它，`doc-publish-approval` 各节点行为零变化。DSL 侧规定：**所有 `NodeSpecHandler` 产出的 `NodeAction` 必须经此基类包装**，`JsonGraphCompiler` 在包装环节统一施加，handler 自身不碰快照。这条同时是 §7 `JsonGraphCompilerTest` 的断言项。
 
 ### 2.4 与既有 Java 注册路径的关系
 
@@ -201,9 +209,9 @@ GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_a
   "nodes": [
     {"id":"start_1","type":"start","name":"开始","config":{}},
     {"id":"kb_1","type":"knowledge","name":"知识库检索",
-     "config":{"query":"{{input}}","topK":5,"maxPerDoc":2}},
+     "config":{"query":"{{input.topic}}","topK":5,"maxPerDoc":2}},
     {"id":"llm_1","type":"llm","name":"生成回答",
-     "config":{"userPrompt":"基于上下文{{kb_1_output}}回答{{input}}","temperature":0.3}},
+     "config":{"userPrompt":"基于上下文{{kb_1_output}}起草通知，收件人{{input.receivers}}","temperature":0.3}},
     {"id":"gate_1","type":"interrupt","name":"人工审核",
      "config":{"approverRole":"manager","note":"对外发送前审核"}},
     {"id":"end_1","type":"end","name":"结束","config":{"outputVariable":"llm_1_output"}}
@@ -217,38 +225,105 @@ GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_a
 }
 ```
 
+含分支的片段（`sourceHandle` 是分支标签，不是节点 id，见 §3.3.2）：
+
+```json
+"nodes": [
+  {"id":"c_1","type":"condition","name":"是否命中制度",
+   "config":{"conditions":[{"expression":"{{kb_1_output}}.size() > 0"}]}}
+],
+"edges": [
+  {"id":"e1","source":"kb_1","target":"c_1"},
+  {"id":"e2","source":"c_1","target":"llm_1","sourceHandle":"case_0"},
+  {"id":"e3","source":"c_1","target":"llm_2","sourceHandle":"else"}
+]
+```
+
+#### 3.2.1 入参映射（`input_schema` → state）
+
+`WorkflowTool` 拿到的 `params` 是 LLM 按 `input_schema` 生成的对象，映射规则固定为**整体挂到 `input` 键**：
+
+```
+state["input"] = params            // 整个对象，不摊平
+```
+
+因此 DSL 里的引用方式与 `input_schema` 结构严格对应：
+
+| `input_schema` | DSL 中的引用 |
+|---|---|
+| `{"type":"object","properties":{"topic":{"type":"string"},"receivers":{"type":"array"}}}` | `{{input.topic}}`、`{{input.receivers}}` |
+| 只有一个 `query` 字段的扁平对象 | `{{input.query}}`（**不要**写 `{{input}}`，那样渲染出的是整个对象的 JSON） |
+
+刻意不摊平成 `{{topic}}`：摊平会让用户自定义字段名与 `<nodeId>_output`、`_route_*`、`__final_output__` 等保留键冲突，且无法用校验器枚举保护。§3.2 主示例的 `input_schema` 即 `{topic, receivers}` 形态，引用写作 `{{input.topic}}` / `{{input.receivers}}`。
+
 命名约定沿用 workflow-engine，第二期画布可直接复用：
 
 - 节点输出写回 state 的键为 `<nodeId>_output`。
-- 条件路由键为 `_route_<nodeId>`。
+- 条件路由键为 `_route_<nodeId>`，其值是**分支标识（handle），不是目标节点 id**。路由表是 `handle → target`，与画布 JSON 的 `sourceHandle` 同构（详见 §3.3，此处不要误解为 identity 映射）。
 - 最终输出键为 **`__final_output__`**（新增 `WorkflowKeys.FINAL_OUTPUT`）。**这是必需的，不是可选便利**：`WorkflowInstanceService` 的 `WorkflowResult.completed(instanceId, out)` 里 `out` 是框架 `NodeOutput`，`EndNodeHandler` 若不把 `config.outputVariable` 指向的值显式写进一个**约定键**，`WorkflowTool` 就没有任何稳定途径从 `NodeOutput.state()` 里取到「用户指定的那个变量」。故约定：`EndNodeHandler` 读 `outputVariable` → 取该键的 state 值 → 以 `__final_output__` 写回；`WorkflowTool` 只认 `__final_output__`。
 - 中断审核意见键为 `review_<nodeId>`（对齐 workflow-engine 的坑：只认单一入参键会让模板静默渲染成空串，需同时接受 `userInput` 与 `review` 两个入参键）。
 - `interrupt` 节点的 `approverRole` 进入 `GraphDef.nodeRoles()`，由现有 `registry.approverRoleOf()` 消费，审批时 fail-closed 校验角色。
 
 ### 3.3 边路由规则（比 workflow-engine 收窄）
 
-| 类型 | 判定 | 编译产物 |
-|---|---|---|
-| 简单边 | 单出边，或全部指向 `end` | `sg.addEdge(from, to)` |
-| 条件边 | 多出边且存在 `sourceHandle` | `addConditionalEdges`，读 state 的 `_route_<nodeId>` |
-| 无条件扇出 | 多出边且全部无 `sourceHandle` | **校验期直接拒绝** |
+#### 3.3.1 三分类判定（按**源节点的出边集合**整体判定，不是逐边判定）
 
-**前置改造（阻塞项，实证）：** 现有 `WorkflowGraphRegistry.GraphDef` **承载不了条件边** —— 内部类 `Edge` 只有 `from`/`to` 两个 public 字段，`compile()` 里只有 `sg.addEdge(e.from, e.to)`，全类无 `addConditionalEdges` 调用。框架侧 `StateGraph.addConditionalEdges(String, AsyncEdgeAction, Map<String,String>)` 可用（`AsyncEdgeAction extends Function<OverAllState, CompletableFuture<String>>`，返回串经 mapping 映射到目标节点）。
+| 类型 | 判定（对该源节点的全部出边） | 编译产物 |
+|---|---|---|
+| 简单边 | 出边数 ≤ 1，或全部指向 `end` | `sg.addEdge(from, to)` |
+| 条件边 | 出边数 > 1 且**全部**带 `sourceHandle` | 一次 `addConditionalEdges(from, router, routes)` |
+| 无条件扇出 | 出边数 > 1 且**全部无** `sourceHandle` | **校验期直接拒绝** |
+| 混合 handle | 出边数 > 1 且**部分有** `sourceHandle` | **校验期直接拒绝** |
+
+判定必须**以源节点为单位整组进行**，这一点是 `GraphDef` 拆成 `edges()` / `conditionalEdges()` 两个字段后最容易写错的地方：同一个源节点的出边**只能整体进一个字段**。若按单边 `sourceHandle` 逐条分流，混合场景会让同一节点既出现在 `edges()`（被 `compile()` 编译成 `addEdge`）又出现在 `conditionalEdges()`（`addConditionalEdges`），框架侧产生重复出边。参考实现 `GraphBuilder.buildBusinessEdges` 正是按 `out.size()` / `isFanOut(out)` 对整组出边做 if-else 分发，本设计保持同样的分组粒度，只是把「扇出」和「混合」两档从"支持/未定义"改为"校验期拒绝"。
+
+#### 3.3.2 路由语义：`handle → target`（**不是** identity）
+
+**明确决定**：`_route_<nodeId>` 的 state 值是**分支标识（handle）**，路由表是 `handle → 目标节点 id`。
+
+理由（对照 workflow-engine 实测）：`GraphBuilder.buildRouteMap` 建的正是 `sourceHandle → target` 映射，而 `ConditionNode.doExecute` 返回的 handle 是 `"case_0"` / `"case_1"` / `"else"` 这类**分支标签，不是节点 id**。若本设计改用 identity mapping（路由值 == 节点 id），则同一个画布 JSON 在两套实现下语义不同，第二期引入画布时前端产出的 `sourceHandle` 会直接路由失效 —— 这是返工成本最高的一处，必须现在就对齐。
+
+代价：`handle` 与目标节点的对应关系只存在于边里，因此**校验器必须保证 handle 到 target 是全覆盖的**（见 §3.3.5）。
+
+#### 3.3.3 `condition` 节点 config schema
+
+```json
+{"id":"c_1","type":"condition","name":"是否命中制度",
+ "config":{"conditions":[
+   {"expression":"{{kb_1_output}}.size() > 0"},
+   {"expression":"{{input.topic}}.contains('紧急')"}
+ ]}}
+```
+
+（该 config 有 2 个分支，对应的出边必须恰好是 `case_0` / `case_1` / `else` 三条。）
+
+求值规则（`ConditionNodeHandler`）：
+
+- 先经 `VariableResolver` 把 `{{...}}` 渲染成表达式文本，再交给 SpEL（受限 `SimpleEvaluationContext`，S4）。
+- **顺序求值，第一个为 true 的分支胜出**，输出 handle `case_<下标>`；全不命中输出 `else`。与 workflow-engine `ConditionNode` 行为一致。
+- 表达式求值异常（类型不匹配、语法错）→ **抛异常使实例 FAILED**，不静默走 `else`。理由：`else` 是业务分支，不能兼作错误兜底，否则表达式写错会伪装成"条件不成立"走错分支。
+- 节点输出仍按 §3.2 约定写 `<nodeId>_output`（布尔：命中 true / 未命中 false），与 handle 分离，供下游 `template` 引用。
+
+#### 3.3.4 前置改造（阻塞项，实证）
+
+现有 `WorkflowGraphRegistry.GraphDef` **承载不了条件边** —— 内部类 `Edge` 只有 `from`/`to` 两个 public 字段，`compile()` 里只有 `sg.addEdge(e.from, e.to)`，全类无 `addConditionalEdges` 调用。框架侧 `StateGraph.addConditionalEdges(String, AsyncEdgeAction, Map<String,String>)` 可用（`AsyncEdgeAction extends Function<OverAllState, CompletableFuture<String>>`，返回串经 mapping 映射到目标节点）。
 
 因此 `GraphDef` 需**向后兼容地扩展**（default 方法，既有 `doc-publish-approval` / `demo-approval` 与 `WorkflowGraphRegistryTest` 零改动）：
 
 ```java
-/** 条件边：运行时按 routeKey 的 state 值在 mapping 中选路。默认空，既有 Java 图不受影响。 */
+/** 条件边：运行时按 routeKey 的 state 值在 routes 中选路。默认空，既有 Java 图不受影响。 */
 default List<ConditionalEdge> conditionalEdges() {
     return List.of();
 }
 
 class ConditionalEdge {
     public final String from;
-    /** state 键，约定为 _route_<nodeId>，其值即目标节点 id */
+    /** state 键，约定为 _route_<nodeId>，其值是分支 handle（不是节点 id） */
     public final String routeKey;
-    /** 候选目标节点 id；编译成 identity mapping（路由值 -> 节点 id） */
-    public final List<String> targets;
+    /** handle -> 目标节点 id；end 节点编译成 StateGraph.END */
+    public final Map<String, String> routes;
+    /** routes 为空或路由值不在 routes 里时使用 */
+    public final String fallbackTarget;
 }
 ```
 
@@ -257,11 +332,18 @@ class ConditionalEdge {
 ```java
 sg.addConditionalEdges(ce.from,
         AsyncEdgeAction.edge_async(s ->
-                s.value(ce.routeKey).map(String::valueOf).orElse(ce.targets.get(0))),
-        ce.targets.stream().collect(Collectors.toMap(t -> t, t -> t)));  // identity mapping
+                s.value(ce.routeKey)
+                 .map(String::valueOf)
+                 .filter(v -> ce.routes.containsKey(v))   // 未知 handle 也回落 fallback，防 mapping 缺键抛框架异常
+                 .orElse(ce.fallbackTarget)),
+        ce.routes);
 ```
 
-注意 `OverAllState` 有两个重载：`<T> Optional<T> value(String)` 与 `<T> T value(String, T)`，只有前者支持 `.map(...)`。**兜底取 `targets.get(0)`**（而非抛异常）：路由缺失时走第一个分支，与 workflow-engine 行为一致，避免整条工作流因一个未覆盖的分支值直接 FAILED。
+注意 `OverAllState` 有两个重载：`<T> Optional<T> value(String)` 与 `<T> T value(String, T)`，只有前者支持 `.map(...)`。**`fallbackTarget` 取该源节点第一条出边的 target**（而非抛异常）：路由缺失/未知 handle 时走第一条分支，与 workflow-engine 行为一致，避免整条工作流因一个未覆盖的分支值直接 FAILED。该兜底是**运行期防御**，不代表 DSL 可以写错 —— 校验期已按 §3.3.5 要求 handle 全覆盖，正常 DSL 不会触发兜底。
+
+#### 3.3.5 由此产生的校验义务
+
+因为路由表是 `handle → target` 而非 identity，编译器无从推断"该走哪条边"，以下必须由 `GraphSpecValidator` 在保存期保证（详见 §3.4）：多出边源节点类型必须能产出 `_route_`、handle 不得重复、`condition` 的分支数与出边数必须对齐（`else` 必须有对应出边）。
 
 禁并行不是「暂不支持」，而是硬约束：`AgentConfig.java:89-93` 明确禁止开启 `parallelToolExecution` 与图内并行节点——流式链路、`ToolCallRecorder`、租户上下文透传全部按「同一线程顺序记录」设计。`GraphSpecValidator` 把该形态列为拒绝项。
 
@@ -273,15 +355,19 @@ sg.addConditionalEdges(ce.from,
 - 边两端节点必须存在；无孤立节点；
 - `interrupt` 节点必须有 `approverRole`；
 - `{{var}}` 引用的节点 id 必须在当前节点的上游可达集合内（防前向引用）；
+- **`end` 节点的 `config.outputVariable` 同样纳入上游可达校验**。它是裸键名、不含 `{{}}`，不被上一条覆盖；若不校验，指向不存在或下游变量时 `__final_output__` 会静默为空串，用户收到空回答且无任何报错（§3.2 的取回链路整条失效）。校验规则：`outputVariable` 必须等于某个上游节点的 `<nodeId>_output`，或等于 `input` / 上游 `setvar` 显式声明的变量名；
 - 节点 type 必须已在 `NodeSpecHandler` 集合中注册；
-- 无条件扇出出边 → 拒绝。
+- 无条件扇出出边（多出边且全部无 `sourceHandle`）→ 拒绝；
+- **混合 handle 出边**（多出边且部分有 `sourceHandle`）→ 拒绝（§3.3.1，否则同一源节点会同时进 `edges()` 与 `conditionalEdges()`）；
+- **多出边的源节点类型必须能产出 `_route_`**：第一期即 `condition` 一种。非 `condition` 节点（如 `llm`/`http`）写出多出边一律拒绝 —— 它们没人写 `_route_<nodeId>`，运行期只会静默走 `fallbackTarget`，等于悄悄选错分支；
+- **`condition` 节点的 handle 必须与出边一一对应**：出边的 `sourceHandle` 集合必须恰好等于 `{case_0 .. case_{n-1}, else}`（`n` = `config.conditions` 长度），且同一源节点内 `sourceHandle` 不得重复。多写、少写、拼错都拒绝落库。这是 `handle → target` 语义下唯一能保证「分支不会静默丢失」的地方。
 
 执行期只做 handler 缺失的兜底报错，不重复走图遍历。
 
 定义变更后需要**两级失效**（`WorkflowDefinitionService` 在事务提交后发 `WorkflowDefinitionChangedEvent`）：
 
-1. **图编译缓存**：`WorkflowGraphRegistry.invalidate(graphId)` 遍历移除该 graphId 下**所有**租户键。理由：缓存键含 tenantId，而更新请求线程只有当前租户上下文；租户间定义互不可见，跨租户多清一次只多一次重编译，不会串数据。定义变更是低频操作，不值得引入逐租户广播。
-2. **租户 Agent 实例**：只失效**当前租户**的 ReactAgent 实例（§5.5）。这一级必须精确到租户——若也全局清空，租户 A 改一次定义会把所有租户正在使用的 Agent 实例打掉，形成不必要的重建风暴。
+1. **图编译缓存**：`WorkflowGraphRegistry.invalidate(graphId)` 遍历移除该 graphId 下**所有**租户键。理由：缓存键含 tenantId，而更新请求线程只有当前租户上下文；租户间定义互不可见，跨租户多清一次只多一次重编译，不会串数据。定义变更是低频操作，不值得引入逐租户广播。**监听器就在 workflow 模块内**（`WorkflowGraphRegistry` 自身 `@EventListener`），不跨模块。
+2. **租户 Agent 实例**：只失效**当前租户**的 ReactAgent 实例（§5.5）。这一级必须精确到租户——若也全局清空，租户 A 改一次定义会把所有租户正在使用的 Agent 实例打掉，形成不必要的重建风暴。**监听器落 rag**（workflow 不依赖 agent，详见 §4.3.1）。
 
 ---
 
@@ -317,7 +403,22 @@ sg.addConditionalEdges(ce.from,
 
 - `AggregatedToolCallbackProvider` —— 工具来源从「`registry.getAllTools()` 全量」改为「共享工具 + `List<TenantToolSource>` 按租户追加」。`getToolCallbacks()` 无租户上下文时**只返回共享工具**（安全默认值，宁少不多）。构造函数将从 3 参变 4 参，需同步改既有 `AggregatedToolCallbackProviderTenantTest:69` 的 `new AggregatedToolCallbackProvider(...)` 调用点。
 - `TenantToolCallbackProvider` —— **接口定义在 agent**（`tool/TenantToolCallbackProvider`：`List<ToolCallback> getToolCallbacks(Long tenantId)`），**实现落在 rag**。原因：`TenantAgentCache` 在 agent 模块，而 agent 不依赖 rag（§2.2），只能依赖 agent 内的接口，由 rag 提供实现、Spring 注入，与 `TenantToolSource` 同一套 SPI 手法。实现内部复用 `AggregatedToolCallbackProvider` 的 `AgentTool → ToolCallback` 转换与审批门、租户快照还原、审计等既有横切逻辑，**保持同一处不分叉**。
-- `ReactAgentToolRefresher` —— **整体废弃并删除**。它存在的唯一理由是「单例 ReactAgent 的工具集在 Bean 构建时被值快照冻结，无法换工具」，于是用反射改 `llmNode`/`toolNode` 的私有字段。多实例化后这个前提消失：工具集变更 = 让对应租户实例失效、下次请求按新工具集重建。反射通道（含 `ReactAgentToolRefresherTest`）随之删除，去掉一处随框架升级即失效的脆弱点。`McpToolRegistryChangedEvent` 的监听职责改由 `TenantAgentCache.invalidateAll()` 承接（MCP 工具变更影响所有租户的共享工具集，故全量失效）。
+- `ReactAgentToolRefresher` —— **整体废弃并删除**。它存在的唯一理由是「单例 ReactAgent 的工具集在 Bean 构建时被值快照冻结，无法换工具」，于是用反射改 `llmNode`/`toolNode` 的私有字段。多实例化后这个前提消失：工具集变更 = 让对应租户实例失效、下次请求按新工具集重建。反射通道（含 `ReactAgentToolRefresherTest`）随之删除，去掉一处随框架升级即失效的脆弱点。
+
+#### 4.3.1 事件监听器的落点（两处，都不许放错模块）
+
+本设计有两个"变更事件 → 让租户 Agent 实例失效"的接线，**发事件方与消费方分属互不依赖的模块**，监听器落点必须显式规定，否则实现期一定卡住：
+
+| 事件 | 发在哪个模块 | 消费动作所在模块 | 依赖方向是否允许直接调 | 监听器落点 |
+|---|---|---|---|---|
+| `WorkflowDefinitionChangedEvent` | `workflow`（`WorkflowDefinitionService` 事务提交后） | `workflow` 的 `invalidate(graphId)` **和** `agent` 的 `TenantReactAgentProvider.invalidate(tenantId)` | workflow **不依赖** agent → 不允许 | **rag** |
+| `McpToolRegistryChangedEvent` | `mcp-client` | `agent` 的 `TenantAgentCache.invalidateAll()` | agent **不依赖** mcp-client → 不允许 | **rag** |
+
+监听器类命名为 `WorkflowDefinitionRefresher`（与待删除的 `ReactAgentToolRefresher` 同目录、不同名，避免混淆），落 `company-rag-rag/.../config/`。理由：**rag 同时依赖 `agent`、`common`、`mcp-client`**（实测 `rag → agent, common, document, mcp-client, tenant`），它同时看得到 `McpToolRegistryChangedEvent`（mcp-client）、两个 SPI 接口（agent）与两个事件类（common）—— 而 agent 看不到后两者、workflow 看不到前两样。
+
+但 `WorkflowGraphRegistry.invalidate()` 在 **workflow**，而 **rag 不依赖 workflow**（§2.2 实测清单）。因此这一级失效**不能由 rag 直接调**，改为：`WorkflowGraphRegistry` 自身用 `@EventListener` 消费 `WorkflowDefinitionChangedEvent` 清编译缓存（同模块，合法）；rag 侧的 `WorkflowDefinitionRefresher` **只负责** Agent 实例失效那一级。两级失效各自就近监听，不要为了"集中一处"去制造跨模块依赖。
+
+原 §3.4 提到的 `McpToolRegistryChangedEvent` 监听职责"改由 `TenantAgentCache.invalidateAll()` 承接"，准确表述是：**由 rag 侧新增的监听器调用** `TenantAgentCache.invalidateAll()`（`TenantAgentCache` 实现 agent 的 `TenantReactAgentProvider`，注入接口即可）。`ReactAgentToolRefresher` 删除后，mcp 工具变更这条链路必须有新监听器接上，否则 MCP 新增工具在重启前对任何租户都不可见 —— 这是删除反射通道带来的**必须补偿**的行为变化。
 
 ### 4.4 `company-rag-web`
 
@@ -361,8 +462,10 @@ sg.addConditionalEdges(ce.from,
          → 立即返回文本「工作流已执行至[人工审核]节点，实例ID=123，等待主管审批后自动继续」
        → 无 interrupt：返回 state 的 __final_output__（由 end 节点写入，见 §3.2）
   ↓ 结果回给 LLM → 组织成人话 → SSE 推给前端
-  ↓ 主管在 approval-center.html 点通过 → 现有 WorkflowApprovalController.approve
+  ↓ 主管在 approval-center.html 点通过 → 现有 WorkflowApprovalController.approve（在 workflow 模块，非 web）
     → WorkflowInstanceService.resume → 图从中断点继续跑完
+  ↓ 事务提交后发 WorkflowCompletedEvent → web 侧监听器把 __final_output__ 追加进发起人会话
+    → 用户刷新会话即见结果（§5.2.2）
 ```
 
 ### 5.2 判断①：中断节点不阻塞工具调用
@@ -370,6 +473,92 @@ sg.addConditionalEdges(ce.from,
 `ToolApprovalService.await()` 是调用线程内同步轮询。工作流中断的恢复入口在审批中心、由**另一个人、另一次 HTTP 请求**触发，阻塞等待会占死 Agent 流式线程（`rag.agent.stream.core-pool-size` 默认仅 4，且 `blockLast()` 全程占住线程）。
 
 因此 `WorkflowTool` 遇到 `InterruptionMetadata` **立即返回说明文本**，不 await。用户体验是「已进入人工审核，审批后自动完成」，而不是界面卡住。这是第一期明确的语义取舍，必须写进 README（S7）。
+
+**但"不阻塞"只是把问题从"卡住"变成"结果没人收"，回传机制本身是第一期必须交付的一环，见本节末「中断后最终结果回传会话」。**
+
+#### 5.2.1 双重人工确认是刻意取舍，不是疏漏
+
+`WorkflowTool.requiresApproval() = true`（§5.3）与图内 `interrupt` 节点会在同一次调用里产生**两次**人工介入（§5.1 示例正是这种形态）。二者防的不是同一件事：
+
+| 门 | 决策人 | 决策对象 |
+|---|---|---|
+| 工具审批门（`ToolApprovalService`） | 发起人的授权人 | **要不要启动**这个含外部副作用的多步流程 |
+| 图内 `interrupt` | `approverRole` 指定角色 | **这一份具体产出**能不能对外 |
+
+第一期不提供"关掉工具审批门"的开关（§5.3 已述：避免用一个 flag 打开任意多步副作用）。若某工作流确实只需一次确认，正确做法是**不要放 `interrupt` 节点**，只留工具审批门。该取舍需写进 README 与创建接口的帮助文案。
+
+#### 5.2.2 中断后最终结果回传会话（第一期必交付，不可后置）
+
+##### 缺口的确切形状（实测）
+
+`WorkflowApprovalService.approve` → `instanceService.resume()` 跑完图后，`__final_output__` 只落进 checkpoint，**全仓 `resume` 的生产调用方只有审批服务自己**，没有任何一处把结果写回会话或通知发起人。原始 chat 请求在中断那一刻就已返回并关闭 SSE。用户视角：卡在"待审批"，审批通过后永远收不到结果。
+
+两个实现约束（实测，决定了方案形态）：
+
+1. **`sessionId` 不需要新增透传通道**。`TenantContextSnapshot` 已含 `sessionId` 字段（`TenantContextSnapshot:36`，`apply()` 会 `TenantContext.setSessionId`），且 `StreamingAgentExecutor:331` 在流式执行前已 `TenantContext.setSessionId(ctx.sessionId())`。`WorkflowTool.execute` 所在线程可直接 `TenantContext.getSessionId()` 取到 —— **`AgentTool.execute(Map)` 签名零改动**。
+2. **但必须在 `start` 时持久化**：审批由**另一个人、另一次 HTTP 请求**触发，那一刻的 `TenantContext` 属于审批人（`userId` 是审批人，`sessionId` 为空）。要写回**发起人**的会话，发起人身份只能在启动时存下。现有 `workflow_instance` 只有 `created_by VARCHAR(64)`，**无 session 列**（`WorkflowDdl:23-34`）。
+
+##### 选定方案：写入会话消息表，前端刷新可见
+
+比较三种回传形态后选第 3 种：
+
+| 方案 | 结论 |
+|---|---|
+| 前端对未完成实例轮询状态端点 | 需新增轮询端点 + 前端定时器，且用户关掉页面即失效；第一期不做 |
+| 审批通过后推 SSE 给发起人 | 发起人的 SSE 早已关闭，要做反向推送需引入在线会话注册表与跨实例广播，复杂度与本期"最小链路"边界冲突 |
+| **审批完成后向 `rag_session` 追加一行，用户下次进入/刷新该会话即见** | ✅ **选定**。复用现有表与 `RagSessionService.saveConversation`，无新增长连接、无新表、天然持久化、天然带租户 RLS |
+
+##### 落点：事件解耦，方向仍是 `web → {workflow, rag}`
+
+`RagSessionService` 在 rag，而 **rag 不依赖 workflow**（§2.2），`WorkflowApprovalService` 在 workflow 也调不到 rag。故沿用本设计一贯的手法 —— **与 `WorkflowDefinitionChangedEvent` 完全同构的事件解耦**：
+
+- **事件 `WorkflowCompletedEvent` 定义在 `common/event`**：携带 `instanceId / graphId / graphName / tenantId / originSessionId / originUserId / terminalStatus(COMPLETED|REJECTED) / outputText / latencyMs`。不含 FAILED —— 理由见「写回内容与边界」。
+- **workflow 侧只发事件**：`WorkflowApprovalService` 的三个 resume 终态点用现有 `ApplicationEventPublisher` 发布。无监听者时天然是 no-op，因此 `doc-publish-approval` 等无会话来源的图**行为零变化**，不需要额外的 `ObjectProvider` 判空。
+- **web 侧监听并落库**（web 同时依赖 workflow + rag）：新增 `SessionWorkflowResultListener`，内部调 `RagSessionService.saveConversation`。
+
+刻意不引入 `WorkflowResultSink` 接口：本场景只有一个消费方，且事务时机正是关键约束，事件 + `@TransactionalEventListener` 一个机制同时解决"跨模块解耦"和"提交后执行"，再加一层 SPI 接口属于多余抽象。
+
+**必须在事务提交后执行，且失败只记日志**：`approve` 带 `@Transactional`，若在事务内写会话，会话写失败会连带回滚审批决策 —— 而 `resume` 已把图跑到终点、checkpoint 不可回滚，会形成"审批被回滚但工作流已完成"的错乱状态。用 `@TransactionalEventListener(phase = AFTER_COMMIT)`，异常 `catch` 后 `log.warn`，**绝不向审批链路抛出**。
+
+触发点穷举（实测：`instanceService.resume(...)` 的**生产调用方只有 3 个**，全部在 `WorkflowApprovalService`，且都处在 `@Transactional` 方法内）：`approve:91`、`reject:116`、`resumeRetry:140`。三处都必须是事件发布点，漏一处就漏一种终态。`WorkflowReconcileJob.expireTask` **不** 调 resume（只把任务置过期），故超时过期不产生会话回写 —— 第一期如实接受该行为并在 README 声明，不扩范围。
+
+##### 数据变更：`workflow_instance` 加两列
+
+```sql
+ALTER TABLE %1$s.workflow_instance ADD COLUMN IF NOT EXISTS origin_session_id VARCHAR(128);
+ALTER TABLE %1$s.workflow_instance ADD COLUMN IF NOT EXISTS origin_user_id    BIGINT;
+```
+
+写入时机：`WorkflowInstanceService.start` 里与 `TENANT_CONTEXT` 快照同源，取 `TenantContext.getSessionId()` / `getUserId()`。**非 Agent 发起的图（如 `doc-publish-approval`）两列为 NULL，监听器直接跳过**，现有语义零变化。RLS 策略不变（列级不新增策略需求）。挂载点与 `workflow_definition` 表同处：`TenantServiceImpl.createTenantSchema` + `SchemaMigrationConfig`（缺一即存量租户写入报错）。
+
+##### 写回内容与边界
+
+| 情形 | 是否回写 | 回传文本 |
+|---|---|---|
+| 审批通过并跑到终点 | ✅ | `[工作流结果] <graph name>：\n<__final_output__>` |
+| 审批拒绝且图跑到终点 | ✅ | `[工作流结果] <graph name>：审批未通过，流程终止。理由：<decision_reason>` |
+| resume 后**再次中断**（多个 `interrupt`） | ❌ 不写回 | 等最终态，否则用户在中间态收到无意义消息 |
+| resume **抛异常** | ❌ **拿不到，第一期如实接受** | 见下 |
+| 审批任务超时过期（`WorkflowReconcileJob.expireTask`） | ❌ 不调 resume | 第一期不回写，README 声明 |
+
+**为什么 resume 失败拿不到（实测，不要写成"能回写"）**：`WorkflowInstanceService.resume` 的 catch 是 `throw new RuntimeException("workflow resume failed", e)`（`:127-129`），**不把实例置 FAILED**；`approve` 的 catch 随即 `atomicRollbackToPending` 并抛 `ResumeFailedException` → **事务回滚** → `@TransactionalEventListener(AFTER_COMMIT)` 不触发。
+
+因此第一期对"执行失败"这一格**不做回写**，改为两处既有可见性兜底：审批人在审批中心看到 `ResumeFailedException` 并可走 `resumeRetry`；发起人侧的观感是"一直待审批"。若要做到失败也回写，得先改 `resume` 的异常语义与 `approve` 的补偿策略 —— 那是审批链路的既有行为变更，超出本期范围，列入 §9。
+
+`saveConversation` 的 `query` 传固定说明串、`answer` 传上述文本、`tokensInput/Output` 传 0、`latencyMs` 传实例总耗时。
+
+**两个必须知会的副作用**：
+
+1. 追加的行会进入 `getRecentSessionDetail` 的上下文窗口，即**后续对话会把工作流结果当作历史喂给 LLM**。这是期望行为（用户能追问结果细节），但意味着 `__final_output__` 的体积直接进入后续 token 成本 —— DSL 作者需对 `end.outputVariable` 的内容规模负责。
+2. 这些行会出现在按会话导出的问答记录里，且 `feedback` 默认 0。第一期**不加 `role`/`msg_type` 列**区分来源，用 `[工作流结果]` 前缀标识；若第二期需要按类型过滤或统计，届时 `ALTER TABLE` 增列（与 §9 第 5 条同一处置原则）。
+
+##### 用户可见性说明（写进返回文本，不能只写文档）
+
+`WorkflowTool` 中断时的返回文本必须显式包含"结果去向"，例如：
+
+> 工作流已执行至[人工审核]节点，实例 ID=123，等待主管审批。**审批通过后结果会自动出现在本会话中，请刷新查看。**
+
+仅说"审批后自动继续"不足以让用户知道去哪看结果（S7 的完整形态）。
 
 ### 5.3 判断②：`WorkflowTool.requiresApproval()` 返回 true
 
@@ -416,6 +605,10 @@ Agent 链路里工作流失败一律返回「给 LLM 看的可读文本」，让
 | `http` 目标不在白名单 | 直接拒绝，不发起连接，返回明确原因 | `HttpNodeHandler` |
 | 编译失败（handler 缺失 / spec 与表内容不一致） | `IllegalStateException`，日志带 graphId+tenantId，**不缓存失败结果** | `JsonGraphCompiler` |
 | 定义更新后读到旧图/旧工具集 | 事务提交后发事件 → 图缓存全局失效 + Agent 实例单租户失效 | §3.4 |
+| `condition` 表达式求值抛异常 | 实例 `FAILED`，**不静默走 `else`**（`else` 是业务分支，不能兼作错误兜底） | `ConditionNodeHandler` |
+| 路由值缺失或 handle 不在路由表 | 走 `fallbackTarget`（源节点首条出边）。校验期已保证正常 DSL 不触发 | `WorkflowGraphRegistry.compile` |
+| resume 抛异常 | 任务回滚 `PENDING`、事务回滚，**不回写会话**（`AFTER_COMMIT` 不触发）。审批中心可见 + `resumeRetry` | 现有逻辑，见 §5.2.2 |
+| 工作流跑到终点/拒绝 | 事务提交后发 `WorkflowCompletedEvent` → 追加会话消息；写失败仅 `log.warn` | §5.2.2 |
 | 租户上下文缺失 | 返回错误文本，不进入工作流；Agent 取默认实例（仅共享工具） | `WorkflowTool` / `TenantAgentCache` |
 | 工具调用审计 | `AgentToolRegistry.executeTool` 已有异步审计（`actionType=MCP_TOOL`）；工作流工具经 `AggregatedToolCallbackProvider` 同样落审计 | 复用现有 |
 | Agent 实例缓存超上限 | LRU 淘汰，仅日志 INFO，不影响正确性 | `TenantAgentCache` |
@@ -432,25 +625,26 @@ Agent 链路里工作流失败一律返回「给 LLM 看的可读文本」，让
 
 | 测试类 | 覆盖 |
 |---|---|
-| `GraphSpecValidatorTest` | 正常串行图；缺 `start`；多 `start`；无 `end`；孤立节点；悬空边；未知 type；前向 `{{var}}` 引用；无条件扇出（拒绝） |
-| `JsonGraphCompilerTest` | spec → GraphDef 的节点/边/`interruptBefore`/`nodeRoles` 映射；条件边生成 `_route_<nodeId>` 路由键；handler 缺失报错 |
-| `VariableResolverTest` | `{{input}}`；`{{nodeId_output.field}}`；缺失变量；null 值；自引用；嵌套路径越界 |
-| `ConditionNodeHandlerTest` | SpEL true/false；表达式非法；受限上下文下 `T(...)`/`new` 被拒 |
+| `GraphSpecValidatorTest` | 正常串行图；缺 `start`；多 `start`；无 `end`；孤立节点；悬空边；未知 type；前向 `{{var}}` 引用；`end.outputVariable` 指向上游不可达/不存在变量（拒绝）；无条件扇出（拒绝）；**混合 handle 出边（部分有 `sourceHandle`，拒绝）**；**非 `condition` 节点多出边（拒绝）**；**`condition` 出边 handle 集合 ≠ `{case_0..case_{n-1}, else}`（多写/少写/重复，各一例拒绝）** |
+| `JsonGraphCompilerTest` | spec → GraphDef 的节点/边/`interruptBefore`/`nodeRoles` 映射；**条件边路由表是 `handle → target` 而非 identity**（断言 `routes.get("case_0")` 等于目标节点 id，防实现者写成 identity）；**同一源节点的出边整体只进 `edges()` 或 `conditionalEdges()` 之一**；`end` 节点编译成 `StateGraph.END`；handler 缺失报错；**产出的 `NodeAction` 一律经租户快照基类包装（§2.3）** |
+| `VariableResolverTest` | `{{input}}`；`{{input.field}}`；`{{nodeId_output.field}}`；缺失变量；null 值；自引用；嵌套路径越界 |
+| `ConditionNodeHandlerTest` | 第一个 true 分支胜出并输出 `case_<下标>`；全 false 输出 `else`；表达式求值抛异常 → **节点抛异常而非回落 `else`**；受限上下文下 `T(...)`/`new` 被拒 |
 | `TemplateNodeHandlerTest` / `SetVarNodeHandlerTest` | 渲染正确性；string→number 转换失败边界；多中断场景 `review_<nid>` 与 `userInput`/`review` 双键注入 |
-| `HttpNodeHandlerTest` | 白名单放行；白名单外拒绝；内网/回环地址拒绝；`file://` 拒绝；熔断降级返回文本 |
-| `WorkflowToolTest` | schema 透传；`requiresApproval()` 为 true；租户缺失返回错误文本；中断时返回说明文本而非阻塞 |
+| `HttpNodeHandlerTest` | 白名单放行；白名单外拒绝；内网/回环地址拒绝；`file://` 及其他非 http(s) scheme 拒绝；重定向不被跟随；熔断降级返回文本 |
+| `WorkflowToolTest` | schema 透传；`requiresApproval()` 为 true；租户缺失返回错误文本；中断时返回说明文本而非阻塞且文本含"结果会自动出现在本会话"（§5.2.2） |
 | `WorkflowToolSourceTest` | 仅返回 `ENABLED` 定义；DISABLED 不出现；查询异常降级为空列表 |
-| `WorkflowDefinitionServiceTest` | 撞内置 graphId 拒绝；非法 spec 不落库；更新后发事件且事件带正确变更类型 |
+| `WorkflowDefinitionServiceTest` | 撞内置 graphId 拒绝；非法 spec 不落库；更新后发事件且事件带正确变更类型与 tenantId |
 | `TenantAgentCacheTest` | 同租户复用同一实例；不同租户实例工具集互不含对方工作流；`invalidate` 后重建；LRU 超上限淘汰 |
 | `AggregatedToolCallbackProviderTenantScopedTest` | 无租户上下文时只返回共享工具；有租户时追加该租户工作流工具；审批门仍生效。**注意命名**：`AggregatedToolCallbackProviderTenantTest` 已存在（commit `4b4da18`，验租户快照跨线程传播与还原），**不可复用该名**，否则会把既有回归覆盖掉 |
+| `SessionWorkflowResultListenerTest` | 完成 → 按 `originSessionId`/`originUserId` 调 `saveConversation` 且文本带 `[工作流结果]` 前缀；`originSessionId` 为 null（非 Agent 发起）→ 跳过；写库抛异常 → 吞掉并 `log.warn`，不向上传播 |
 
 ### 7.2 集成测试
 
 | 测试类 | 覆盖 |
 |---|---|
-| `WorkflowDefinitionDdlIT` | 建租户后表存在、RLS 生效、租户 A 读不到租户 B 的定义 |
-| `JsonGraphWorkflowIT` | DB 读定义 → 编译 → 跑到 interrupt → 审批 → resume 完成，全链路带 checkpoint |
-| `TenantAgentIsolationIT` | 两个租户各建一个工作流，断言各自 Agent 工具集只含自己的、且互相看不到对方 graphId |
+| `WorkflowDefinitionDdlIT` | 建租户后表存在、RLS 生效、租户 A 读不到租户 B 的定义；**`workflow_instance.origin_session_id` / `origin_user_id` 两列在存量租户迁移后存在（§5.2.2「数据变更」，与 S1 同类风险）** |
+| `JsonGraphWorkflowIT` | DB 读定义 → 编译 → 跑到 interrupt → 审批 → resume 完成，全链路带 checkpoint；**并断言完成后发起人会话新增一行 `[工作流结果]`（§5.2.2 端到端）** |
+| `TenantAgentIsolationIT` | 两个租户各建一个工作流，断言各自 Agent 工具集只含自己的、且互相看不到对方 graphId；**并断言 `AgentToolRegistry.hasTool(租户工作流 graphId) == false`（S10）** |
 
 ### 7.3 验证范围（窄化执行）
 
@@ -482,10 +676,10 @@ scripts/check-module-deps.sh        # R1 依赖方向机器校验
 |---|---|---|---|
 | S1 | 新表漏挂 `SchemaMigrationConfig` → 存量租户 500；且应用身份对租户 schema 无 CREATE，无法运行时自建 | 严重 | DDL 单一来源 + 两处挂载 + `WorkflowDefinitionDdlIT` 兜底 |
 | S2 | 漏 `FORCE ROW LEVEL SECURITY`/policy → 跨租户读定义（内含提示词与内部接口地址，属敏感数据） | 严重 | 与 `workflow_instance` 同构 + IT 断言跨租户不可见（R2） |
-| S3 | `http` 节点是 SSRF 入口 | 严重 | 新增配置 `app.workflow.http-allowed-hosts`（逗号分隔，白名单式，默认空=全部拒绝），参照 `ExecuteTool` 的 `app.trusted-dirs` 白名单思路；解析后拒绝私有/回环/链路本地地址；禁 `file://`、禁重定向跟随 |
+| S3 | `http` 节点是 SSRF 入口 | 严重 | 新增配置 `app.workflow.http-allowed-hosts`（逗号分隔，白名单式，默认空=全部拒绝），参照 `ExecuteTool` 的 `app.trusted-dirs` 白名单思路；解析后拒绝私有/回环/链路本地地址；禁 `file://`、禁重定向跟随。**实现约束（实测）**：全仓 pom **无 Apache HttpClient5 依赖**，RestClient 仅 `SpringAiTimeoutConfig` 与 `SiliconFlowRerankClient` 两处使用，故本节点必须**自建显式配置的 `RestClient`**，不得复用容器里现成的那个。是否跟随重定向**取决于底层工厂**：`SimpleClientHttpRequestFactory`（`HttpURLConnection`）同协议自动跟随，`JdkClientHttpRequestFactory` 默认 `Redirect.NEVER`。因此"禁重定向"不能只写一句话，必须钉死工厂选型并显式设策略；`file://` 同理 —— `SimpleClientHttpRequestFactory` 对 `file:` URL 经 `URL.openConnection()` 能真的读到本地文件，仅做 URI 解析校验不够，须在发起连接前按 scheme 白名单（只允许 `http`/`https`）拒绝 |
 | S4 | `condition` 的 SpEL 等于代码执行 | 严重 | 用 `SimpleEvaluationContext`，禁 `T(...)`/`new`/bean 引用，只允许字面量与 state 变量比较 |
 | S5 | 租户级定义热更与在跑实例混用不同版本图 | 警告 | 第一期接受该行为并在文档声明；第二期由版本管理闭环 |
-| S6 | `agent` 节点内可再调工作流工具 → 无限递归 | 警告 | `ToolNodeHandler`/`AgentNodeHandler` 的工具白名单排除所有 `WorkflowTool` 实例（按类型判定，不靠命名约定），递归深度限 1 |
+| S6 | `agent` 节点内可再调工作流工具 → 无限递归 | 警告 | **必须规定子 agent 的工具来源，光写"排除 WorkflowTool"不够**：`AgentNodeHandler` 若图省事走 `TenantReactAgentProvider.agentFor(tenantId)` 拿现成实例，而该实例的工具集按 §5.5 定义**本来就包含本租户全部 `WorkflowTool`**，白名单形同虚设。规定：`ToolNodeHandler` 与 `AgentNodeHandler` 的工具源**只能是 `AgentToolRegistry`**（全局注册表，因 S10 天然不含 `WorkflowTool`），并显式禁止注入 `TenantReactAgentProvider` / `TenantToolCallbackProvider`；另按类型判定排除（不靠命名约定）+ 递归深度限 1 兜底 |
 | S7 | 中断语义变化：工作流中断不阻塞，用户可能误以为流程已结束 | 警告 | 返回文本必须显式带「等待审批」「实例 ID」；README 与 API 文档同步说明 |
 | S8 | 每租户 Agent 实例导致内存/重建成本上升 | 警告 | 有界 LRU + 命中率日志；实例构建复用现有逻辑，不引入新分配模式 |
 | S9 | 定义 `description` 写不好 → LLM 选错或永不选中 | 建议 | 创建接口强制非空；第二期提供「试跑」端点辅助调优 |
@@ -500,6 +694,7 @@ scripts/check-module-deps.sh        # R1 依赖方向机器校验
 3. 定义版本与发布状态机、SSE 节点级进度、失败步骤 `retry-step`。
 4. 并行/循环节点（需先解除 `AgentConfig.java:89-93` 的单线程约束，属独立议题）。
 5. 平台级共享定义 + 租户覆盖（本期**不预留** `source`/`is_builtin` 列，避免无用字段；届时用 `ALTER TABLE` 增列即可）。
+6. resume 失败也回写会话：需先改 `WorkflowInstanceService.resume` 的异常语义（失败时置实例 FAILED 而非只抛 `RuntimeException`）与 `WorkflowApprovalService.approve` 的补偿策略，使失败终态能进入 `AFTER_COMMIT` 事件（§5.2.2）。
 
 ---
 
