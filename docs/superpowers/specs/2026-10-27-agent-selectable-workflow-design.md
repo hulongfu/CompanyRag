@@ -1,8 +1,8 @@
 # Agent 可选工作流（DB 定义 + JSON DSL + 租户级 Agent 实例）设计
 
-- **版本**：v1.5
+- **版本**：v1.6
 - **日期**：2026-10-27
-- **状态**：DRAFT_FOR_REVIEW（v1.0 四节设计经用户逐节确认后，自审发现「租户级定义 × 全局工具注册表」冲突，用户拍板选每租户一套 ReactAgent 实例，v1.1 据此重构 §2/§4/§5/§6/§7/§8；v1.2 为写实现计划做事实核查，补掉 4 处可行性偏差；v1.3 按外部评审复核修订 6 处，其中 3 处为严重：条件边路由语义与参考实现背离（§3.3）、中断结果无人回传（§5.2.2）、跨模块事件监听器无落点（§4.3.1）；**v1.4 按第二轮外部评审再修订 6 处，其中 3 处为严重：LLM 工具路径审计缺口被误写成「复用现有」（§6.1 / S12）、DDL 挂载方案与本仓真实的三处同步点不符（§3.1 / S1）、`condition` 表达式的文本替换写法会使集合类变量求值失真（§3.3.3）；另修正 reject 语义（§5.2.2 / S11）、租户快照基类下沉列为独立前置 PR（§2.3）、SpEL 受限上下文与可读性要求的矛盾（S4）**；**v1.5 按第三轮评审修订：1 处实质逻辑缺口 —— 事件发布必须按 `WorkflowResult.interrupted()` 判定，否则多 `interrupt` 场景会提前回写假完成（§5.2.2「发布条件」+ 新增测试类）；1 处守卫补强 —— S1 原「双兜底」实际只覆盖 TEMPLATE，新增 init.sql / V7 与 TEMPLATE 的包含式文本比对断言（§3.1 / §7.1 / S1），并如实声明 `WorkflowDefinitionDdlIT` 未覆盖生产 V7 路径（§7.2）；另修 3 处事实勘误：`listTools()` 非 `getAllTools()`（§4.3）、`StreamingAgentExecutor` 阻塞 `:81` / 流式 `:273` 非 `:60`（§5.5）、`OverAllState.value` 为三重载（§3.3.4）**）
+- **状态**：DRAFT_FOR_REVIEW（v1.0 四节设计经用户逐节确认后，自审发现「租户级定义 × 全局工具注册表」冲突，用户拍板选每租户一套 ReactAgent 实例，v1.1 据此重构 §2/§4/§5/§6/§7/§8；v1.2 为写实现计划做事实核查，补掉 4 处可行性偏差；v1.3 按外部评审复核修订 6 处，其中 3 处为严重：条件边路由语义与参考实现背离（§3.3）、中断结果无人回传（§5.2.2）、跨模块事件监听器无落点（§4.3.1）；**v1.4 按第二轮外部评审再修订 6 处，其中 3 处为严重：LLM 工具路径审计缺口被误写成「复用现有」（§6.1 / S12）、DDL 挂载方案与本仓真实的三处同步点不符（§3.1 / S1）、`condition` 表达式的文本替换写法会使集合类变量求值失真（§3.3.3）；另修正 reject 语义（§5.2.2 / S11）、租户快照基类下沉列为独立前置 PR（§2.3）、SpEL 受限上下文与可读性要求的矛盾（S4）**；**v1.5 按第三轮评审修订：1 处实质逻辑缺口 —— 事件发布必须按 `WorkflowResult.interrupted()` 判定，否则多 `interrupt` 场景会提前回写假完成（§5.2.2「发布条件」+ 新增测试类）；1 处守卫补强 —— S1 原「双兜底」实际只覆盖 TEMPLATE，新增 init.sql / V7 与 TEMPLATE 的包含式文本比对断言（§3.1 / §7.1 / S1），并如实声明 `WorkflowDefinitionDdlIT` 未覆盖生产 V7 路径（§7.2）；另修 3 处事实勘误：`listTools()` 非 `getAllTools()`（§4.3）、`StreamingAgentExecutor` 阻塞 `:81` / 流式 `:273` 非 `:60`（§5.5）、`OverAllState.value` 为三重载（§3.3.4）；**v1.6 按第四轮评审修订：1 处守卫落地前提修正 —— 三处一致性守卫须读取仓库根 `./sql/`，但该目录不在 common 测试 classpath，改为在 `company-rag-common/pom.xml` 显式挂载 `./sql/` 为 testResource 并以 `classpath:` 读取（§3.1「读文件的前提」/ §7.1），杜绝「取不到文件」与「真缺抄字段」混为一谈的 flaky 失败；另补 3 处低危：`WorkflowApprovalService` 发布前须显式读实例的 `origin_session_id/origin_user_id` 填入事件（§5.2.2）、V7 落点措辞改为仓库根 `./sql/migrations/`（§2.2）、`AggregatedToolCallbackProvider` 裸 `ObjectMapper` 记为可选优化（§4.3）**）
 - **范围**：第一期。画布编辑器、版本管理、SSE 节点进度、失败步骤重试明确推迟到第二期。
 - **关联文档**：
   - `2026-10-19-workflow-infra-design.md` —— 本设计的地基。其 §1.3 非目标列的「JSON 图定义 / 动态图（本期图由 Java 代码定义）」正是本设计要补的那一块。
@@ -124,7 +124,7 @@ web      → agent, document, rag, tenant, workflow
 | `company-rag-workflow` | `dsl/` 包（DSL 模型、校验器、handler SPI、编译器、变量解析器、`HandlerContext`）、`WorkflowDefinitionService`、定义实体与 Mapper、能力无关 handler ×8、`WorkflowGraphRegistry` 新增 `hasDef()`/`invalidate()` 与 `GraphDef.conditionalEdges()`（§3.3，向后兼容）、`WorkflowKeys.FINAL_OUTPUT`（§3.2）、**租户快照节点基类下沉（§2.3）**、`resilience4j-spring-boot3` 库依赖 |
 | `company-rag-rag` | `AggregatedToolCallbackProvider` 改造为支持租户维度取工具；**新增工具调用审计（§6.1，覆盖 LLM 路径全部工具，含既有共享工具）**；`TenantToolCallbackProvider` 实现；新增 `WorkflowDefinitionRefresher` 监听器（§4.3.1）；删除 `ReactAgentToolRefresher`（反射刷新通道，§4.3） |
 | `company-rag-web` | `WorkflowTool`、`WorkflowToolSource`（实现 `TenantToolSource`）、跨模块 handler ×3、`SessionWorkflowResultListener`（监听 `WorkflowCompletedEvent` 回写会话，§5.2.2）、`WorkflowDefinitionController` |
-| `company-rag-bootstrap` | **Java 代码零改动**（DDL 折叠进 `WorkflowDdl.TEMPLATE` 后，既有 `migrateWorkflowTables()` 自动覆盖，§3.1）。但**部署面有改动**：`sql/init.sql` 追加同构表与两列、新增 `sql/migrations/V7__workflow_definition.sql`、`deploy-log.md` 增一条「生产须由 DBA 以 superuser 执行 V7」前置项（§3.1 第 3 同步点） |
+| `company-rag-bootstrap` | **Java 代码零改动**（DDL 折叠进 `WorkflowDdl.TEMPLATE` 后，既有 `migrateWorkflowTables()` 自动覆盖，§3.1）。但**部署面有改动**：**仓库根 `./sql/init.sql`**（与 V6 同目录的纯部署目录，非模块文件夹）追加同构表与两列、新增**仓库根 `./sql/migrations/V7__workflow_definition.sql`**、`deploy-log.md` 增一条「生产须由 DBA 以 superuser 执行 V7」前置项（§3.1 第 3 同步点） |
 
 ### 2.3 节点 handler SPI 与归属
 
@@ -228,8 +228,25 @@ ALTER TABLE %1$s.workflow_instance ADD COLUMN IF NOT EXISTS origin_user_id    BI
 `WorkflowDdlTest` 只断言 `WorkflowDdl.build(...)` 渲染出的**字符串**，而 `sql/init.sql` 与 `V7` 是**手抄副本**，二者与 TEMPLATE 之间没有任何自动化校验 —— 手抄漂移只能靠人眼，而这正是本仓已记录的既有病灶：`docs/known-improvements-inventory.md` D2 明确写了「历史上出现过"部署漂移"（Flyway 被 exclude）……后续新增列仍需三处同步」。因此本设计追加一条守卫（不新建测试类，仍加在 `WorkflowDdlTest`）：
 
 - 从 `WorkflowDdl.build("tenant_a")` 渲染结果中取出 `workflow_definition` 的**列定义集合**（列名 + 类型 token）与 `workflow_instance` 的两条 `origin_*` 列；
-- 读取 `sql/init.sql` 与本设计新增的 `sql/migrations/V7__workflow_definition.sql` 的**文本**（测试用 classpath/相对路径读文件，读不到即失败），断言 TEMPLATE 里每个「列名 + 类型」**逐条出现**在两份 SQL 中（TEMPLATE 为基准的**包含式**校验，方向单一，不要求双向全文等值 —— 两份 SQL 各自带 `DO ... LOOP` / `format('%I')` 包装与索引/GRANT 差异，全文比对无意义且脆）；
+- 读取 `./sql/init.sql` 与本设计新增的 `./sql/migrations/V7__workflow_definition.sql` 的**文本**（**必须以 `classpath:` 读取、与 CWD 解耦**，见下方「读文件的前提」），断言 TEMPLATE 里每个「列名 + 类型」**逐条出现**在两份 SQL 中（TEMPLATE 为基准的**包含式**校验，方向单一，不要求双向全文等值 —— 两份 SQL 各自带 `DO ... LOOP` / `format('%I')` 包装与索引/GRANT 差异，全文比对无意义且脆）；
 - 该断言的失败信息要指明「TEMPLATE 有、init.sql 或 V7 缺」，即实现期最常见的漏抄方向。
+
+**读文件的前提（B-new）：`./sql/` 不在 common 测试 classpath 内，必须先显式挂载这一层**，且必须用 `classpath:` 读取、与 CWD/相对路径解耦，否则守卫会在 SQL 完全正确时也 flaky 失败，把这个危险的失败语义和「真缺抄字段」混为一谈。
+
+- 实测位置：`WorkflowDdlTest` 在 `company-rag-common/src/test/java/...`，而 `sql/init.sql` / `sql/migrations/` 在**仓库根 `./sql/`**，属于纯部署目录；Flyway 的 `classpath:db/migration`（bootstrap 资源，已 exclude、只到 V4）与 `./sql/migrations/` 是**两个不同目录**，均不进 common 测试 classpath。`company-rag-common/pom.xml` 当前无任何 `<testResources>` 配置，走默认 `src/test/resources`。
+- 实现：在 `company-rag-common/pom.xml` 显式声明两组 `<testResource>`，把仓库根 `./sql/` 挂进 common 测试 classpath。**必须保留默认的 `src/test/resources` 那一组，否则会覆盖默认行为**，示例：
+
+```xml
+<testResources>
+  <testResource><directory>${project.basedir}/src/test/resources</directory></testResource>
+  <testResource>
+    <directory>${project.basedir}/../sql</directory>
+    <includes><include>init.sql</include><include>migrations/**</include></includes>
+  </testResource>
+</testResources>
+```
+
+- 读取路径随之确定为 `classpath:init.sql` 与 `classpath:sql/migrations/V7__workflow_definition.sql`（挂载目录为 `./sql`，故 classpath 前缀是 `sql/`）。「读不到文件即失败」只应表示仓库结构或 pom 挂载被破坏，不再代表 SQL 内容。
 
 这条是**唯一**能在 CI 拦住 init.sql / V7 漂移的手段；不加则 S1 的"双兜底"实际只覆盖了 TEMPLATE 与 IT 两条路径，第 2、3 同步点仍是裸奔。
 
@@ -445,7 +462,7 @@ sg.addConditionalEdges(ce.from,
 
 ### 4.3 `company-rag-rag`（改造）
 
-- `AggregatedToolCallbackProvider` —— 工具来源从「`registry.listTools()` 全量遍历再 `getTool(name)` 取实例」（实测 `:53` 起，`listTools()` 返回 `List<Map<String,Object>>` 元信息，provider 并不调 `getAllTools()`）改为「共享工具 + `List<TenantToolSource>` 按租户追加」。`getToolCallbacks()` 无租户上下文时**只返回共享工具**（安全默认值，宁少不多）。构造函数实测现为 **3 参**（`AgentToolRegistry` / `McpClientRegistry` / `ToolApprovalService`，`:39-46`），改造后变 **5 参**（新增 `List<TenantToolSource>` 与 `AuditLogService`，后者用于 §6.1 新增审计），需同步改既有 `AggregatedToolCallbackProviderTenantTest:69` 的 `new AggregatedToolCallbackProvider(...)` 调用点。
+- `AggregatedToolCallbackProvider` —— 工具来源从「`registry.listTools()` 全量遍历再 `getTool(name)` 取实例」（实测 `:53` 起，`listTools()` 返回 `List<Map<String,Object>>` 元信息，provider 并不调 `getAllTools()`）改为「共享工具 + `List<TenantToolSource>` 按租户追加」。`getToolCallbacks()` 无租户上下文时**只返回共享工具**（安全默认值，宁少不多）。构造函数实测现为 **3 参**（`AgentToolRegistry` / `McpClientRegistry` / `ToolApprovalService`，`:39-46`），改造后变 **5 参**（新增 `List<TenantToolSource>` 与 `AuditLogService`，后者用于 §6.1 新增审计），需同步改既有 `AggregatedToolCallbackProviderTenantTest:69` 的 `new AggregatedToolCallbackProvider(...)` 调用点。**可选优化（非本设计引入，顺带一提）**：`:45` 的 `new ObjectMapper()` 是既有的裸 mapper（无注入、不可 mock、无日期/时区策略），改造构造函数时若把 `ObjectMapper` 一并改为注入参数，§6.1 审计与工具入参序列化就更可测；不做也不阻塞，仅作建议。
 - `TenantToolCallbackProvider` —— **接口定义在 agent**（`tool/TenantToolCallbackProvider`：`List<ToolCallback> getToolCallbacks(Long tenantId)`），**实现落在 rag**。原因：`TenantAgentCache` 在 agent 模块，而 agent 不依赖 rag（§2.2），只能依赖 agent 内的接口，由 rag 提供实现、Spring 注入，与 `TenantToolSource` 同一套 SPI 手法。实现内部复用 `AggregatedToolCallbackProvider` 的 `AgentTool → ToolCallback` 转换与审批门、租户快照还原、审计（§6.1，**属本设计新增，非既有**）等横切逻辑，**保持同一处不分叉**：两个入口必须共用同一段 `AgentTool → ToolCallback` 转换代码，否则租户维度入口会再次漏掉审批门或审计。
 - `ReactAgentToolRefresher` —— **整体废弃并删除**。实测它只有一个 `@EventListener`，监听 `McpToolRegistryChangedEvent`（`:50-54`），无其它触发方（`refreshFromCurrentRegistry()` 的生产调用方仅此一处）。它存在的唯一理由是「单例 ReactAgent 的工具集在 Bean 构建时被值快照冻结，无法换工具」，于是反射改 `llmNode` / `toolNode` / `llmNode.chatOptions` 三处私有字段 —— 类注释自己写明 `AgentLlmNode` 的工具来源是构建时固化的 `chatOptions`，不刷它则新增工具永远被 `filterToolCallbacks` 交集过滤掉。多实例化后这个前提消失：工具集变更 = 让对应租户实例失效、下次请求按新工具集重建。反射通道（含 `ReactAgentToolRefresherTest`）随之删除，去掉一处随框架升级即失效的脆弱点。**Skill 侧无需补偿**：技能由 `AgentConfig` 里 `FileSystemSkillRegistry` 扫目录构建，该反射类从未触碰技能注册表，不存在被删掉的热加载通道。
 
@@ -557,7 +574,7 @@ sg.addConditionalEdges(ce.from,
 `RagSessionService` 在 rag，而 **rag 不依赖 workflow**（§2.2），`WorkflowApprovalService` 在 workflow 也调不到 rag。故沿用本设计一贯的手法 —— **与 `WorkflowDefinitionChangedEvent` 完全同构的事件解耦**：
 
 - **事件 `WorkflowCompletedEvent` 定义在 `common/event`**：携带 `instanceId / graphId / graphName / tenantId / originSessionId / originUserId / terminalStatus(COMPLETED|REJECTED) / outputText / decisionReason / latencyMs`。`terminalStatus` 取自**审批判决**而非实例状态（见「写回内容与边界」）；不含 FAILED —— 理由见同节。
-- **workflow 侧只发事件**：`WorkflowApprovalService` 的三个 resume 终态点用现有 `ApplicationEventPublisher` 发布。无监听者时天然是 no-op，因此 `doc-publish-approval` 等无会话来源的图**行为零变化**，不需要额外的 `ObjectProvider` 判空。
+- **workflow 侧只发事件**：`WorkflowApprovalService` 的三个 resume 终态点用现有 `ApplicationEventPublisher` 发布。**发布前必须先显式读实例填 `originSessionId` / `originUserId`**：事件在 workflow 模块发布，而这两列在 `workflow_instance` 表上（审批人那次请求的 `TenantContext` 里没有发起人身份，唯一来源是启动时落库的那两列），故发布路径应为「`resume()` 返回 `!interrupted()` → 查 `workflow_instance.origin_session_id/origin_user_id` → 连同 `decision` 判定出的 `terminalStatus` 一起 `publishEvent`」。漏这一步会回写时 `originSessionId` 恒为 null、消息永远落不进发起人会话。无监听者时天然是 no-op，因此 `doc-publish-approval` 等无会话来源的图**行为零变化**，不需要额外的 `ObjectProvider` 判空。
 - **web 侧监听并落库**（web 同时依赖 workflow + rag）：新增 `SessionWorkflowResultListener`，内部调 `RagSessionService.saveConversation`。
 
 刻意不引入 `WorkflowResultSink` 接口：本场景只有一个消费方，且事务时机正是关键约束，事件 + `@TransactionalEventListener` 一个机制同时解决"跨模块解耦"和"提交后执行"，再加一层 SPI 接口属于多余抽象。
@@ -732,7 +749,7 @@ Agent 链路里工作流失败一律返回「给 LLM 看的可读文本」，让
 | `AggregatedToolCallbackProviderTenantScopedTest` | 无租户上下文时只返回共享工具；有租户时追加该租户工作流工具；审批门仍生效。**注意命名**：`AggregatedToolCallbackProviderTenantTest` 已存在（commit `4b4da18`，验租户快照跨线程传播与还原），**不可复用该名**，否则会把既有回归覆盖掉 |
 | `SessionWorkflowResultListenerTest` | 完成 → 按 `originSessionId`/`originUserId` 调 `saveConversation` 且文本带 `[工作流结果]` 前缀；`originSessionId` 为 null（非 Agent 发起）→ 跳过；写库抛异常 → 吞掉并 `log.warn`，不向上传播 |
 | `WorkflowApprovalServiceResumeEventTest` | **按 `WorkflowResult` 决定是否发事件（§5.2.2「发布条件」）**：`resume` 返回 `completed()` + `decision=true` → 发 1 条 `COMPLETED`；返回 `completed()` + `decision=false` → 发 1 条 `REJECTED`；**返回 `interrupted()` → 一条都不发**（多 `interrupt` 场景防提前回写）；`resumeRetry` 路径同样按判决定 `terminalStatus`。三处调用点（`approve` / `reject` / `resumeRetry`）逐一覆盖 |
-| `WorkflowDdlTest`（**既有类，扩展**） | 该类现已是「三处结构单一来源」的守卫（`build_containsBothTablesAndKeyParts` 等）。需追加两组断言：**(a) TEMPLATE 自身** —— `workflow_definition` 建表与 RLS / policy / GRANT 渲染到每个限定名、两条 `ADD COLUMN IF NOT EXISTS ... origin_session_id` / `origin_user_id` 存在、**无残留 `%s` 占位符**（沿用该类既有 `PLACEHOLDER` 正则）；**(b) 三处同步（§3.1「三处一致性必须有机器守卫」）** —— 读 `sql/init.sql` 与 `sql/migrations/V7__workflow_definition.sql` 文本，断言 TEMPLATE 的每个列名+类型逐条出现，读不到文件即失败。这是唯一能在 CI 拦住 DDL 漂移的自动化点（S1） |
+| `WorkflowDdlTest`（**既有类，扩展**） | 该类现已是「三处结构单一来源」的守卫（`build_containsBothTablesAndKeyParts` 等）。需追加两组断言：**(a) TEMPLATE 自身** —— `workflow_definition` 建表与 RLS / policy / GRANT 渲染到每个限定名、两条 `ADD COLUMN IF NOT EXISTS ... origin_session_id` / `origin_user_id` 存在、**无残留 `%s` 占位符**（沿用该类既有 `PLACEHOLDER` 正则）；**(b) 三处同步（§3.1「三处一致性必须有机器守卫」）** —— 以 `classpath:init.sql` / `classpath:sql/migrations/V7__workflow_definition.sql` 读取（**前置：`company-rag-common/pom.xml` 按 §3.1「读文件的前提」挂载 `./sql/` 为 testResource**，否则会因取不到文件而 flaky 失败），断言 TEMPLATE 的每个列名+类型逐条出现，读不到文件即失败。这是唯一能在 CI 拦住 DDL 漂移的自动化点（S1） |
 
 ### 7.2 集成测试
 
