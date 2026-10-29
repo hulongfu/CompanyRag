@@ -207,6 +207,31 @@ CREATE POLICY tenant_isolation_wf_task ON workflow_approval_task
     USING (tenant_id = current_tenant_id())
     WITH CHECK (tenant_id = current_tenant_id());
 
+-- Agent 可选工作流：租户自建流程定义（结构单一来源：WorkflowDdl.TEMPLATE，逐字段一致）
+CREATE TABLE IF NOT EXISTS workflow_definition (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
+    graph_id VARCHAR(128) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    description VARCHAR(1000),
+    input_schema TEXT,
+    spec_json TEXT NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_def_graph_id ON workflow_definition (graph_id);
+ALTER TABLE workflow_instance ADD COLUMN IF NOT EXISTS origin_session_id VARCHAR(128);
+ALTER TABLE workflow_instance ADD COLUMN IF NOT EXISTS origin_user_id BIGINT;
+ALTER TABLE workflow_definition ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workflow_definition FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation_wf_definition ON workflow_definition;
+CREATE POLICY tenant_isolation_wf_definition ON workflow_definition
+    FOR ALL TO company_rag_app
+    USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());
+GRANT SELECT, INSERT, UPDATE, DELETE ON workflow_definition TO company_rag_app;
+GRANT USAGE, SELECT ON SEQUENCE workflow_definition_id_seq TO company_rag_app;
+
 -- 行级安全策略（移除 postgres 后门，增加 WITH CHECK + FORCE RLS）
 -- 注意：vector_store 表不使用 RLS，仅通过 Schema 隔离
 ALTER TABLE rag_document ENABLE ROW LEVEL SECURITY;

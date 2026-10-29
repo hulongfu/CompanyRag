@@ -1,11 +1,14 @@
 package com.company.rag.common.constant;
 
 /**
- * 通用审批工作流两张表的 DDL 单一来源。
+ * 通用审批工作流三张表的 DDL 单一来源。
  *
- * <p>存在理由：workflow 两表此前只在新建租户时创建（{@code TenantServiceImpl.createTenantSchema}），
+ * <p>存在理由：workflow 三表此前只在新建租户时创建（{@code TenantServiceImpl.createTenantSchema}），
  * 存量租户与启动兜底 runner 需要同一份结构。两处各写一份必然漂移（列名/类型/索引不一致），
  * 故与 {@link EvalRegressionReportDdl} 同款做法：模板放 common，调用方只渲染 schema。</p>
+ *
+ * <p>三张表为 {@code workflow_instance} / {@code workflow_approval_task} /
+ * {@code workflow_definition}（Agent 可选工作流的租户自建流程定义）。</p>
  *
  * <p>模板内占位全部为索引式 {@code %1$s} 且都等于同一 schemaName，
  * 切勿改成普通 {@code %s} 多参展开（只会填第一个，其余残留导致
@@ -54,6 +57,24 @@ public final class WorkflowDdl {
             CREATE UNIQUE INDEX IF NOT EXISTS idx_%1$s_wf_task_pending_doc ON %1$s.workflow_approval_task (document_id)
                 WHERE status = 'PENDING' AND document_id IS NOT NULL;
 
+            CREATE TABLE IF NOT EXISTS %1$s.workflow_definition (
+                id BIGSERIAL PRIMARY KEY,
+                tenant_id BIGINT NOT NULL,
+                graph_id VARCHAR(128) NOT NULL,
+                name VARCHAR(255) NOT NULL,
+                description VARCHAR(1000),
+                input_schema TEXT,
+                spec_json TEXT NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                created_at TIMESTAMP DEFAULT now(),
+                updated_at TIMESTAMP DEFAULT now()
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_%1$s_wf_def_graph_id ON %1$s.workflow_definition (graph_id);
+
+            -- 发起人回传定位列（Agent 发起时落库；非 Agent 发起为 NULL）
+            ALTER TABLE %1$s.workflow_instance ADD COLUMN IF NOT EXISTS origin_session_id VARCHAR(128);
+            ALTER TABLE %1$s.workflow_instance ADD COLUMN IF NOT EXISTS origin_user_id BIGINT;
+
             ALTER TABLE %1$s.workflow_instance ENABLE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.workflow_instance FORCE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.workflow_approval_task ENABLE ROW LEVEL SECURITY;
@@ -70,6 +91,15 @@ public final class WorkflowDdl {
             GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.workflow_approval_task TO company_rag_app;
             GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_instance_id_seq TO company_rag_app;
             GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_approval_task_id_seq TO company_rag_app;
+
+            ALTER TABLE %1$s.workflow_definition ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE %1$s.workflow_definition FORCE ROW LEVEL SECURITY;
+            DROP POLICY IF EXISTS tenant_isolation_wf_definition ON %1$s.workflow_definition;
+            CREATE POLICY tenant_isolation_wf_definition ON %1$s.workflow_definition
+                FOR ALL TO company_rag_app
+                USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());
+            GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.workflow_definition TO company_rag_app;
+            GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_app;
 
             -- checkpoint 表：结构必须与 graph-core 的 PostgresSaver 内置 DDL 逐字段一致
             -- （表名/列名/类型不可改，saver 按未限定名读写，落点由 search_path 决定）。
@@ -102,7 +132,7 @@ public final class WorkflowDdl {
             GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.GraphCheckpoint TO company_rag_app;
             """;
 
-    /** 渲染指定 schema 的 workflow 两表 DDL（建表 + 索引 + RLS + policy）。 */
+    /** 渲染指定 schema 的 workflow 三表 DDL（建表 + 索引 + 补列 + RLS + policy）。 */
     public static String build(String schemaName) {
         return String.format(TEMPLATE, schemaName);
     }

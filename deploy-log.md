@@ -1482,3 +1482,29 @@ $ git rev-parse HEAD
 
 开关双保险：`DocPublishApprovalTrigger` 监听器自身也读同一开关，配置漏注入时不会误送审。
 
+## 部署依赖（2026-10-27 Agent 可选工作流第一期上线清单）
+
+Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent-selectable-workflow-design.md`）上线时必须满足以下这条，否则功能不可用：
+
+1. **生产环境必须由 DBA 以 superuser 执行 `sql/migrations/V7__workflow_definition.sql`（新建 `workflow_definition` 表 + `workflow_instance` 两列）。**
+   - 原因：Flyway 已在 bootstrap 中被 exclude，V7 不会自动执行；应用侧兜底是启动 runner
+     `SchemaMigrationConfig.migrateWorkflowTables`（渲染 `WorkflowDdl`），但 production 以非属主
+     `company_rag_app` 连接时，`CREATE TABLE / ALTER TABLE / CREATE POLICY` 会因 `must be owner`
+     被 `isOwnerPrivilegeError` 降级为 **warn 并跳过**，结构不会落地。
+   - 后果（不执行时）：启动日志只有 warn，工作流定义接口（读/写 `workflow_definition`）直接报
+     `relation "tenant_xxx.workflow_definition" does not exist`；`workflow_instance` 缺
+     `origin_session_id` / `origin_user_id` 会让审批完成后的发起人回写报列不存在。
+   - V7 内容：逐租户 schema（`LIKE 'tenant_%'` 的 DO LOOP）建 `workflow_definition`（含
+     `idx_<schema>_wf_def_graph_id` 唯一索引）+ `workflow_instance` 补 `origin_session_id`
+     / `origin_user_id` 两列 + RLS（ENABLE + FORCE）/ policy / GRANT（表 DML + 序列 USAGE, SELECT）。
+     `CREATE ... IF NOT EXISTS` 对存量表是 no-op，故两列必须靠 `ADD COLUMN IF NOT EXISTS` 单独补，
+     整体重复执行幂等。
+   - 结构单一来源：`company-rag-common` 模块 `constant.WorkflowDdl`（`TenantServiceImpl.buildWorkflowTableSql`
+     与启动 runner 都渲染它，V7 与其逐字段一致，由
+     `WorkflowDdlTest.initSqlAndV7MigrationContainEveryTemplateColumn` 机器守卫）。
+   - 执行前置检查：先对照 `WorkflowDdl.build('tenant_x')` 的输出做字段预检（列名/类型/索引名/策略名），
+     确认 V7 文本与渲染结果一致再上生产。**IT 只覆盖 runner 路径（应用启动渲染 `WorkflowDdl`），
+     不覆盖本手动执行通道**，故 V7 文本本身只能靠该守卫测试 + 人工预检兜住。
+   - 注意：V7 全量是 DDL（无 DML 回填），因此**整个文件都依赖 superuser**，不存在「应用身份也能跑完」的部分。
+
+
