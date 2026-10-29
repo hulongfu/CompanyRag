@@ -1,10 +1,8 @@
-package com.company.rag.web.workflow;
+package com.company.rag.workflow.engine;
 
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
-import com.company.rag.workflow.engine.NodeAction;
-import com.company.rag.workflow.engine.WorkflowKeys;
 
 import java.util.Map;
 
@@ -15,6 +13,9 @@ import java.util.Map;
  * 请求线程的 {@code TenantContext}（ThreadLocal）不会自动透传，因此必须由
  * {@code start} 时写入 state 的 {@link TenantContextSnapshot} 显式恢复，否则
  * MyBatis 的 search_path 与 RLS 的 app.tenant_id 都会落到默认 schema（R2 风险）。</p>
+ *
+ * <p>自 web 模块下沉：workflow 侧 DSL handler 同样必须经本基类包装（租户快照统一施加于
+ * {@code JsonGraphCompiler}），而 workflow 不得依赖 web，故基类落本模块（只依赖 tenant，方向合法）。</p>
  */
 public abstract class TenantAwareNodeAction implements NodeAction {
 

@@ -2,6 +2,7 @@ package com.company.rag.web.workflow;
 
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.company.rag.tenant.context.TenantContextSnapshot;
+import com.company.rag.workflow.engine.TenantAwareNodeAction;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
