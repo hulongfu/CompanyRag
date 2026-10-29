@@ -144,4 +144,26 @@ class GraphSpecValidatorTest {
                 e("c", "d", "else"), e("a", "end_1", null), e("b", "end_1", null), e("d", "end_1", null))))
                 .filteredOn(msg -> msg.contains("c")).isEmpty();
     }
+
+    @Test
+    void approvedReferenceAllowedWhenInterruptIsUpstream() {
+        // S11 硬约束要求 interrupt 之后用 condition 判 approved 分流，该写法必须能通过保存期校验
+        assertThat(errors(List.of(
+                n("s1", "start", null),
+                n("g", "interrupt", Map.of("approverRole", "manager")),
+                n("c", "condition", Map.of("conditions", List.of(Map.of("expression", "{{approved}}")))),
+                n("end_1", "end", Map.of("outputVariable", "g_output"))),
+                List.of(e("s1", "g", null), e("g", "c", null), e("c", "end_1", "case_0"), e("c", "end_1", "else"))))
+                .isEmpty();
+    }
+
+    @Test
+    void approvedReferenceRejectedWithoutInterruptUpstream() {
+        // 审批之前 approved 尚未注入，引用它运行期只会渲染成空串 → 保存期拒绝
+        assertThat(errors(List.of(n("s1", "start", null),
+                n("l", "llm", Map.of("userPrompt", "判决{{approved}}")),
+                n("end_1", "end", Map.of("outputVariable", "l_output"))),
+                List.of(e("s1", "l", null), e("l", "end_1", null))))
+                .anySatisfy(msg -> assertThat(msg).contains("l").contains("approved"));
+    }
 }

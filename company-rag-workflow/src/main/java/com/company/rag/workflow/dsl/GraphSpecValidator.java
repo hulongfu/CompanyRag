@@ -217,13 +217,19 @@ public class GraphSpecValidator {
             }
             Set<String> ancestors = topology.ancestorsOf(node.id());
             Set<String> declaredVars = upstreamSetVarKeys(ancestors, byId);
+            // 只有祖先里有 interrupt，resume 才会往 state 注入 approved；审批之前引用它必然取到 null
+            boolean approvedAvailable = ancestors.stream()
+                    .map(byId::get)
+                    .anyMatch(a -> a != null && TYPE_INTERRUPT.equals(a.type()));
             for (String text : collectStrings(config(node))) {
                 for (String path : PLACEHOLDER_SCANNER.scanPlaceholders(text)) {
-                    if (!isReachable(path, node.id(), ancestors, byId, declaredVars)) {
+                    if (!isReachable(path, node.id(), ancestors, byId, declaredVars, approvedAvailable)) {
                         errors.add("节点 " + node.id() + " 引用了上游不可达的变量 {{" + path
                                 + "}}：只允许 input、上游节点输出 <上游节点id>" + WorkflowKeys.OUTPUT_SUFFIX
                                 + "、上游 interrupt 的 " + WorkflowKeys.REVIEW_PREFIX + "<上游节点id>"
-                                + "，或上游 setvar 声明的变量名（前向引用运行期只会渲染成空串）");
+                                + "、上游 setvar 声明的变量名"
+                                + "，或审批判决 " + WorkflowKeys.APPROVED + "（需存在 interrupt 上游）"
+                                + "（前向引用运行期只会渲染成空串）");
                     }
                 }
             }
@@ -260,10 +266,15 @@ public class GraphSpecValidator {
 
     /** path 首段是否在该节点执行前就已存在于 state。 */
     private boolean isReachable(String path, String selfId, Set<String> ancestors,
-                                Map<String, NodeSpec> byId, Set<String> declaredVars) {
+                                Map<String, NodeSpec> byId, Set<String> declaredVars,
+                                boolean approvedAvailable) {
         String head = path.split("\\.")[0];
         if (WorkflowKeys.INPUT.equals(head) || declaredVars.contains(head)) {
             return true;
+        }
+        // 审批判决是引擎注入的保留键（S11 要求 interrupt 后用 condition 判 approved 分流）
+        if (WorkflowKeys.APPROVED.equals(head)) {
+            return approvedAvailable;
         }
         if (head.endsWith(WorkflowKeys.OUTPUT_SUFFIX)) {
             String ownerId = ownerOfOutputKey(head);
