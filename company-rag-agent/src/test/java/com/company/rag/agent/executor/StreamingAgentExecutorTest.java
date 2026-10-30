@@ -24,14 +24,19 @@ import org.springframework.ai.chat.messages.UserMessage;
 class StreamingAgentExecutorTest {
 
     private ReactAgent reactAgent;
+    private TenantReactAgentProvider tenantReactAgentProvider;
     private ToolCallRecorder recorder;
     private StreamingAgentExecutor executor;
 
     @BeforeEach
     void setUp() {
         reactAgent = mock(ReactAgent.class);
+        // 执行器改为按租户就近取实例，测试里统一返回同一个 mock，
+        // 保持原有断言（工具上下文、租户快照透传等）不变
+        tenantReactAgentProvider = mock(TenantReactAgentProvider.class);
+        when(tenantReactAgentProvider.agentFor(any())).thenReturn(reactAgent);
         recorder = new ToolCallRecorder();
-        executor = new StreamingAgentExecutor(reactAgent, recorder,
+        executor = new StreamingAgentExecutor(tenantReactAgentProvider, recorder,
                 new com.company.rag.agent.stream.NodeOutputMapper(),
                 new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     }

@@ -54,6 +54,7 @@ class StreamingAgentExecutorStreamTest {
     private static final String SESSION_ID = "session-1";
 
     private ReactAgent reactAgent;
+    private TenantReactAgentProvider tenantReactAgentProvider;
     private CompiledGraph compiledGraph;
     private ToolCallRecorder recorder;
     private SimpleMeterRegistry meterRegistry;
@@ -64,10 +65,13 @@ class StreamingAgentExecutorStreamTest {
     @BeforeEach
     void setUp() {
         reactAgent = mock(ReactAgent.class);
+        // 执行器按当前线程租户就近取实例；测试统一返回同一 mock，事件断言不受影响
+        tenantReactAgentProvider = mock(TenantReactAgentProvider.class);
+        when(tenantReactAgentProvider.agentFor(any())).thenReturn(reactAgent);
         compiledGraph = mock(CompiledGraph.class);
         recorder = mock(ToolCallRecorder.class);
         meterRegistry = new SimpleMeterRegistry();
-        executor = new StreamingAgentExecutor(reactAgent, recorder, new NodeOutputMapper(), meterRegistry);
+        executor = new StreamingAgentExecutor(tenantReactAgentProvider, recorder, new NodeOutputMapper(), meterRegistry);
         when(reactAgent.getAndCompileGraph()).thenReturn(compiledGraph);
         when(recorder.captureToolContext()).thenReturn("ctx");
         when(recorder.usedTool(anyString())).thenReturn(true);
