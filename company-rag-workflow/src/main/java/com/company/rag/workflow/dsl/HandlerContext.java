@@ -15,7 +15,6 @@ public record HandlerContext(VariableResolver resolver) {
 
     /** 把「纯逻辑函数」包装成带租户上下文的图节点动作 */
     public NodeAction wrap(NodeSpec spec, Function<Map<String, Object>, Map<String, Object>> logic) {
-        VariableResolver r = resolver;
         return new TenantAwareNodeAction() {
             @Override
             public String nodeId() {
