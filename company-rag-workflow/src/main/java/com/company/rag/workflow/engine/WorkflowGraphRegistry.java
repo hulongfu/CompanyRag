@@ -102,8 +102,9 @@ public class WorkflowGraphRegistry {
     /** 租户级（DSL）图定义：defs 是全局命名空间，租户定义绝不能放进去（同 graphId 不同租户内容不同） */
     private final Map<String, GraphDef> tenantDefs = new ConcurrentHashMap<>();
 
-    /** DSL 定义的按租户兜底加载器（workflow 内部实现，setter 注入防与 @Bean 的构造环；可缺省） */
-    private GraphDefSource defSource;
+    /** DSL 定义的按租户兜底加载器（workflow 内部实现，setter 注入防与 @Bean 的构造环；可缺省）。
+     *  volatile：setDefSource 在容器装配期写、请求线程经 compile 读，显式保证可见性。 */
+    private volatile GraphDefSource defSource;
 
     public WorkflowGraphRegistry(DataSource delegateDataSource) {
         this.delegateDataSource = delegateDataSource;
@@ -232,11 +233,13 @@ public class WorkflowGraphRegistry {
         if (ce.routes == null || ce.routes.isEmpty()) {
             return ce.fallbackTarget;
         }
+        // 兜底 target 不在任何 route 上 = 定义损坏，静默选任意分支会错路，宁可拒绝编译
         return ce.routes.entrySet().stream()
                 .filter(e -> e.getValue() != null && e.getValue().equals(ce.fallbackTarget))
                 .map(Map.Entry::getKey)
                 .findFirst()
-                // fallbackTarget 不在任何 route 上（理论上不会发生，编译器取首条出边 target）：退化为任一合法 handle
-                .orElseGet(() -> ce.routes.keySet().iterator().next());
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "conditional edge from=" + ce.from + " fallbackTarget=" + ce.fallbackTarget
+                                + " not found in routes " + ce.routes));
     }
 }

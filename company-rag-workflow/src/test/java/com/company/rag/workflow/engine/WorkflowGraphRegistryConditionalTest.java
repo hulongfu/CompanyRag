@@ -68,9 +68,10 @@ class WorkflowGraphRegistryConditionalTest {
     /**
      * DSL（defSource）定义绝不能进 defs 全局命名空间：hasDef 只认 Java 注册，
      * 且不得反向触发 defSource（否则等于把按租户加载的定义污染进共享命名空间）。
+     * 注：真正的「按租户缓存」在 compile 私有路径里，由 Task 7 的 DynamicGraphDefSource 集成测试覆盖。
      */
     @Test
-    void defSourceFallbackIsCachedPerTenant() {
+    void dslDefsNeverLeakIntoGlobalHasDef() {
         WorkflowGraphRegistry registry = new WorkflowGraphRegistry(null);
         AtomicInteger loads = new AtomicInteger();
         registry.setDefSource(graphId -> {
