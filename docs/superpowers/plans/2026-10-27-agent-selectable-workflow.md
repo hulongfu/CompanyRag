@@ -1851,8 +1851,12 @@ public class DynamicGraphDefSource implements WorkflowGraphRegistry.GraphDefSour
             DataSource dataSource,
             org.springframework.beans.factory.ObjectProvider<com.company.rag.workflow.dsl.DynamicGraphDefSource> defSourceProvider) {
         WorkflowGraphRegistry registry = new WorkflowGraphRegistry(dataSource);
-        // ObjectProvider.getIfAvailable()：单元测试手工 new registry 时无 DB 依赖也能跑
-        defSourceProvider.getIfAvailable().ifPresent(registry::setDefSource);
+        // getIfAvailable() 返回可空 bean（不是 Optional，不能链式 ifPresent）：
+        // 单元测试手工 new registry、或本模块脱离 DB 单独装配时不炸
+        DynamicGraphDefSource defSource = defSourceProvider.getIfAvailable();
+        if (defSource != null) {
+            registry.setDefSource(defSource);
+        }
         registry.register(demoApprovalGraphDef());
         return registry;
     }
