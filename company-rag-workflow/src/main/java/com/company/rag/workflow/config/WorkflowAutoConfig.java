@@ -2,9 +2,11 @@ package com.company.rag.workflow.config;
 
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.StateGraph;
+import com.company.rag.workflow.dsl.DynamicGraphDefSource;
 import com.company.rag.workflow.engine.NodeAction;
 import com.company.rag.workflow.engine.WorkflowGraphRegistry;
 import com.company.rag.workflow.engine.WorkflowKeys;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -26,8 +28,16 @@ public class WorkflowAutoConfig {
     public static final String DEMO_GRAPH_ID = "demo-approval";
 
     @Bean
-    public WorkflowGraphRegistry workflowGraphRegistry(DataSource dataSource) {
+    public WorkflowGraphRegistry workflowGraphRegistry(
+            DataSource dataSource,
+            ObjectProvider<DynamicGraphDefSource> defSourceProvider) {
         WorkflowGraphRegistry registry = new WorkflowGraphRegistry(dataSource);
+        // setter 注入而非构造注入：defSource 依赖 compiler/mapper，构造注入会与 registry 的 @Bean 形成装配环。
+        // getIfAvailable() 返回可空 bean（非 Optional）：单测手工 new registry、或本模块脱离 DB 单独装配时不炸。
+        DynamicGraphDefSource defSource = defSourceProvider.getIfAvailable();
+        if (defSource != null) {
+            registry.setDefSource(defSource);
+        }
         registry.register(demoApprovalGraphDef());
         return registry;
     }
