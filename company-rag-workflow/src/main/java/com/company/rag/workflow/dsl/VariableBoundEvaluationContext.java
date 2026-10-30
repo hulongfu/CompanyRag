@@ -1,9 +1,12 @@
 package com.company.rag.workflow.dsl;
 
+import org.springframework.core.convert.TypeDescriptor;
+import org.springframework.expression.AccessException;
 import org.springframework.expression.BeanResolver;
 import org.springframework.expression.ConstructorResolver;
 import org.springframework.expression.EvaluationContext;
 import org.springframework.expression.IndexAccessor;
+import org.springframework.expression.MethodExecutor;
 import org.springframework.expression.MethodResolver;
 import org.springframework.expression.OperatorOverloader;
 import org.springframework.expression.PropertyAccessor;
@@ -16,9 +19,11 @@ import org.springframework.expression.spel.SpelMessage;
 import org.springframework.expression.spel.support.DataBindingMethodResolver;
 import org.springframework.expression.spel.support.SimpleEvaluationContext;
 
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 只读 + 变量绑定的 SpEL 上下文（计划 F18）。
@@ -31,7 +36,10 @@ import java.util.Map;
  *
  * <p>同时必须放行「属性读取 + 集合实例方法调用」，否则 {@code {{kb_1_output}}.size() > 1}
  * 这类条件示例全部失效，故委托 {@code SimpleEvaluationContext.forReadOnlyDataBinding()
- * .withMethodResolvers(DataBindingMethodResolver.forInstanceMethodInvocation())}。</p>
+ * .withMethodResolvers(...)}。但 {@code DataBindingMethodResolver} 只挡 static 方法、
+ * <b>不挡实例变更方法</b>（实测 {@code #v0.clear()} / {@code #v0.add('c')} 会被放行并真的改掉
+ * state 里的 List），而 condition 语义是「求值」不是「改状态」，一旦篡改会污染同实例后续节点
+ * 与 checkpoint。因此这里用 {@link ReadOnlyMethodResolver} 拦掉集合/Map 的变更方法名。</p>
  *
  * <p>为什么自建而不是直接用 {@code SimpleEvaluationContext}：它签名上有 {@code setVariable}
  * 但运行期明确拒绝命名变量（Spring 有意不支持），而 condition 必须把 {@code {{path}}} 绑定为
@@ -45,7 +53,7 @@ public final class VariableBoundEvaluationContext implements EvaluationContext {
 
     public VariableBoundEvaluationContext(Map<String, Object> variables) {
         this.delegate = SimpleEvaluationContext.forReadOnlyDataBinding()
-                .withMethodResolvers(DataBindingMethodResolver.forInstanceMethodInvocation())
+                .withMethodResolvers(new ReadOnlyMethodResolver())
                 .build();
         // 变量值可为 null（区分「路径缺失」与「值为 null」无意义），LinkedHashMap 允许 null 值
         this.variables = variables == null ? Map.of() : new LinkedHashMap<>(variables);
@@ -123,5 +131,33 @@ public final class VariableBoundEvaluationContext implements EvaluationContext {
     @Override
     public boolean isAssignmentEnabled() {
         return false;
+    }
+
+    /**
+     * 拒绝集合/Map 的变更方法，其余委托 {@code DataBindingMethodResolver.forInstanceMethodInvocation()}
+     * （它本身只挡 static 方法）。返回 null 即「本解析器不认领」，SpEL 最终报 EL1004E 方法找不到，
+     * 由 condition 按 false 处理。
+     */
+    private static final class ReadOnlyMethodResolver implements MethodResolver {
+
+        private final MethodResolver delegate = DataBindingMethodResolver.forInstanceMethodInvocation();
+
+        private static final Set<String> MUTATING_METHODS = Set.of(
+                "add", "addAll", "remove", "removeAll", "removeIf", "removeRange", "retainAll", "clear",
+                "set", "sort", "push", "pop", "offer", "poll",
+                "addFirst", "addLast", "offerFirst", "offerLast", "pollFirst", "pollLast",
+                "put", "putAll", "putIfAbsent", "merge", "compute", "computeIfAbsent", "computeIfPresent",
+                "replace", "replaceAll");
+
+        @Override
+        public MethodExecutor resolve(EvaluationContext context, Object target, String name,
+                                      List<TypeDescriptor> arguments) throws AccessException {
+            // 只对 Collection/Map 目标按名字拦截：String.replaceAll 这类不可变类型上的同名方法不受影响；
+            // subList(x,y).clear() 这类链式变更同样被挡（返回值仍是 List）
+            if ((target instanceof Collection || target instanceof Map) && MUTATING_METHODS.contains(name)) {
+                return null;
+            }
+            return delegate.resolve(context, target, name, arguments);
+        }
     }
 }
