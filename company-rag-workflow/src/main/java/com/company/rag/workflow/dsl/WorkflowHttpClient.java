@@ -27,9 +27,19 @@ import java.util.stream.Collectors;
 public class WorkflowHttpClient {
 
     private final Set<String> allowedHosts;
-    private final RestClient restClient = RestClient.create();
+    private final RestClient restClient;
 
     public WorkflowHttpClient(@Value("${app.workflow.http-allowed-hosts:}") String allowedHostsCsv) {
+        // 重定向必须关：白名单只校验首跳 URL，若跟随 302，白名单内的站点一句话就能把请求
+        // 引进内网（SSRF 经典绕过）。同时设超时，避免外部服务挂死工作流执行线程。
+        java.net.http.HttpClient httpClient = java.net.http.HttpClient.newBuilder()
+                .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
+                .connectTimeout(java.time.Duration.ofSeconds(5))
+                .build();
+        org.springframework.http.client.JdkClientHttpRequestFactory requestFactory =
+                new org.springframework.http.client.JdkClientHttpRequestFactory(httpClient);
+        requestFactory.setReadTimeout(java.time.Duration.ofSeconds(10));
+        this.restClient = RestClient.builder().requestFactory(requestFactory).build();
         // 空串 split 后仍有一个空元素，先判 blank，保证「未配置 = 空集合 = 拒绝一切」
         this.allowedHosts = allowedHostsCsv == null || allowedHostsCsv.isBlank()
                 ? Set.of()
@@ -42,10 +52,19 @@ public class WorkflowHttpClient {
     /** @return 响应体；host 不在白名单时返回明确错误文本（不抛穿，让 DSL 下游 condition 可判） */
     public String exchange(String method, String url, Map<String, String> headers, String body) {
         String host;
+        String scheme;
         try {
-            host = java.net.URI.create(url).getHost();
+            java.net.URI uri = java.net.URI.create(url);
+            host = uri.getHost();
+            scheme = uri.getScheme();
         } catch (Exception e) {
             return "HTTP 节点 URL 非法: " + url;
+        }
+        // 只放行 http/https：URI.create("file:///x").getHost() 为 null 已被下一行挡，
+        // 但显式判协议可挡住 jar://、gopher:// 等带 host 的非常规协议
+        if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
+            log.warn("[workflow-http] 拒绝非 http(s) 协议 | scheme={} | url={}", scheme, url);
+            return "HTTP 节点仅支持 http/https 协议: " + scheme;
         }
         if (host == null || !allowedHosts.contains(host.toLowerCase(Locale.ROOT))) {
             log.warn("[workflow-http] 拒绝白名单外请求 | host={} | url={}", host, url);
