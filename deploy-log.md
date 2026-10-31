@@ -1530,4 +1530,50 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
      不覆盖本手动执行通道**，故 V7 文本本身只能靠该守卫测试 + 人工预检兜住。
    - 注意：V7 全量是 DDL（无 DML 回填），因此**整个文件都依赖 superuser**，不存在「应用身份也能跑完」的部分。
 
+---
+
+### Git Push #27
+
+- record_no:              27
+- push_time:              2026-10-31T22:15:00+08:00
+- commit_type:            Test + Ci
+- task_id:                0000
+- task_name:              修复「集成测试从未被执行」与「本地门禁退化为全量」两个系统性缺陷
+- commit_hash:            d848d7756d50994f87e686dc02d0e0a9b12eb18e（test(surefire)）
+                          cefa800439300ce75d65abb900ce87512dba949a（ci(verify)）
+- branch:                 main
+- remote:                 gitee 成功；origin(github) 网络不可达失败
+- staged_files:
+  - pom.xml（修改 - surefire includes 显式声明默认四项 + `**/*IT.java`）
+  - company-rag-document/.../pipeline/DocumentPublishApprovalPipelineIT.java（修改 - 补 `@Tag("integration-test")`）
+  - scripts/run-it.sh（修改 - 两处 `-Dtest=` 点名带 tag 的类时补 `-DexcludedGroups=`）
+  - scripts/verify.sh（修改 - `changed_modules` 基线优先取 `VERIFY_BASE`）
+  - .githooks/pre-push（修改 - 从 hook stdin 的 `<remote_oid>` 注入 `VERIFY_BASE`）
+
+- result:                两个系统性缺陷已修复并推送 gitee 成功（`git ls-remote gitee refs/heads/main` = `cefa800` 与本地一致）；github(origin) 仍因网络无法连接失败（`Failed to connect to github.com port 443`，与 #22/#23/#25/#26 同类），待网络恢复后补推 `git push origin main`。
+
+  **缺陷一：集成测试从未被执行（严重）**。surefire 默认 includes 只匹配 `Test*` / `*Test` / `*Tests` / `*TestCase`，**不含 `*IT`**。因此所有 `*IT` 在 `mvn test` 与 `-Pintegration-test` 下都永不被发现——连文件都不进候选集，`-Pintegration-test` 这个 profile 对 `*IT` 一直是失效的，只能靠 `-Dtest=XxxIT` 手工点名才生效。本期 4 个 IT 共 20 个用例从写完到合并**从未真跑过一次**，直接掩盖两个真实问题：(1) 生产缺陷——`InterruptionMetadata.node()` 语义是「最后一个已执行完的节点」而非被 `interruptBefore` 拦住的门节点，用 `im.node()` 查 `approverRole` 必然回落默认 `manager`，DSL 声明 `finance_manager` 的审批门把任务派给 `manager`（**越权级**）；(2) `WorkflowDefinitionDdlIT` 按 `"GraphThread"` 查 `information_schema` 属断言假阴性——DDL 未加双引号，PG 折叠为小写 `graphthread`。
+
+  **缺陷二：本地门禁退化为全量（严重）**。`verify.sh` 的 `changed_modules` 用 `@{upstream}` 当三点 diff 基线，而 `main` 的 upstream 指向常年推不上去的 `origin/main`，基线落后 168 个提交（这些提交其实早已推到 gitee），相对它 diff 等于全仓改动 → 门禁每次退化为 10 模块 `install` + 全量测试，实测 300s / 900s 两次超时被终止，等于没有门禁。
+
+  修复要点与踩坑：
+  1. `includes` **显式声明会整体替换默认值**，故必须原样拷贝默认四项再加 `*IT.java`。仓库里 `TestRagConfig.java`（`@SpringBootConfiguration`，无 `@Test`）正命中 `**/Test*.java`，只写三项会让这类命名的文件静默不再参与——已按四项全拷贝处理。
+  2. 给 `DocumentPublishApprovalPipelineIT` 补 tag 是**新发现机制的必要配套**：它无 `it.pg` 守卫、会起 Testcontainers，一旦被发现却不排除，默认 `mvn test` 就会因无 Docker 断构建。反之 `AuditLogTenantIsolationIT` **不该**打 tag——它有 `@EnabledIfSystemProperty(it.pg)` 守卫、与同类 `RlsIsolationTest` 范式一致，打 tag 只会新增「静默跑 0 个」陷阱面（过程中先加后撤）。
+  3. 顺带发现并修掉 `run-it.sh` 的同类静默假绿：`-Dtest=` 点名带 tag 的类却没清 `excludedGroups`，配合 `failIfNoSpecifiedTests=false` 会跑 0 个测试仍报成功（`--all` 分支当时正是此状态）。
+  4. 门禁基线改用 pre-push stdin 的 `<remote_oid>`（本次推送目标的远端当前 tip），语义上就是最准确的基线；手工执行无 `VERIFY_BASE` 时退回原 `@{upstream}` 兜底。
+
+  验证（均为实跑）：
+  - 默认全仓 `mvn -o clean test` → **961 tests / 0 failures / 0 errors / 7 skipped**，BUILD SUCCESS（146 份 surefire 报告汇总）。原基线为 960/6，**+1/+1 恰为 `AuditLogTenantIsolationIT` 的 1 个方法首次被发现并被 `it.pg` 守卫跳过**，证明既无静默丢失、也未把 IT 放进默认执行。
+  - `-Pintegration-test` **不带** `-Dtest=` 跑 document 模块 → 123 = 115 + 8，`DocumentPublishApprovalPipelineIT` 被**自动发现并执行**（8 例全绿），证明发现机制真正生效。
+  - 默认 `mvn test` 下 document 模块 115 例不含该 IT、workflow/web/bootstrap 三模块 119/124/0 例均不含 IT，证明带 tag 的 IT 仍被正确排除。
+  - 基线修复前后对比（同一工作区）：基线 = `origin/main` 推导出**全部 10 个模块**；基线 = `gitee/main` tip 推导出 **`company-rag-document` 一个**。`VERIFY_BASE` 实跑 `verify.sh` → 门禁通过且只跑受影响模块；本次推送 pre-push 走真实链路，门禁正常通过。
+
+  **风险点**：
+  - `*IT` 进入 includes 后，凡**无守卫且无 tag** 的新 IT 都会在默认 `mvn test` 中被执行，可能因缺 Docker / 缺真库断构建。已在 pom 注释写入配套约束「所有 `*IT` 必须打 `@Tag("integration-test")`（或用 `@IntegrationTest` 组合注解）」，后续新增 IT 需遵守。
+  - `-Pintegration-test` 现在会真的执行 Testcontainers 类 IT，无 Docker 环境跑该 profile 将失败——这是从「假绿」变「真红」的预期行为变化。
+  - 本次仅改测试发现与门禁推导，**未触碰任何业务代码与数据库结构**，不影响部署形态；上线仍须满足上方 V7 手动执行清单。
+  - `VERIFY_BASE` 依赖 `git cat-file -e` 能在本地解析远端 oid；若本地缺该对象则自动退回 `@{upstream}` 兜底，不会误判为「无改动」。
+
+  本记录仅为 Git Push 证据，不构成发布/部署证据。
+
 
