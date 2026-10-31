@@ -9,4 +9,24 @@
 set -uo pipefail
 
 cd "$(git rev-parse --show-toplevel)" || exit 1
+
+# pre-push 的 stdin 每行形如：
+#   <local_ref> <local_oid> <remote_ref> <remote_oid>
+# remote_oid 即「本次推送目标分支在远端的当前 tip」，用它当受影响模块的推导基线最准确。
+# 为什么不能只看 @{upstream}：本仓库 origin(GitHub) 常年因网络推不上去，
+# 本地 main 的 upstream 又指向 origin/main，于是基线永远落后上百个提交
+# （那些提交其实早已推到 gitee），三点 diff 退化成全仓改动，
+# 门禁每次都变成全模块 install + 全量测试，慢到超时、等于没有门禁。
+while read -r _local_ref _local_oid _remote_ref remote_oid; do
+    [ -z "${remote_oid:-}" ] && continue
+    # 全 0 表示远端分支尚不存在（新建分支），无基线可用，交给 verify.sh 自行兜底
+    case "$remote_oid" in
+        0000000000000000000000000000000000000000) continue ;;
+    esac
+    if git cat-file -e "${remote_oid}^{commit}" 2>/dev/null; then
+        export VERIFY_BASE="$remote_oid"
+        break
+    fi
+done
+
 exec bash scripts/verify.sh

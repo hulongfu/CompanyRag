@@ -36,9 +36,16 @@ step() {
 }
 
 # 从工作区 + 暂存区 + 未推送提交推导受影响模块，避免全仓跑测试
+#
+# 基线选择（VERIFY_BASE 优先）：
+#   VERIFY_BASE 由 pre-push 从 hook stdin 的 <remote_oid> 注入，即「本次推送目标分支的远端当前 tip」，
+#   是最准确的基线。手工执行时无此变量，退回 @{upstream}。
+#   不能无条件用 @{upstream}：origin(GitHub) 常年网络不可达，本地 main 的 upstream 又指向它，
+#   基线会落后上百个提交（这些提交其实早已推到 gitee），三点 diff 退化成全仓改动，
+#   门禁每次变成全模块 install + 全量测试，慢到超时、等于没有门禁。
 changed_modules() {
     local base files
-    base="$(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || echo HEAD)"
+    base="${VERIFY_BASE:-$(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || echo HEAD)}"
     files="$( { git diff --name-only HEAD; git diff --name-only --cached; git diff --name-only "$base"...HEAD 2>/dev/null; } \
         | sort -u | grep '^company-rag-' || true )"
     printf '%s\n' "$files" | cut -d/ -f1 | sort -u | grep '^company-rag-' || true
