@@ -1,6 +1,7 @@
 package com.company.rag.agent.tool;
 
 import com.company.rag.common.model.AuditLogContext;
+import com.company.rag.common.model.AuditLogContexts;
 import com.company.rag.common.service.AuditLogService;
 import com.company.rag.tenant.context.TenantContext;
 import lombok.extern.slf4j.Slf4j;
@@ -89,7 +90,9 @@ public class AgentToolRegistry {
     private void recordToolAudit(String name) {
         try {
             auditLogService.recordAsync(AuditLogContext.builder()
-                    .actionType("MCP_TOOL")
+                    // 统一取自 AuditLogContexts 常量：与 LLM function-calling 路径同一 actionType，
+                    // 原 "MCP_TOOL" 名不副实（本地 AgentTool 与 MCP 工具都走这条显式入口）
+                    .actionType(AuditLogContexts.TOOL_CALL_ACTION)
                     .targetType("tool")
                     .targetId(name)
                     .detail("调用工具：" + name)

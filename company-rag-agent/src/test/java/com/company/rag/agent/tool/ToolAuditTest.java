@@ -2,6 +2,7 @@ package com.company.rag.agent.tool;
 
 import com.company.rag.agent.service.DownloadService;
 import com.company.rag.common.model.AuditLogContext;
+import com.company.rag.common.model.AuditLogContexts;
 import com.company.rag.common.service.AuditLogService;
 import com.company.rag.tenant.context.TenantContext;
 import org.junit.jupiter.api.AfterEach;
@@ -31,7 +32,7 @@ import static org.mockito.Mockito.when;
  * - ExecuteTool.executeCommand 拒绝命令 → 也 recordAsync（detail=拒绝原因）
  * - DatabaseQueryTool.queryDatabase 成功 → recordAsync DATABASE_QUERY
  * - DownloadTool.execute 成功 → recordAsync DOWNLOAD
- * - AgentToolRegistry.executeTool 统一入口 → recordAsync MCP_TOOL
+ * - AgentToolRegistry.executeTool 统一入口 → recordAsync AGENT_TOOL（AuditLogContexts.TOOL_CALL_ACTION）
  */
 class ToolAuditTest {
 
@@ -125,7 +126,7 @@ class ToolAuditTest {
     }
 
     @Test
-    void registryExecuteToolRecordsMcpAudit() {
+    void registryExecuteToolRecordsToolCallAudit() {
         AgentTool tool = mock(AgentTool.class);
         when(tool.getName()).thenReturn("github_read");
         when(tool.execute(any())).thenReturn("ok");
@@ -138,7 +139,7 @@ class ToolAuditTest {
         ArgumentCaptor<AuditLogContext> captor = ArgumentCaptor.forClass(AuditLogContext.class);
         verify(auditLogService).recordAsync(captor.capture());
         AuditLogContext ctx = captor.getValue();
-        assertEquals("MCP_TOOL", ctx.getActionType());
+        assertEquals(AuditLogContexts.TOOL_CALL_ACTION, ctx.getActionType());
         assertTrue(ctx.getDetail().contains("github_read"));
         assertEquals(9L, ctx.getUserId());
         assertEquals("7", ctx.getTenantId());
@@ -169,6 +170,6 @@ class ToolAuditTest {
         assertTrue(result.contains("工具执行失败"));
         ArgumentCaptor<AuditLogContext> captor = ArgumentCaptor.forClass(AuditLogContext.class);
         verify(auditLogService).recordAsync(captor.capture());
-        assertEquals("MCP_TOOL", captor.getValue().getActionType());
+        assertEquals(AuditLogContexts.TOOL_CALL_ACTION, captor.getValue().getActionType());
     }
 }
