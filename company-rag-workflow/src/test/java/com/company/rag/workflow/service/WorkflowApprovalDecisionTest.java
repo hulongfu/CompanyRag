@@ -8,12 +8,15 @@ import com.company.rag.common.security.SecurityUser;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
+import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
+import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -68,7 +71,9 @@ class WorkflowApprovalDecisionTest {
 
         mapper = mock(WorkflowApprovalTaskMapper.class);
         instance = mock(WorkflowInstanceService.class);
-        svc = new WorkflowApprovalService(mapper);
+        svc = new WorkflowApprovalService(mapper,
+                mock(WorkflowInstanceMapper.class), mock(WorkflowDefinitionMapper.class),
+                mock(ApplicationEventPublisher.class));
         ReflectionTestUtils.setField(svc, "instanceService", instance);
         when(mapper.selectById(TASK_ID)).thenReturn(pending());
     }

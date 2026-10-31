@@ -2,13 +2,19 @@ package com.company.rag.workflow.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.company.rag.common.event.WorkflowCompletedEvent;
 import com.company.rag.common.exception.BizException;
 import com.company.rag.common.security.UserContext;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
+import com.company.rag.workflow.domain.model.WorkflowDefinition;
+import com.company.rag.workflow.domain.model.WorkflowInstance;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
+import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
+import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -22,6 +28,11 @@ import java.util.Map;
 public class WorkflowApprovalService {
 
     private final WorkflowApprovalTaskMapper mapper;
+    /** 终态事件需要实例上的 origin 字段与 graphId（不能依赖审批请求的 ThreadLocal） */
+    private final WorkflowInstanceMapper instanceMapper;
+    /** 取定义名给会话消息用；定义可能已删，允许查不到 */
+    private final WorkflowDefinitionMapper definitionMapper;
+    private final ApplicationEventPublisher publisher;
 
     /**
      * 反向依赖 WorkflowInstanceService 以驱动 resume。
@@ -31,8 +42,14 @@ public class WorkflowApprovalService {
      */
     private WorkflowInstanceService instanceService;
 
-    public WorkflowApprovalService(WorkflowApprovalTaskMapper mapper) {
+    public WorkflowApprovalService(WorkflowApprovalTaskMapper mapper,
+                                   WorkflowInstanceMapper instanceMapper,
+                                   WorkflowDefinitionMapper definitionMapper,
+                                   ApplicationEventPublisher publisher) {
         this.mapper = mapper;
+        this.instanceMapper = instanceMapper;
+        this.definitionMapper = definitionMapper;
+        this.publisher = publisher;
     }
 
     @Lazy
@@ -88,8 +105,7 @@ public class WorkflowApprovalService {
             throw new ConflictException("task not pending (concurrent or already decided): " + taskId);
         }
         try {
-            instanceService.resume(t.getInstanceId(), Map.of("approved", decision));
-            return ApproveResult.ok(t.getInstanceId());
+            return resumeAndPublish(t, decision, null);
         } catch (Exception e) {
             atomicRollbackToPending(taskId, tenantId);    // 补偿：APPROVED/REJECTED->PENDING
             throw new ResumeFailedException("resume failed, task rolled back to PENDING for retry", e);
@@ -113,8 +129,7 @@ public class WorkflowApprovalService {
             throw new ConflictException("task not pending (concurrent or already decided): " + taskId);
         }
         try {
-            instanceService.resume(t.getInstanceId(), Map.of("approved", false));
-            return ApproveResult.ok(t.getInstanceId());
+            return resumeAndPublish(t, false, reason);
         } catch (Exception e) {
             atomicRollbackToPending(taskId, tenantId);
             throw new ResumeFailedException("resume failed, task rolled back to PENDING for retry", e);
@@ -137,10 +152,50 @@ public class WorkflowApprovalService {
             throw new ConflictException("task not in PENDING, cannot retry: " + taskId);
         }
         try {
-            instanceService.resume(t.getInstanceId(), Map.of("approved", decision));
-            return ApproveResult.ok(t.getInstanceId());
+            return resumeAndPublish(t, decision, null);
         } catch (Exception e) {
             throw new ResumeFailedException("resume retry failed", e);
+        }
+    }
+
+    /**
+     * resume 终态统一收口：只有跑到终点（interrupted()==false）才发 WorkflowCompletedEvent。
+     * 多 interrupt 图 resume 后再中断属于「继续等人」，不是终态，绝不发事件。
+     * terminalStatus 由判决决定——引擎与实例状态不区分通过/拒绝（reject 同样 resume 到 COMPLETED）。
+     */
+    private ApproveResult resumeAndPublish(WorkflowApprovalTask t, boolean decision, String reason) {
+        WorkflowResult r = instanceService.resume(t.getInstanceId(), Map.of("approved", decision));
+        if (!r.interrupted()) {
+            publishCompleted(t.getInstanceId(), decision, reason, r);
+        }
+        return ApproveResult.ok(t.getInstanceId());
+    }
+
+    private void publishCompleted(Long instanceId, boolean decision, String reason, WorkflowResult r) {
+        try {
+            WorkflowInstance inst = instanceMapper.selectById(instanceId);
+            if (inst == null) {
+                return;
+            }
+            WorkflowDefinition def = definitionMapper.selectByGraphId(inst.getGraphId());
+            String outputText = null;
+            if (decision && r.output() instanceof com.alibaba.cloud.ai.graph.NodeOutput out) {
+                outputText = out.state().value(com.company.rag.workflow.engine.WorkflowKeys.FINAL_OUTPUT)
+                        .map(String::valueOf).orElse(null);
+            }
+            // 时延语义 = 实例创建 → 终态（跨审批等待的真实耗时）；createdAt 缺失时回落 0
+            long latencyMs = inst.getCreatedAt() == null ? 0L
+                    : Math.max(0L, java.time.Duration.between(inst.getCreatedAt(),
+                            java.time.LocalDateTime.now()).toMillis());
+            publisher.publishEvent(new WorkflowCompletedEvent(this, instanceId, inst.getGraphId(),
+                    def != null ? def.getName() : null, inst.getTenantId(),
+                    inst.getOriginSessionId(), inst.getOriginUserId(),
+                    decision ? WorkflowCompletedEvent.TerminalStatus.COMPLETED
+                            : WorkflowCompletedEvent.TerminalStatus.REJECTED,
+                    outputText, reason, latencyMs));
+        } catch (Exception e) {
+            // 事件发布失败不能把审批事务带崩（审批已生效、resume 已成功）
+            log.warn("[workflow-approval] 终态事件发布失败 | instanceId={} | err={}", instanceId, e.toString());
         }
     }
 

@@ -26,4 +26,8 @@ public class WorkflowInstance {
     private String createdBy;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
+    /** 发起人会话（Agent 发起时落库，审批终态回写定位；非 Agent 发起为 null） */
+    private String originSessionId;
+    /** 发起人用户 ID */
+    private Long originUserId;
 }

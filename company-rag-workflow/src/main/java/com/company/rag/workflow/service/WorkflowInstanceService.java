@@ -61,6 +61,9 @@ public class WorkflowInstanceService {
         inst.setGraphId(graphId);
         inst.setStatus("RUNNING");
         inst.setThreadId(threadId);
+        // 发起人回传定位：审批可能在别的请求/别的进程完成，届时只能靠实例上落库的 origin 字段找回会话
+        inst.setOriginSessionId(TenantContext.getSessionId());
+        inst.setOriginUserId(TenantContext.getUserId());
         inst.setCreatedAt(LocalDateTime.now());
         inst.setUpdatedAt(LocalDateTime.now());
         instanceMapper.insert(inst);

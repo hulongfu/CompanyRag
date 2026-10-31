@@ -12,6 +12,7 @@ import com.company.rag.tenant.interceptor.TenantSchemaInterceptor;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.domain.model.WorkflowInstance;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
+import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
 import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
 import com.company.rag.workflow.engine.NodeAction;
 import com.company.rag.workflow.engine.WorkflowGraphRegistry;
@@ -30,6 +31,7 @@ import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -40,6 +42,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
 
 /**
  * 真 PG 集成测试（Testcontainers + 手动 MyBatis 装配）。
@@ -88,7 +91,9 @@ class WorkflowInfraIntegrationTest {
                 st.execute("CREATE TABLE IF NOT EXISTS " + schema + ".workflow_instance ("
                         + "id BIGSERIAL PRIMARY KEY, tenant_id BIGINT NOT NULL, graph_id VARCHAR(128) NOT NULL, status VARCHAR(32) NOT NULL, "
                         + "current_node VARCHAR(128), interrupted_at VARCHAR(128), thread_id VARCHAR(256) NOT NULL, "
-                        + "created_by VARCHAR(64), created_at TIMESTAMP DEFAULT now(), updated_at TIMESTAMP DEFAULT now())");
+                        // origin_* 两列必须与 WorkflowDdl 同步：实体字段一旦映射到 insert，缺列即 42703
+                        + "created_by VARCHAR(64), created_at TIMESTAMP DEFAULT now(), updated_at TIMESTAMP DEFAULT now(), "
+                        + "origin_session_id VARCHAR(128), origin_user_id BIGINT)");
                 st.execute("CREATE TABLE IF NOT EXISTS " + schema + ".workflow_approval_task ("
                         + "id BIGSERIAL PRIMARY KEY, tenant_id BIGINT, instance_id BIGINT, node_id VARCHAR(128), "
                         + "approver_role VARCHAR(64), status VARCHAR(32), payload_json TEXT, "
@@ -113,7 +118,11 @@ class WorkflowInfraIntegrationTest {
         registry = new WorkflowGraphRegistry(hikari);
         registry.register(demoGraphDef());
 
-        approvalService = new WorkflowApprovalService(taskMapper);
+        // 本测试只覆盖实例/审批链路与 checkpoint 隔离，终态事件不在关注点内：
+        // 事件依赖（定义查询、发布器）以 mock 占位，避免为一个构造参数把 MyBatis 装配铺开
+        approvalService = new WorkflowApprovalService(taskMapper,
+                mock(WorkflowInstanceMapper.class), mock(WorkflowDefinitionMapper.class),
+                mock(ApplicationEventPublisher.class));
         instanceService = new WorkflowInstanceService(registry, instanceMapper, taskMapper, approvalService);
         approvalService.setInstanceService(instanceService);
     }

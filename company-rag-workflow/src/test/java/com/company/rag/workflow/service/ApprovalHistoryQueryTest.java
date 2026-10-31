@@ -3,9 +3,12 @@ package com.company.rag.workflow.service;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
+import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
+import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.util.List;
 
@@ -39,7 +42,9 @@ class ApprovalHistoryQueryTest {
         TenantContext.setTenantId(TENANT);
         TenantContext.setSchema("tenant_7");
         mapper = mock(WorkflowApprovalTaskMapper.class);
-        svc = new WorkflowApprovalService(mapper);
+        svc = new WorkflowApprovalService(mapper,
+                mock(WorkflowInstanceMapper.class), mock(WorkflowDefinitionMapper.class),
+                mock(ApplicationEventPublisher.class));
     }
 
     @AfterEach
