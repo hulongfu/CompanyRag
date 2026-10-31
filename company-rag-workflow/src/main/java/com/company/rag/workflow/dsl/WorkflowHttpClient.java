@@ -1,5 +1,6 @@
 package com.company.rag.workflow.dsl;
 
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpMethod;
@@ -49,7 +50,11 @@ public class WorkflowHttpClient {
                         .collect(Collectors.toUnmodifiableSet());
     }
 
-    /** @return 响应体；host 不在白名单时返回明确错误文本（不抛穿，让 DSL 下游 condition 可判） */
+    /**
+     * @return 响应体；host 不在白名单/协议非法时直接返回明确错误文本（属配置拒绝，不进熔断统计），
+     *         真实请求异常经熔断降级后返回「HTTP 节点请求失败」文本，DSL 下游 condition 均可判
+     */
+    @CircuitBreaker(name = "workflow-http", fallbackMethod = "exchangeFallback")
     public String exchange(String method, String url, Map<String, String> headers, String body) {
         String host;
         String scheme;
@@ -81,8 +86,22 @@ public class WorkflowHttpClient {
             }
             return spec.retrieve().body(String.class);
         } catch (Exception e) {
+            // 必须抛穿而不是吞掉：吞掉后 resilience4j 滑窗里全是成功，熔断器永不打开，
+            // 白名单内的站点挂死时会持续占用工作流执行线程。异常统一由 exchangeFallback 转成
+            // 与旧实现完全一致的降级文本，DSL 下游 condition 的判据不变。
             log.warn("[workflow-http] 请求失败 | url={} | err={}", url, e.toString());
-            return "HTTP 节点请求失败: " + e.getMessage();
+            throw new IllegalStateException(e.getMessage(), e);
         }
+    }
+
+    /**
+     * 熔断/异常降级。方法签名必须是「原方法参数 + Throwable」且返回类型一致，resilience4j 才匹配得上。
+     * 降级文本会写进 {@code <nodeId>_output}，让工作流实例继续跑得下去而不是被上游抖动打死。
+     */
+    @SuppressWarnings("unused")
+    private String exchangeFallback(String method, String url, Map<String, String> headers,
+                                    String body, Throwable t) {
+        log.warn("[workflow-http] 熔断/异常降级 | url={} | err={}", url, t.toString());
+        return "HTTP 节点请求失败: " + t.getMessage();
     }
 }
