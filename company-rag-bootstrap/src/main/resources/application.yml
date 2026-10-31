@@ -143,6 +143,9 @@ rag:
       core-pool-size: 4
       max-pool-size: 8
       queue-capacity: 100
+    # 每租户 ReactAgent 实例缓存上限（LRU 淘汰；租户数远小于该值，仅防无界增长）
+    tenant-cache:
+      max-entries: 64
 
   # 会话历史读取窗口
   # 单位 = 轮（turn）：一轮 = 一行用户消息 + 一行助手回答（rag_session 中 Q/A 各占一行）
@@ -308,6 +311,9 @@ app:
   # ExecuteTool 未匹配技能时的默认工作目录（独立沙箱，与项目路径无关，避免污染项目代码）
   # 可被环境变量 AGENT_WORK_DIR 覆盖
   default-work-dir: ${AGENT_WORK_DIR:D:/workspace}
+  workflow:
+    # http 节点目标 host 白名单（逗号分隔；空 = 拒绝一切 HTTP 节点，fail-closed）
+    http-allowed-hosts: ${WORKFLOW_HTTP_ALLOWED_HOSTS:}
 
 # 日志
 logging:
