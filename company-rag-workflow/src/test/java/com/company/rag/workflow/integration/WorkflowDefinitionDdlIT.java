@@ -209,9 +209,10 @@ class WorkflowDefinitionDdlIT {
                 "workflow_definition 未落地：定义接口会直接 relation does not exist");
         assertTrue(tableExists(SCHEMA, "workflow_instance"), "workflow_instance 未落地");
         assertTrue(tableExists(SCHEMA, "workflow_approval_task"), "workflow_approval_task 未落地");
-        // checkpoint 表名含大写（graph-core PostgresSaver 内置 DDL 逐字段对齐），information_schema
-        // 里按原始大小写存储，故这里传 "GraphThread" 而非小写
-        assertTrue(tableExists(SCHEMA, "GraphThread") && tableExists(SCHEMA, "GraphCheckpoint"),
+        // checkpoint 表名必须查小写：WorkflowDdl 与 graph-core PostgresSaver 的 CREATE TABLE 都<b>没加双引号</b>，
+        // PostgreSQL 会把未加引号的标识符统一折叠成小写，所以 GraphThread 实际落地为 graphthread。
+        // 若在此按 "GraphThread" 查 information_schema，表存在也永远查不到（假阴性）。
+        assertTrue(tableExists(SCHEMA, "graphthread") && tableExists(SCHEMA, "graphcheckpoint"),
                 "🔴 checkpoint 表未预建：应用身份对租户 schema 无 CREATE 权限，saver 自建必然 42501");
 
         assertTrue(columnExists(SCHEMA, "workflow_instance", "origin_session_id"),
