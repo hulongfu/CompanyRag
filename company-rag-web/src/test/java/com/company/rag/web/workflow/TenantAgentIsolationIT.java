@@ -28,7 +28,6 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -141,8 +140,6 @@ class TenantAgentIsolationIT {
         WorkflowDefinitionMapper definitionMapper() {
             WorkflowDefinitionMapper mapper = mock(WorkflowDefinitionMapper.class);
             when(mapper.selectAllForTenant()).thenAnswer(inv -> FakeDefinitionStore.forCurrentTenant());
-            when(mapper.selectByGraphId(any())).thenAnswer(inv ->
-                    FakeDefinitionStore.find(TenantContext.getTenantId(), inv.getArgument(0)));
             return mapper;
         }
 
@@ -227,10 +224,6 @@ class TenantAgentIsolationIT {
                 return List.of();
             }
             return List.copyOf(rows(tenantId).values());
-        }
-
-        static WorkflowDefinition find(Long tenantId, String graphId) {
-            return tenantId == null ? null : rows(tenantId).get(graphId);
         }
 
         static void toggleStatus(long tenantId, String graphId) {
