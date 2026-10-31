@@ -1445,6 +1445,29 @@ $ git rev-parse HEAD
 - remote_head:            01ca468c5eb7c9af22f154fa8a25da02ecf24e6d（gitee，与本地 HEAD 一致）/ github(origin) 无法访问（连接超时，未能核验，本次提交未同步）
 - result:                推送证据部分完整：本次交付「审批中心文档详情预览」——新增 GET /api/document/{id}（ADMIN/USER/VIEWER 可读），Service 侧 getDocumentDetail 按 id+tenant_id 双条件查询、跨租户统一按 404 处理不泄露他租户记录存在性，chunk 预览限前 10 条且单条截断 1000 字符避免整篇正文外泄；审批中心前端补「文档名称」列（靠 /api/document/list 建 id→fileName 映射）、待办与历史两处文档 ID 改为可点击弹窗展示元数据与内容预览。验证为窄范围实跑：company-rag-document 模块 install（-am，跳过测试）通过；新增 DocumentDetailTest 3 用例（正常返回、缺失 404、超长截断）全绿；company-rag-web 模块编译通过；未跑全量套件。gitee 端 feat/deploy-hardening 推送成功且 ls-remote 实测远端 HEAD 与本地一致；github(origin) 因网络无法连接（github.com:443 超时，重试一次仍失败）推送失败，待网络恢复后补推。本记录仅为 Git Push 证据，不构成发布/部署证据。
 
+### Git Push #26
+
+- record_no:              26
+- push_time:              2026-10-31T20:45:31+08:00
+- commit_type:            Feat
+- task_id:                0000
+- task_name:              Agent 可选工作流第一期（Task 0-14）
+- commit_hash:            f1896c8f6f7725ea964bf43d4a588fe91c266228（合并提交）
+- branch:                 feat/agent-selectable-workflow → main
+- remote:                 gitee + origin(github)
+- staged_files:
+    - 合并提交，范围 ab2bd8e3..f1896c8，262 files changed, 31751 insertions(+), 1307 deletions(-)
+    - 主线：workflow_definition DDL 三处同步（WorkflowDdl / init.sql / V7）、JSON DSL 编译为 GraphDef（GraphSpec/JsonGraphCompiler/GraphSpecValidator + 11 个 NodeSpecHandler）、WorkflowDefinitionService、AgentFactory+TenantAgentCache 每租户 ReactAgent、工具回调租户分层与 LLM 工具路径审计、WorkflowTool/WorkflowToolSource、审批终态事件回写发起人会话、工作流定义 REST 接口
+    - 收尾补修：1b75fad（http 节点熔断）、b59abd6（中断节点解析）、6372790（IT 断言假阴性）
+- commit_message:         Merge feat/agent-selectable-workflow: Agent 可选工作流第一期（Task 0-14）
+- commit_command:         git checkout main; git merge --no-ff feat/agent-selectable-workflow -m "..."
+- commit_exit_code:       0（无冲突）
+- push_command:           git push gitee main; git push origin main
+- push_exit_code:         gitee=0（f692f8aa..f1896c8f，pre-push 门禁通过，preflight 仅告警不阻断）；github(origin)=FAILED（exit=128，Failed to connect to github.com port 443，连接超时；间隔数分钟重试 2 次仍失败，与 deploy-log #22/#23/#25 同类网络问题）
+- remote_head_check_command: git ls-remote gitee main; git rev-parse HEAD; git rev-list --count origin/main..main
+- remote_head:            f1896c8f6f7725ea964bf43d4a588fe91c266228（gitee，与本地 main 一致）/ github(origin) 无法访问（连接超时，未能核验，本地 main 领先 origin/main 167 个提交未同步）
+- result:                推送证据部分完整：本次交付「Agent 可选工作流第一期」——租户以 JSON DSL 定义的多步骤工作流成为 ReactAgent 可像工具一样选中的能力，含定义入库（租户级 + RLS FORCE）、JSON 编译为既有 GraphDef 复用全部 checkpoint/中断/审批链路、每租户一套 ReactAgent 只暴露本租户工作流、审批完成后结果自动回写发起人会话、补齐 LLM 工具路径审计缺口。验证：合并前 `mvn -o clean test` 全量 960 tests / 0 failures / 0 errors / 6 skipped，BUILD SUCCESS；合并到 main 后同一命令复跑结果一致。另实跑 4 个 `*IT`（JsonGraphWorkflowIT 4 / WorkflowDefinitionDdlIT 4 / DocumentPublishApprovalPipelineIT 8 / TenantAgentIsolationIT 4，共 20 用例全绿，需 `-DexcludedGroups=` 且显式 `-Dtest=` 才会执行，因 `*IT` 不匹配 surefire 默认 includes）。实跑 IT 暴露两个此前从未被发现的问题并已修复：(1) 生产缺陷——框架 MainGraphExecutor 构造 InterruptionMetadata 传的是 getCurrentNodeId()，语义为「最后一个已执行完的节点」而非被 interruptBefore 拦住的门节点，原实现用 im.node() 查 approverRole 必然回落默认 manager，导致 DSL 声明 finance_manager 的审批门把任务派给 manager（越权级）且实例 currentNode 记错，现改从 checkpoint nextNodeId 取、取不到直接抛异常不做兜底；(2) WorkflowDefinitionDdlIT 按 "GraphThread" 查 information_schema 属假阴性——DDL 与 graph-core 的 CREATE TABLE 均未加双引号，PG 折叠为小写 graphthread。**风险点**：生产上线仍必须满足下方「2026-10-27 Agent 可选工作流第一期上线清单」（V7 需 DBA superuser 手动执行）；审批角色解析涉及权限，修复后若 checkpoint 缺 nextNodeId 会启动失败（fail-fast，宁可失败不派错角色）。gitee 端 main 推送成功且 ls-remote 实测与本地一致；github(origin) 因网络无法连接推送失败，待网络恢复后补推 `git push origin main`。本记录仅为 Git Push 证据，不构成发布/部署证据。
+
 ## 部署依赖（2026-10-20 文档发布审批闭环上线清单）
 
 发布审批闭环（设计 `docs/superpowers/specs/2026-10-20-document-publish-approval-real-design.md`）上线时必须满足以下两条，否则功能不可用或行为与上线前不一致：
