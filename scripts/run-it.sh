@@ -91,9 +91,13 @@ RUN_TENANT_IT=false
 if [ "$PG_RUNNING" = true ]; then
   RUN_TENANT_IT=true
   info "运行租户隔离 IT (-Dit.pg=true)..."
+  # -DexcludedGroups= 必须显式清空：被点名的 IT 带 @Tag("integration-test")，
+  # 默认 excludedGroups 会把它整类排除；又因 failIfNoSpecifiedTests=false，
+  # 结果是一个测试都没跑仍报成功（静默假绿）。
   mvn -q -pl company-rag-tenant -am test \
       -Dit.pg=true \
       -Dtest='RlsIsolationTest,AuditLogTenantIsolationIT' \
+      -DexcludedGroups= \
       -Dsurefire.failIfNoSpecifiedTests=false
   RC=$?
   if [ $RC -ne 0 ]; then
@@ -119,6 +123,7 @@ if [ "$DO_ALL" = true ]; then
     mvn -q -pl company-rag-bootstrap -am test \
         -Dit.pg=true \
         -Dtest='MultiRetrieveIntegrationIT,KeywordRetrievalWiringIT' \
+        -DexcludedGroups= \
         -Dsurefire.failIfNoSpecifiedTests=false \
         -DargLine="-Djdk.attach.allowAttachSelf=true" \
         -DREDIS_PASSWORD="$REDIS_PSWD" -DJWT_SECRET="$JWT_SECRET"

@@ -18,6 +18,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.mockito.stubbing.Answer;
 import org.springframework.ai.embedding.EmbeddingModel;
@@ -55,6 +56,7 @@ import static org.mockito.Mockito.when;
  * 只把外部依赖（EmbeddingModel、Tika 解析）替换为桩，状态机与写库逻辑全部走真实实现。
  * workflow 两表不在本模块，跨模块（审批单）一致性断言留给部署手工验证。</p>
  */
+@Tag("integration-test")
 class DocumentPublishApprovalPipelineIT {
 
     private static final Long TENANT_ID = 7L;
