@@ -23,7 +23,14 @@ class AuditLogTableStructTest {
     @Test
     void tableNameShouldExplicitlyTargetPublicSchema() {
         TableName tableName = AuditLog.class.getAnnotation(TableName.class);
-        assertEquals("public.audit_log", tableName.value(),
+        // 意图：审计表必须显式限定 public schema（规避 search_path 残留硬伤 2）。
+        // MyBatis-Plus 两种合法写法均满足意图，断言其渲染出的全限定表名：
+        //  ① @TableName("public.audit_log")            —— value 点号全限定
+        //  ② @TableName(value="audit_log", schema="public") —— schema 属性限定（实体当前用法）
+        String qualified = "public".equals(tableName.schema())
+                ? tableName.schema() + "." + tableName.value()
+                : tableName.value();
+        assertEquals("public.audit_log", qualified,
                 "@TableName 必须显式限定 public.audit_log（审计表为平台级 public 表）");
     }
 

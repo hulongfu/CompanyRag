@@ -1,6 +1,6 @@
 spring:
   datasource:
-    url: jdbc:postgresql://localhost:5433/company_rag
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5433}/${POSTGRES_DB:company_rag}
   ai:
     # Spring AI Alibaba Agent Framework 配置
     alibaba:
@@ -57,7 +57,7 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
-      password: ${REDIS_PASSWORD:[REDACTED-REDIS-PASSWORD]}
+      password: ${REDIS_PASSWORD:}
 
 # JWT 配置（开发环境通过环境变量注入，禁止硬编码）
 jwt:

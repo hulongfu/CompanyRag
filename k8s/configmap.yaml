@@ -6,5 +6,7 @@ metadata:
 data:
   POSTGRES_HOST: "postgres"          # 集群内 Service 名称，按需修改
   POSTGRES_PORT: "5432"
+  POSTGRES_DB: "company_rag"         # 新增：与 compose 写死值一致
+  POSTGRES_USER: "company_rag_app"   # 新增：应用连接用户（最小权限）
   REDIS_HOST: "redis"                # 集群内 Service 名称，按需修改
   REDIS_PORT: "6379"

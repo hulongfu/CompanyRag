@@ -4,7 +4,11 @@ import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalService;
 import com.company.rag.agent.tool.AgentTool;
 import com.company.rag.agent.tool.AgentToolRegistry;
+import com.company.rag.agent.tool.TenantToolSource;
+import com.company.rag.common.model.AuditLogContexts;
+import com.company.rag.common.service.AuditLogService;
 import com.company.rag.mcp.client.McpClientRegistry;
+import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
@@ -34,17 +38,34 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
     private final AgentToolRegistry agentToolRegistry;
     private final McpClientRegistry mcpClientRegistry;
     private final ToolApprovalService toolApprovalService;
+    /** 租户专属工具源（第一期唯一实现是 workflow 侧的 WorkflowToolSource，由 web 装配） */
+    private final List<TenantToolSource> tenantToolSources;
+    /** LLM function-calling 路径的审计出口：补齐「模型调工具」这一条原先完全无留痕的链路 */
+    private final AuditLogService auditLogService;
     private final ObjectMapper objectMapper;
     
     public AggregatedToolCallbackProvider(AgentToolRegistry agentToolRegistry,
                                           McpClientRegistry mcpClientRegistry,
-                                          ToolApprovalService toolApprovalService) {
+                                          ToolApprovalService toolApprovalService,
+                                          List<TenantToolSource> tenantToolSources,
+                                          AuditLogService auditLogService) {
         this.agentToolRegistry = agentToolRegistry;
         this.mcpClientRegistry = mcpClientRegistry;
         this.toolApprovalService = toolApprovalService;
+        // Spring 对无实现者的 List 注入会给空列表，因此 Task 11 落地前本字段为空、行为与改造前一致
+        this.tenantToolSources = tenantToolSources == null ? List.of() : tenantToolSources;
+        this.auditLogService = auditLogService;
         this.objectMapper = new ObjectMapper();
     }
     
+    /**
+     * 只暴露<b>共享工具</b>（AgentToolRegistry 内的本地工具 + MCP 工具）。
+     *
+     * <p>契约（勿改成"顺带把租户工具也塞进来"）：{@link TenantToolSource} 的租户专属工具
+     * 绝不能出现在本方法返回值里。本方法是全局 provider，一旦被 ReactAgent 当作工具集来源，
+     * 所有租户都会看到别人的自建工作流，构成跨租户泄漏。租户专属回调只能经
+     * {@link #tenantCallbacksForCurrentTenant()} 由 AgentFactory 在构建每租户实例时合并。
+     */
     @Override
     public ToolCallback[] getToolCallbacks() {
         List<ToolCallback> callbacks = new ArrayList<>();
@@ -73,6 +94,24 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
         
         log.info("聚合工具回调提供者：共 {} 个工具", callbacks.size());
         return callbacks.toArray(new ToolCallback[0]);
+    }
+
+    /** 租户专属回调（供 AgentFactory 构建每租户实例时合并；RagTenantToolCallbackProvider 转调本方法） */
+    public List<ToolCallback> tenantCallbacksForCurrentTenant() {
+        // 【线程模型约束】必须在持有 TenantContext 的线程上调用：各 source 都是读「当前线程」的
+        // 租户上下文来筛选该租户专属工具，无上下文时各自返回空列表（不得改成缓存或提前求值）。
+        List<ToolCallback> tenant = new ArrayList<>();
+        for (TenantToolSource source : tenantToolSources) {
+            for (AgentTool tool : source.toolsForCurrentTenant()) {
+                tenant.add(toCallback(tool));
+            }
+        }
+        return tenant;
+    }
+
+    /** 原 private createToolCallback 提升为 public 的入口，签名不变；共享与租户工具走同一条 doCall 通道（审批门+审计+租户快照） */
+    public ToolCallback toCallback(AgentTool agentTool) {
+        return createToolCallback(agentTool, agentTool.getName(), agentTool.getDescription());
     }
     
     /**
@@ -173,6 +212,10 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
                         log.info("[APPROVAL] 工具 {} 审批通过，继续执行", name);
                     }
 
+                    // 审计：只记「工具真实执行」。审批拦截路径不在此留痕——那一趟由审批单自身
+                    // （tool_approval_request 的 DENIED 状态）承载，记成工具调用会造成假阳性
+                    recordToolAudit(name);
+
                     // 调用 AgentTool
                     String result = agentTool.execute(params);
                     log.debug("工具 {} 调用完成，resultLength={}", name, 
@@ -184,5 +227,15 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
                 }
             }
         };
+    }
+
+    /** 审计失败绝不影响工具执行（LLM 调用路径主链路优先） */
+    private void recordToolAudit(String toolName) {
+        try {
+            auditLogService.recordAsync(AuditLogContexts.toolCall(toolName, "llm-function-calling",
+                    TenantContext.getTenantId(), TenantContext.getUserId()));
+        } catch (Exception e) {
+            log.warn("[audit] 工具调用审计投递失败，忽略 | tool={} | err={}", toolName, e.toString());
+        }
     }
 }

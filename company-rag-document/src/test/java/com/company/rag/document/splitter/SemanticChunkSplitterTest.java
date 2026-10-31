@@ -125,6 +125,23 @@ class SemanticChunkSplitterTest {
     }
 
     @Test
+    void testSegmentWithinChunkSize_stillEnforcesSafetyCap() {
+        // 根因回归：段落长度落在 (MAX_SAFE_CHARS, chunkSize] 区间时，
+        // 短段路径会直接放行，绕过 400 字符安全阀 → 中文超 512 token → Embedding 返回 400/20015，
+        // 后置段失败，文档永久停在「处理中 / 生效中」。
+        String text = "知".repeat(512);
+
+        List<DocumentChunk> chunks = splitter.split(text, 512, 64);
+
+        assertNotNull(chunks);
+        assertFalse(chunks.isEmpty());
+        for (DocumentChunk chunk : chunks) {
+            assertTrue(chunk.getContent().length() <= 400,
+                "短段路径产生超限 chunk：" + chunk.getContent().length() + " 字符");
+        }
+    }
+
+    @Test
     void testTokenEstimation() {
         // 验证 token 估算不会为负数或零
         String text = "这是一个测试文本，用于验证 token 估算功能。";

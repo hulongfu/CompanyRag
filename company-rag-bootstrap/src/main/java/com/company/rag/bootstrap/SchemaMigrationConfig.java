@@ -1,6 +1,7 @@
 package com.company.rag.bootstrap;
 
 import com.company.rag.common.constant.EvalRegressionReportDdl;
+import com.company.rag.common.constant.WorkflowDdl;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.ApplicationRunner;
@@ -84,7 +85,13 @@ public class SchemaMigrationConfig {
                         jdbcTemplate.execute(createIndexSql);
 
                     } catch (Exception e) {
-                        log.error("Schema [{}] 的 feedback 列迁移失败：{}", schemaName, e.getMessage());
+                        if (isOwnerPrivilegeError(e)) {
+                            // CREATE INDEX 无属主权限属预期噪音（索引已存在时重放），降级为 warn
+                            log.warn("Schema [{}] 的 feedback 列迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}",
+                                    schemaName, e.getMessage());
+                        } else {
+                            log.error("Schema [{}] 的 feedback 列迁移失败：{}", schemaName, e.getMessage());
+                        }
                         // 继续处理下一个 schema，不中断整体迁移
                     }
                 }
@@ -154,7 +161,13 @@ public class SchemaMigrationConfig {
                         migratedCount++;
 
                     } catch (Exception e) {
-                        log.error("Schema [{}] 的 user_id NOT NULL 迁移失败：{}", schemaName, e.getMessage());
+                        if (isOwnerPrivilegeError(e)) {
+                            // 无表属主权限时 ALTER 必然失败，属预期噪音（列已由 superuser 建好），降级为 warn
+                            log.warn("Schema [{}] 的 user_id NOT NULL 迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}",
+                                    schemaName, e.getMessage());
+                        } else {
+                            log.error("Schema [{}] 的 user_id NOT NULL 迁移失败：{}", schemaName, e.getMessage());
+                        }
                         // 继续处理下一个 schema，不中断整体迁移
                     }
                 }
@@ -223,7 +236,11 @@ public class SchemaMigrationConfig {
                 log.info("answer_eval_result 表迁移完成：处理 {} 个 schema", migratedCount);
             } catch (Exception e) {
                 // 不抛出异常，避免启动失败
-                log.error("answer_eval_result 表迁移失败：{}", e.getMessage(), e);
+                if (isOwnerPrivilegeError(e)) {
+                    log.warn("answer_eval_result 表迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}", e.getMessage());
+                } else {
+                    log.error("answer_eval_result 表迁移失败：{}", e.getMessage(), e);
+                }
             }
         };
     }
@@ -282,7 +299,11 @@ public class SchemaMigrationConfig {
                 log.info("tool_approval_request 表迁移完成：处理 {} 个 schema", migratedCount);
             } catch (Exception e) {
                 // 不抛出异常，避免启动失败
-                log.error("tool_approval_request 表迁移失败：{}", e.getMessage(), e);
+                if (isOwnerPrivilegeError(e)) {
+                    log.warn("tool_approval_request 表迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}", e.getMessage());
+                } else {
+                    log.error("tool_approval_request 表迁移失败：{}", e.getMessage(), e);
+                }
             }
         };
     }
@@ -344,7 +365,11 @@ public class SchemaMigrationConfig {
                 log.info("document_pipeline_state 表迁移完成：处理 {} 个 schema", migratedCount);
             } catch (Exception e) {
                 // 不抛出异常，避免启动失败
-                log.error("document_pipeline_state 表迁移失败：{}", e.getMessage(), e);
+                if (isOwnerPrivilegeError(e)) {
+                    log.warn("document_pipeline_state 表迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}", e.getMessage());
+                } else {
+                    log.error("document_pipeline_state 表迁移失败：{}", e.getMessage(), e);
+                }
             }
         };
     }
@@ -365,12 +390,151 @@ public class SchemaMigrationConfig {
                     jdbcTemplate.execute(EvalRegressionReportDdl.build(schemaName));
                     processed[0]++;
                 } catch (Exception e) {
-                    // 继续处理下一个 schema，不中断整体迁移
-                    log.error("Schema [{}] 的 eval_regression_report 表迁移失败：{}", schemaName, e.getMessage());
+                    // 权限缺失（表已由 superuser 建好、应用身份无权重放 DDL）为预期噪音，降级为 warn
+                    if (isOwnerPrivilegeError(e)) {
+                        log.warn("Schema [{}] 的 eval_regression_report 表迁移跳过（无表属主 DDL 权限，结构已由迁移/部署方建好）：{}",
+                                schemaName, e.getMessage());
+                    } else {
+                        // 真正建表失败的可见性需保留，继续处理下一个 schema，不中断整体迁移
+                        log.error("Schema [{}] 的 eval_regression_report 表迁移失败：{}", schemaName, e.getMessage());
+                    }
                 }
             });
             log.info("eval_regression_report 表迁移完成：处理 {} 个 schema", processed[0]);
         };
+    }
+
+    /**
+     * 关闭所有租户 schema 中 vector_store 的 RLS，修复非属主角色检索恒空。
+     *
+     * <p>vector_store 的既定隔离机制是 Schema 隔离，不使用 RLS（见 V1 迁移与
+     * TenantServiceImpl.createTenantSchema 的注释）。但历史操作把这批表置于
+     * 「ENABLE ROW LEVEL SECURITY + 零策略」状态：V1 只 DROP POLICY 未 disable RLS，
+     * 而 PostgreSQL 下「RLS 启用 + 无策略」会让非特权角色看不到任何行。
+     * 本地/CI 用 superuser 连接可绕过 RLS，故缺陷被掩盖；生产应用用户
+     * company_rag_app（非 superuser、无 bypassrls）的检索会静默返回空。</p>
+     *
+     * <p>跨租户隔离由 Schema 隔离 + TenantSqlHelper 表名白名单 + V2 的 schema USAGE
+     * 授权承担，不依赖此处 RLS，故关闭它不降低隔离强度。</p>
+     */
+    @Bean
+    public ApplicationRunner migrateVectorStoreDisableRls() {
+        return args -> {
+            log.info("开始执行 vector_store 关闭 RLS 迁移...");
+            int[] processed = {0};
+            forAllTenantSchemas(schemaName -> {
+                try {
+                    // 两条语句对已置位的表都是 no-op，可重复执行；
+                    // NO FORCE 与 V1 迁移保持一致，消除残留 force 标志的状态歧义
+                    jdbcTemplate.execute("ALTER TABLE " + schemaName
+                            + ".vector_store DISABLE ROW LEVEL SECURITY");
+                    jdbcTemplate.execute("ALTER TABLE " + schemaName
+                            + ".vector_store NO FORCE ROW LEVEL SECURITY");
+                    processed[0]++;
+                } catch (Exception e) {
+                    if (isOwnerPrivilegeError(e)) {
+                        // 无表属主权限时 ALTER ... RLS 必然失败，属预期噪音，降级为 warn
+                        log.warn("Schema [{}] 的 vector_store 关闭 RLS 跳过（无表属主权限，RLS 状态已由迁移/部署方处理）：{}",
+                                schemaName, e.getMessage());
+                    } else {
+                        // 继续处理下一个 schema，不中断整体迁移
+                        log.error("Schema [{}] 的 vector_store 关闭 RLS 失败：{}", schemaName, e.getMessage());
+                    }
+                }
+            });
+            log.info("vector_store 关闭 RLS 迁移完成：处理 {} 个 schema", processed[0]);
+        };
+    }
+
+    /**
+     * 存量租户补齐工作流两张表（含审批可读性两列与并发去重索引）。
+     *
+     * <p>workflow 两表此前只在新建租户时创建（TenantServiceImpl.buildWorkflowTableSql 仅在
+     * createTenantSchema 调用），V4/V5 均未建，存量租户点审批会直接 relation does not exist。
+     * 本 runner 是存量环境的实际生效路径（Flyway 已 exclude，V6 只是 DBA 手动通道）。</p>
+     *
+     * <p>DDL 与新建租户走同一来源 {@link WorkflowDdl}，故已含 decision_reason / document_id 两列
+     * 与 {@code idx_<schema>_wf_task_pending_doc} 部分唯一索引；对已建表 schema 重放全部为
+     * IF NOT EXISTS / DROP+CREATE POLICY，幂等。</p>
+     */
+    @Bean
+    public ApplicationRunner migrateWorkflowTables() {
+        return args -> {
+            log.info("开始执行 workflow 表迁移...");
+            int[] processed = {0};
+            forAllTenantSchemas(schemaName -> {
+                try {
+                    jdbcTemplate.execute(WorkflowDdl.build(schemaName));
+                    processed[0]++;
+                } catch (Exception e) {
+                    if (isOwnerPrivilegeError(e)) {
+                        log.warn("Schema [{}] 的 workflow 表迁移跳过（无表属主 DDL 权限，需 DBA 以 superuser 执行 V6）：{}",
+                                schemaName, e.getMessage());
+                    } else {
+                        // 建表失败的可见性必须保留：缺表会让该租户点审批直接报错
+                        log.error("Schema [{}] 的 workflow 表迁移失败：{}", schemaName, e.getMessage());
+                    }
+                }
+            });
+            log.info("workflow 表迁移完成：处理 {} 个 schema", processed[0]);
+        };
+    }
+
+    /**
+     * 免审模式历史数据回填：已向量化但发布态停留在 NONE → 收敛为 PUBLISHED。
+     *
+     * <p>publish_status 列上线前的存量已入库文档（status=2）语义上就是「已发布可检索」，
+     * 不回填会让它们在新发布态判定下变成「未发布」，检索可见性发生倒退。</p>
+     */
+    @Bean
+    public ApplicationRunner migratePublishStatusBackfill() {
+        return args -> {
+            log.info("开始执行 rag_document.publish_status 回填...");
+            int[] processed = {0};
+            forAllTenantSchemas(schemaName -> {
+                try {
+                    // UPDATE 是 DML 不是 DDL，company_rag_app 有权限，生产也能真正生效
+                    int updated = jdbcTemplate.update("UPDATE " + schemaName
+                            + ".rag_document SET publish_status = 'PUBLISHED' "
+                            + "WHERE status = 2 AND publish_status = 'NONE'");
+                    if (updated > 0) {
+                        log.info("Schema [{}] 回填 publish_status=PUBLISHED 共 {} 行", schemaName, updated);
+                    }
+                    processed[0]++;
+                } catch (Exception e) {
+                    // 缺列（V5 未执行）或缺表属环境问题，记录后继续下一个 schema，不中断启动
+                    log.warn("Schema [{}] 的 publish_status 回填跳过：{}", schemaName, e.getMessage());
+                }
+            });
+            log.info("rag_document.publish_status 回填完成：处理 {} 个 schema", processed[0]);
+        };
+    }
+
+    /**
+     * 判断 DDL 失败是否因「当前角色无表属主权限」所致。
+     *
+     * <p>在 production 以 company_rag_app（非 superuser、非属主）身份启动时，这些启动期
+     * 兜底建表 runner 会对已由迁移/部署方用 superuser 建好的表重复执行 ALTER/CREATE POLICY/
+     * GRANT 等 DDL，必然因 must be owner 失败。此时报错是「预期噪音」而非故障：表已就绪、
+     * GRANT 与 RLS 策略齐全，应用读写不受影响。将其降为 warn 可避免每次启动刷 8+条误导性 error，
+     * 同时保留对真正建表失败（非权限类）的 error 可见性。
+     */
+    private boolean isOwnerPrivilegeError(Exception e) {
+        if (e == null) {
+            return false;
+        }
+        // 逐层剥离 Spring 包装（UncategorizedSQLException → 原 PostgreSQLException 链）
+        Throwable cause = e;
+        while (cause != null) {
+            String msg = cause.getMessage();
+            if (msg != null && (msg.contains("must be owner of table")
+                    || msg.contains("must be owner of schema")
+                    || msg.contains("permission denied"))) {
+                return true;
+            }
+            cause = cause.getCause();
+        }
+        return false;
     }
 
     /**

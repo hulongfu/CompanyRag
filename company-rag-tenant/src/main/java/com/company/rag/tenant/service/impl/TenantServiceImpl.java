@@ -2,6 +2,7 @@ package com.company.rag.tenant.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.company.rag.common.constant.EvalRegressionReportDdl;
+import com.company.rag.common.constant.WorkflowDdl;
 import com.company.rag.common.exception.BizException;
 import com.company.rag.common.security.SecurityUser;
 import com.company.rag.common.service.AuditLogService;
@@ -72,6 +73,11 @@ public class TenantServiceImpl implements TenantService {
         String createTableSql = buildCreateTableSql(schemaName);
         jdbcTemplate.execute(createTableSql);
 
+        // 2.1 工作流基础设施表（company-rag-workflow 模块：实例表 + 审批任务表）
+        //     与既有表一致启用 RLS 行级安全（深度防御），app.tenant_id 由 TenantSchemaInterceptor
+        //     与 TenantAwareDataSource 在连接级设置，policy 据此隔离。
+        jdbcTemplate.execute(buildWorkflowTableSql(schemaName));
+
         // 2.5 回归评估快照表（spec §3.2.3）：独立 DDL 源（common 模块 EvalRegressionReportDdl.build），
         //     以单参渲染 schema，避免与 buildCreateTableSql 的 23 个 %s 占位纠缠；
         //     建表 + 2 索引 + RLS + policy + grant 一并落地（回归功能依赖该表，缺表会静默零回归）。
@@ -117,7 +123,8 @@ public class TenantServiceImpl implements TenantService {
             ALTER TABLE %1$s.rag_document FORCE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.doc_chunk ENABLE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.doc_chunk FORCE ROW LEVEL SECURITY;
-            -- vector_store 不使用 RLS，仅通过 Schema 隔离
+            -- vector_store 不使用 RLS，仅通过 Schema 隔离；显式关闭以防被历史/外部脚本误启
+            ALTER TABLE %1$s.vector_store DISABLE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.rag_session ENABLE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.rag_session FORCE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.rag_session_meta ENABLE ROW LEVEL SECURITY;
@@ -187,6 +194,7 @@ public class TenantServiceImpl implements TenantService {
                 title VARCHAR(256),
                 chunk_count INTEGER DEFAULT 0,
                 status INTEGER DEFAULT 0,
+                publish_status VARCHAR(32) NOT NULL DEFAULT 'NONE',
                 error_msg TEXT,
                 create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -314,6 +322,25 @@ public class TenantServiceImpl implements TenantService {
                 schemaName, schemaName, schemaName, schemaName,
                 schemaName, schemaName, schemaName
             );
+    }
+
+    /**
+     * 组装新建租户 schema 的工作流基础设施表 DDL（company-rag-workflow 模块）。
+     *
+     * <p>使用字符串拼接（而非 {@code %s} 占位）渲染 schema 名，避免与 {@link #buildCreateTableSql}
+     * 的精确占位计数纠缠；schema 名已在调用前校验格式，并在本方法内再次校验（防御性）。</p>
+     *
+     * <p>表结构与 design spec §5.1 一致：保留 {@code tenant_id} 列供审计；id 用 BIGSERIAL 以配合
+     * 实体 {@code IdType.AUTO} 自增。RLS 与既有业务表同构，policy 基于 {@code current_tenant_id()}。</p>
+     *
+     * <p>DDL 文本取自 {@link WorkflowDdl} 单一来源：存量租户的启动兜底 runner
+     * （bootstrap SchemaMigrationConfig）渲染同一份模板，避免两处结构漂移。</p>
+     */
+    String buildWorkflowTableSql(String schemaName) {
+        if (schemaName == null || !schemaName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
+            throw new BizException("非法Schema名称: " + schemaName);
+        }
+        return WorkflowDdl.build(schemaName);
     }
 
     /**

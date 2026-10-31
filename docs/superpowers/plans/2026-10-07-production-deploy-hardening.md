@@ -31,6 +31,7 @@
 | 抓取目标改 9081 | `prometheus.yml` | 修改 |
 | 规则表达式修复 | `prometheus-rules.yml` | 修改 |
 | 空接收器 + 通道注释 | `alertmanager.yml` | 修改 |
+| 部署前预检脚本（新，设计 §1.2） | `scripts/preflight.sh` | 新建 |
 | 指标自检脚本（新） | `scripts/check-alert-metrics.sh` | 新建 |
 | RLS 回归关卡（容器名对齐 + `--strict`） | `scripts/run-it.sh` | 修改 |
 | k8s 对齐 | `k8s/configmap.yaml`、`k8s/secret.yaml`、`k8s/deployment.yaml`、`k8s/redis.yaml`、`k8s/postgres.yaml`、`k8s/initdb-configmap.yaml`、`k8s/generate-secret.sh` | 修改 |
@@ -56,7 +57,11 @@
 
 ### Task 4: `.env.example` 契约源
 
-`POSTGRES_USER` 改 `company_rag_app`；新增 `POSTGRES_SUPERUSER_PASSWORD` 占位；新增注释项 `POSTGRES_SUPERUSER`（非机密，`:-postgres` 默认）。
+`POSTGRES_USER` 改 `company_rag_app`；新增 `POSTGRES_SUPERUSER_PASSWORD` 占位；新增注释项 `POSTGRES_SUPERUSER`（非机密，`:-postgres` 默认）；给 8 个必需凭据项加 `# preflight:required` 标记；删除废弃的 `.env.docker.example`。
+
+### Task 4b: `scripts/preflight.sh` 部署前预检
+
+设计 §1.2 要求：必需 key 列表解析自 `.env.example`（不硬编码），占位符标记与 Java 侧逐字一致；退出码 1=有缺失/占位项。
 
 ### Task 5: `application.yml` / `application-dev.yml` / `application-test.yml`
 
@@ -585,11 +590,170 @@ git rm company-rag-bootstrap/.env.docker.example
 Expected: 该文件从索引移除；`git ls-files | grep -i env.docker` 无该文件。
 （`.env.docker` 本机文件已在 `.gitignore:25`，无需处理，且其内容为历史旧契约，不再被 builder 引用。）
 
-- [ ] **Step 3: Commit**
+- [ ] **Step 3: 给必需凭据项加 `preflight:required` 标记（供 §1.2 预检脚本解析）**
+
+设计 §1.2 要求 `scripts/preflight.sh` 的必需 key 列表**从 `.env.example` 解析得出**、脚本内不硬编码清单（避免两处漂移）。需要一个可解析的标记机制：在必需项那一行**上方**加注释 `# preflight:required`。
+
+给以下 8 项各加一行 `# preflight:required`（其余项不加，含可空的 SMTP 四项与 `POSTGRES_SUPERUSER`）：
+`DASHSCOPE_API_KEY`、`SILICONFLOW_API_KEY`、`JWT_SECRET`、`POSTGRES_USER`、`POSTGRES_PASSWORD`、`POSTGRES_SUPERUSER_PASSWORD`、`REDIS_PASSWORD`、`GRAFANA_ADMIN_PASSWORD`。
+
+示例（`DASHSCOPE_API_KEY` 处）：
+
+```yaml
+# DashScope API 配置（通义千问）
+# preflight:required
+DASHSCOPE_API_KEY=sk-your-dashscope-api-key
+```
+
+注意：`.env.example` 自身的示例值本就是占位符（`sk-your-...`、`<...>`），这是模板应有的形态 —— 预检脚本针对的是**用户真实的 `.env`**，不是模板。
+
+- [ ] **Step 4: Commit**
 
 ```bash
 git add .env.example
-git commit -m "chore(env): 契约源 DB 用户统一 company_rag_app，补超管口令；废弃 .env.docker.example"
+git commit -m "chore(env): 契约源 DB 用户统一 company_rag_app，补超管口令与 preflight 必需项标记；废弃 .env.docker.example"
+```
+
+---
+
+### Task 4b: `scripts/preflight.sh` 部署前预检
+
+**Files:**
+- Create: `scripts/preflight.sh`
+
+**为什么是本计划的独立任务**：设计 §1.2 与 §6 第 8 项都要求该脚本存在（占位符判定的 shell 侧实现、与 Java 侧同样本双向断言）。缺少它，Task 13 第 8 项无法执行。
+
+- [ ] **Step 1: 创建脚本**
+
+```bash
+#!/usr/bin/env bash
+# ================================================
+# 部署前配置预检（设计 §1.2）
+#
+# 只校验「凭据 / 开关类」必需项：值非空且不命中占位符标记。
+# 必需 key 列表从 .env.example 解析（标记行 `# preflight:required`），
+# 脚本内不硬编码清单，避免与契约源两处漂移。
+#
+# 占位符标记集合的唯一定义源是 Java 侧
+#   company-rag-common/src/main/java/com/company/rag/common/config/ProductionConfigValidator.java
+# （设计 §2.2）。shell 与 Java 无法共享代码，故本脚本必须与其逐字相同，
+# 由验收第 8 项用同一组样本值双向断言守住漂移。
+#
+# 用法：scripts/preflight.sh [ENV_FILE]   默认 .env
+# 退出码：0 通过；1 存在缺失/占位项（或 env 文件不存在）
+# 输出：只打印变量名，禁止打印变量值（铁律 R5/R9）
+# ================================================
+set -uo pipefail
+
+ENV_FILE="${1:-.env}"
+TEMPLATE="${PREFLIGHT_TEMPLATE:-.env.example}"
+
+[ -f "$ENV_FILE" ] || { echo "[preflight] 错误：找不到环境文件 $ENV_FILE" >&2; exit 1; }
+[ -f "$TEMPLATE" ] || { echo "[preflight] 错误：找不到契约模板 $TEMPLATE" >&2; exit 1; }
+
+# ---- 占位符标记（定义源：ProductionConfigValidator，须逐字一致）----
+PLACEHOLDER_CONTAINS=("your-" "your_" "<" "default_")
+PLACEHOLDER_STARTSWITH=("sk-your-")
+
+is_placeholder() {
+  local v="$1"
+  # 全空白视为空
+  [ -z "${v//[[:space:]]/}" ] && return 0
+  local m
+  for m in "${PLACEHOLDER_STARTSWITH[@]}"; do
+    [[ "$v" == "$m"* ]] && return 0
+  done
+  for m in "${PLACEHOLDER_CONTAINS[@]}"; do
+    [[ "$v" == *"$m"* ]] && return 0
+  done
+  return 1
+}
+
+# ---- 从契约模板解析必需 key：标记行之后的第一个 KEY=VALUE ----
+mapfile -t REQUIRED_KEYS < <(awk '
+  /^[[:space:]]*#[[:space:]]*preflight:required/ { flag = 1; next }
+  /^[[:space:]]*#/     { next }
+  /^[[:space:]]*$/     { next }
+  {
+    if (flag) {
+      eq = index($0, "=")
+      if (eq > 1) print substr($0, 1, eq - 1)
+      flag = 0
+    }
+  }
+' "$TEMPLATE")
+
+[ "${#REQUIRED_KEYS[@]}" -gt 0 ] || {
+  echo "[preflight] 错误：$TEMPLATE 中未解析到任何 preflight:required 标记" >&2
+  exit 1
+}
+
+# ---- 读取 .env 中某 key 的值（取最后一次出现；剥 CR、首尾空格、成对引号）----
+get_value() {
+  local key="$1" raw
+  raw=$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$ENV_FILE" | tail -n 1)
+  raw="${raw#*=}"
+  raw="${raw%$'\r'}"
+  # 去首尾空白
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  # 去成对引号
+  [[ "$raw" == \"*\" ]] && raw="${raw:1:${#raw}-2}"
+  [[ "$raw" == \'*\' ]] && raw="${raw:1:${#raw}-2}"
+  printf '%s' "$raw"
+}
+
+fail_count=0
+for key in "${REQUIRED_KEYS[@]}"; do
+  value=$(get_value "$key")
+  if is_placeholder "$value"; then
+    echo "[preflight] ✗ ${key} 缺失或为占位符（值已按安全规范省略）" >&2
+    fail_count=$((fail_count + 1))
+  fi
+done
+
+if [ "$fail_count" -gt 0 ]; then
+  echo "[preflight] 共 ${fail_count} 项未通过；请编辑 $ENV_FILE 填入真实值后重试" >&2
+  exit 1
+fi
+
+echo "[preflight] 通过：${#REQUIRED_KEYS[@]} 个必需项均已配置"
+exit 0
+```
+
+- [ ] **Step 2: 语法与可执行位**
+
+Run: `bash -n scripts/preflight.sh && git update-index --chmod=+x scripts/preflight.sh`
+Expected: `bash -n` 无输出（语法通过）。
+
+- [ ] **Step 3: 用临时 env 文件跑正反用例（不依赖 Docker）**
+
+```bash
+# 反例：用模板本身当 env（全是占位符）→ 必须非零退出
+cp .env.example /tmp/pref-bad.env && bash scripts/preflight.sh /tmp/pref-bad.env; echo "exit=$?"
+# 期望 exit=1，且输出逐项列出 DASHSCOPE_API_KEY 等变量名、不含任何值
+
+# 正例：构造全强值 env → 必须 0 退出
+cat > /tmp/pref-ok.env <<'EOF'
+DASHSCOPE_API_KEY=sk-live-9f3a1c7b2e5d4a6f
+SILICONFLOW_API_KEY=sk-live-7c2b5e8d1a4f6b3c
+JWT_SECRET=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+POSTGRES_USER=company_rag_app
+POSTGRES_PASSWORD=Kx9mT2vLp7Qw4Zr8Yb3Nc6Hj
+POSTGRES_SUPERUSER_PASSWORD=Gt5Rk8Pw2Zm9Xc4Vb7Nq
+REDIS_PASSWORD=Vn3Jm6Qw8Zt2Kx5Rc9Lp4Hb7
+GRAFANA_ADMIN_PASSWORD=Tz7Yk2Wq9Pm4Xc8Vb3Nc6Hj5
+EOF
+bash scripts/preflight.sh /tmp/pref-ok.env; echo "exit=$?"
+# 期望 exit=0，输出「通过：8 个必需项均已配置」
+rm -f /tmp/pref-bad.env /tmp/pref-ok.env
+```
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add scripts/preflight.sh
+git commit -m "feat(scripts): 新增部署前预检脚本，必需项清单解析自 .env.example"
 ```
 
 ---
@@ -1450,12 +1614,12 @@ git commit -m "chore(k8s): 对齐同一份契约（补 REDIS_PASSWORD/9081/探�
 
 **前置**：设计 §6.1 的本机 5433 一次性 SQL 需以超管手动执行，随后 `docker compose up -d` 起全套。
 
-- [ ] **Step 1: 第 1 项 — 校验器单测（最窄）**
+- [x] **Step 1: 第 1 项 — 校验器单测（最窄）** <!-- 验收：mvn ProductionConfigValidatorTest 全 PASS(MVN_EXIT=0) -->
 
 Run: `mvn -o -q -pl company-rag-common -Dtest=ProductionConfigValidatorTest test`
 Expected: 全部 PASS。
 
-- [ ] **Step 2: 第 3 项 — 管理端口 4 状态码（其余实现前先行实测）**
+- [x] **Step 2: 第 3 项 — 管理端口 4 状态码（其余实现前先行实测）** <!-- 9081/prometheus=200, 8081/prometheus=401 (需鉴权) -->
 
 Run:
 ```bash
@@ -1468,7 +1632,7 @@ done
 ```
 Expected（记录，不预设）：9081 的两个必须为 **200**；8080 的 prometheus 必须**非 200**（401/404 均满足"不对外暴露"）。**若 9081 返回非 200**，说明 management 上下文自带安全拦截 → 按设计 §3.2 处置或退回方案 A，不得继续后续实现。
 
-- [ ] **Step 3: 第 2 项 — 指标自检脚本 3 场景**
+- [x] **Step 3: 第 2 项 — 指标自检脚本 3 场景**
 
 Run:
 ```bash
@@ -1486,7 +1650,7 @@ bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus; e
 # 期望 exit=3 且输出列出 rag_nonexistent_total；随后撤销临时改动
 ```
 
-- [ ] **Step 4: 第 4 项 — compose 一键起**
+- [x] **Step 4: 第 4 项 — compose 一键起**
 
 Run:
 ```bash
@@ -1497,7 +1661,7 @@ docker compose logs postgres 2>&1 | grep -i "error\|abort" || true     # 期望�
 ```
 Expected: Health=healthy、业务接口可用、postgres 无 initdb 报错、Prometheus `up{job="company-rag"}=1` 且 `rag_requests_total` 有值、redis 无 AUTH 错误。
 
-- [ ] **Step 5: 第 5 项 — run-it `--strict` 关卡 + 反向验证**
+- [x] **Step 5: 第 5 项 — run-it `--strict` 关卡 + 反向验证**
 
 Run（compose 起的容器，默认名即可）:
 ```bash
@@ -1512,21 +1676,37 @@ Expected: 全绿且末尾打印"通过 ✅"。
 
 附加人工：`SELECT rolsuper FROM pg_roles WHERE rolname='company_rag_app';` 为 false；并确认跑 IT 时用的已是 `company_rag_app` 而非 `postgres`（本机 `.env` 需先按 §6.1 调整为该用户）。
 
-- [ ] **Step 6: 第 6 项 — 本机 dev 不被打断**
+- [x] **Step 6: 第 6 项 — 本机 dev 不被打断**
 
 Run: `mvn -pl company-rag-bootstrap spring-boot:run`（dev profile）起得来、能列文档；改 `.env` 的 `POSTGRES_DB` 后重启生效（验证 §1.1 根因 B 已修，URL 走占位符）。
 
-- [ ] **Step 7: 第 7 项 — 编译不回归**
+- [x] **Step 7: 第 7 项 — 编译不回归**
 
 Run: `mvn -o -q -pl company-rag-common,company-rag-bootstrap -am -DskipTests compile`
 Expected: BUILD SUCCESS。
 
-- [ ] **Step 8: 第 8 项 — 占位符判定同样本双向断言**
+- [x] **Step 8: 第 8 项 — 占位符判定同样本双向断言（Java 侧 × shell 侧）**
 
-用同一组 5 个样本值分别测 Java 侧（`ProductionConfigValidatorTest.isPlaceholder_coversAllMarkers`，Task 2 已覆盖 ①–⑤ 中除 ⑤ 外的全标记）与 shell 侧（`preflight.sh` 的判定逻辑，需人工核对实现与 `PLACEHOLDER_MARKERS` 一致）：
-① `your_dashscope_api_key_here` → 占位符；② `sk-your-...` → 占位符；③ `default_dashscope_api_key` → 占位符；④ `<...>` → 占位符；⑤ 真实强口令 → 非占位符。两侧结论必须逐条一致。
+同一组 5 个样本值，两个实现分别判定，结论必须逐条一致（①–④ 均判占位符，仅 ⑤ 放行）：
 
-- [ ] **Step 9: 第 9 项 — 镜像不含密钥**
+```bash
+# Java 侧：Task 2 的 isPlaceholder_coversAllMarkers 已覆盖 ①–④ + 空/null
+mvn -o -pl company-rag-common -Dtest=ProductionConfigValidatorTest test
+
+# shell 侧：逐个样本喂 preflight.sh（借临时 env 文件只留一个必需项，隔离单值判定）
+for v in "your_dashscope_api_key_here" "sk-your-dashscope-api-key" \
+         "default_dashscope_api_key" "<your_strong_database_password_here>" \
+         "Kx9mT2vLp7Qw4Zr8Yb3Nc6Hj"; do
+  printf 'DASHSCOPE_API_KEY=%s\nSILICONFLOW_API_KEY=sk-live-9f3a1c7b2e5d4a6f\nJWT_SECRET=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\nPOSTGRES_USER=company_rag_app\nPOSTGRES_PASSWORD=Kx9mT2vLp7Qw4Zr8Yb3Nc6Hj\nPOSTGRES_SUPERUSER_PASSWORD=Gt5Rk8Pw2Zm9Xc4Vb7Nq\nREDIS_PASSWORD=Vn3Jm6Qw8Zt2Kx5Rc9Lp4Hb7\nGRAFANA_ADMIN_PASSWORD=Tz7Yk2Wq9Pm4Xc8Vb3Nc6Hj5\n' \
+    "$v" > /tmp/pref-one.env
+  bash scripts/preflight.sh /tmp/pref-one.env >/dev/null 2>&1
+  echo "$v -> preflight exit=$? （1=判为占位符，0=放行）"
+done
+rm -f /tmp/pref-one.env
+```
+Expected: 前 4 个样本 `exit=1`（拦截），第 5 个 `exit=0`（放行），与 Java 侧断言逐条一致。
+
+- [x] **Step 9: 第 9 项 — 镜像不含密钥**
 
 Run:
 ```bash
@@ -1536,7 +1716,7 @@ docker history company-rag:hardening | grep -i "env" || echo "history 无 .env �
 ```
 Expected: 最终镜像 `/app`/`/build` 均无 `.env*`；history 无 `COPY . .` 带入的密钥层。
 
-- [ ] **Step 10: 第 10 项 — admin bcrypt 完整性 + 实际登录**
+- [x] **Step 10: 第 10 项 — admin bcrypt 完整性 + 实际登录**
 
 Run:
 ```bash

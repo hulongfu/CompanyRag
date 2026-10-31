@@ -19,6 +19,14 @@ spec:
         - name: redis
           image: redis:7-alpine
           imagePullPolicy: IfNotPresent
+          # Redis 口令从 Secret 注入，服务端强制 requirepass（设计 §4.2）
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: company-rag-secret
+                  key: REDIS_PASSWORD
+          args: ["--requirepass", "$(REDIS_PASSWORD)"]
           ports:
             - containerPort: 6379
           # 就绪/存活：redis-cli ping 判断可用

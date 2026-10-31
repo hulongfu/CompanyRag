@@ -26,13 +26,24 @@ source "${ENV_FILE}"
 set +a
 
 # 必填密钥：缺失则中止
-REQUIRED_KEYS=(DASHSCOPE_API_KEY SILICONFLOW_API_KEY JWT_SECRET POSTGRES_PASSWORD)
+REQUIRED_KEYS=(DASHSCOPE_API_KEY SILICONFLOW_API_KEY JWT_SECRET POSTGRES_PASSWORD REDIS_PASSWORD)
 for key in "${REQUIRED_KEYS[@]}"; do
   if [[ -z "${!key:-}" ]]; then
     echo "缺少必填密钥 ${key}（.env 未配置该值）。" >&2
     exit 1
   fi
+  # 拒绝占位值 changeme，防止误用示例密钥上生产（设计 §4.5）
+  if [[ "${!key}" == "changeme" ]]; then
+    echo "拒绝使用占位值 changeme（${key}）。请先在 .env 配置真实密钥。" >&2
+    exit 1
+  fi
 done
+
+# JWT 强度校验：签名密钥需 ≥32 字节，否则 HMAC 弱化（设计 §4.5/JWT 行）
+if [[ ${#JWT_SECRET} -lt 32 ]]; then
+  echo "JWT_SECRET 长度不足 32 字符（当前 ${#JWT_SECRET}）。请生成强密钥，例如：openssl rand -base64 48" >&2
+  exit 1
+fi
 
 # postgres 超级用户密码：生产强烈建议设置，未设置则回退到 POSTGRES_PASSWORD 并告警
 SUPERUSER_PW="${POSTGRES_SUPERUSER_PASSWORD:-${POSTGRES_PASSWORD}}"
@@ -57,6 +68,7 @@ data:
   JWT_SECRET: "$(b64 "${JWT_SECRET}")"
   POSTGRES_PASSWORD: "$(b64 "${POSTGRES_PASSWORD}")"
   POSTGRES_SUPERUSER_PASSWORD: "$(b64 "${SUPERUSER_PW}")"
+  REDIS_PASSWORD: "$(b64 "${REDIS_PASSWORD}")"
 YAML
 
 echo "已生成 ${OUT_FILE}（含敏感信息，请勿提交到 git）"

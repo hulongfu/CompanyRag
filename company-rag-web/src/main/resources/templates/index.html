@@ -121,7 +121,7 @@
             <button class="hdr-btn" :class="{ active: currentTab === 'tenant' }" @click="currentTab = 'tenant'">🏢 租户</button>
             <button class="hdr-btn" v-if="role === 'admin'" :class="{ active: currentTab === 'user' }" @click="currentTab = 'user'">👤 用户</button>
             <button class="hdr-btn" v-if="role === 'admin'" @click="goAuditLog">📋 日志</button>
-            <button class="hdr-btn" @click="goToolApproval">🛂 审批面板</button>
+            <button class="hdr-btn" @click="goApprovalCenter">🛂 审批中心</button>
             <button class="hdr-btn" v-if="role === 'admin'" @click="goMcpStatus" title="MCP 服务器状态">🌐</button>
             <button class="hdr-btn" @click="goEval">📊 评估</button>
             <button class="hdr-btn" v-if="role !== 'viewer'" @click="showUpload = true">📤 上传文件</button>
@@ -136,9 +136,9 @@
             <div style="display: flex; align-items: center; gap: 12px;">
                 <span style="font-size: 13px; color: #606266; font-weight: 500;">🤖 聊天模式:</span>
                 <el-select v-model="chatMode" size="small" style="width: 180px;">
-                    <el-option label="🤖 智能自动" value="auto" />
-                    <el-option label="📚 仅查文档" value="rag" />
-                    <el-option label="🔧 Agent 模式" value="agent" />
+                    <el-option label="🤖 智能自动" value="auto"></el-option>
+                    <el-option label="📚 仅查文档" value="rag"></el-option>
+                    <el-option label="🔧 Agent 模式" value="agent"></el-option>
                 </el-select>
                 <span style="font-size: 12px; color: #909399;">
                     {{ chatMode === 'auto' ? '(根据问题自动选择)' : chatMode === 'rag' ? '(仅检索知识库)' : '(使用 Agent 工具)' }}
@@ -253,25 +253,25 @@
                 <el-form :inline="true" :model="userFilters">
                     <el-form-item label="角色">
                         <el-select v-model="userFilters.role" placeholder="全部角色" clearable size="small">
-                            <el-option label="管理员" value="admin" />
-                            <el-option label="普通用户" value="user" />
-                            <el-option label="访客" value="viewer" />
+                            <el-option label="管理员" value="admin"></el-option>
+                            <el-option label="普通用户" value="user"></el-option>
+                            <el-option label="访客" value="viewer"></el-option>
                         </el-select>
                     </el-form-item>
                     <el-form-item label="租户">
                         <el-select v-model="userFilters.tenantId" placeholder="全部租户" clearable size="small">
-                            <el-option v-for="t in tenants" :key="t.id" :label="t.tenantName" :value="t.id" />
+                            <el-option v-for="t in tenants" :key="t.id" :label="t.tenantName" :value="t.id"></el-option>
                         </el-select>
                     </el-form-item>
                     <el-form-item label="状态">
                         <el-select v-model="userFilters.status" placeholder="全部状态" clearable size="small">
-                            <el-option label="启用" :value="1" />
-                            <el-option label="禁用" :value="0" />
+                            <el-option label="启用" :value="1"></el-option>
+                            <el-option label="禁用" :value="0"></el-option>
                         </el-select>
                     </el-form-item>
                     <el-form-item label="用户名">
                         <el-input v-model="userFilters.username" placeholder="模糊搜索" 
-                                 size="small" clearable style="width: 150px;" />
+                                 size="small" clearable style="width: 150px;"></el-input>
                     </el-form-item>
                     <el-form-item>
                         <el-button type="primary" size="small" @click="loadUsers">查询</el-button>
@@ -329,7 +329,7 @@
                             <el-form-item label="关联租户" required>
                                 <el-select v-model="userForm.tenantIds" multiple collapse-tags collapse-tags-tooltip
                                           placeholder="请选择租户" style="width: 100%;" size="small">
-                                    <el-option v-for="t in tenants" :key="t.id" :label="t.tenantName" :value="t.id" />
+                                    <el-option v-for="t in tenants" :key="t.id" :label="t.tenantName" :value="t.id"></el-option>
                                 </el-select>
                             </el-form-item>
                         </el-col>
@@ -439,7 +439,7 @@
                     <span class="doc-icon">📄</span>
                     <div class="doc-info">
                         <div class="doc-name">{{ doc.fileName }}</div>
-                        <div class="doc-meta">{{ formatSize(doc.fileSize) }} · {{ doc.chunkCount || 0 }} 块</div>
+                        <div class="doc-meta">{{ formatSize(doc.fileSize) }} · {{ doc.chunkCount || 0 }} 块 · {{ publishStatusText(doc.publishStatus) }}</div>
                     </div>
                     <el-tag size="small" :type="doc.status === 2 ? 'success' : 'warning'" style="height:20px;line-height:18px;font-size:10px;">
                         {{ doc.status === 2 ? '已完成' : '处理中' }}
@@ -514,9 +514,9 @@
         <div class="strategy-select">
             <label style="font-size:13px;color:#606266;margin-right:12px;">切分策略:</label>
             <el-select v-model="splitStrategy" size="small">
-                <el-option label="语义切分(推荐)" value="SEMANTIC_CHUNK" />
-                <el-option label="滑动窗口" value="SLIDING_WINDOW" />
-                <el-option label="固定大小" value="FIXED_SIZE" />
+                <el-option label="语义切分(推荐)" value="SEMANTIC_CHUNK"></el-option>
+                <el-option label="滑动窗口" value="SLIDING_WINDOW"></el-option>
+                <el-option label="固定大小" value="FIXED_SIZE"></el-option>
             </el-select>
         </div>
     </el-dialog>
@@ -552,7 +552,7 @@
         </el-form-item>
         <el-form-item label="关联租户" required>
             <el-select v-model="userForm.tenantIds" multiple placeholder="请选择租户" style="width: 100%;">
-                <el-option v-for="t in tenants" :key="t.id" :label="t.tenantName" :value="t.id" />
+                <el-option v-for="t in tenants" :key="t.id" :label="t.tenantName" :value="t.id"></el-option>
             </el-select>
         </el-form-item>
     </el-form>
@@ -693,6 +693,20 @@ createApp({
                 console.error('API 请求失败', e);
                 throw e;
             }
+        }
+
+        // 发布态文案：六态全覆盖，未知值原样渲染（留空会让将来新增状态时前端静默显示空白）
+        const PUBLISH_STATUS_TEXT = {
+            NONE: '未发布',
+            PENDING_APPROVAL: '待审批',
+            PUBLISHING: '生效中',
+            PUBLISHED: '已上架',
+            REJECTED: '已拒绝',
+            EXPIRED: '已过期'
+        };
+        function publishStatusText(v) {
+            if (!v) return '未发布';
+            return PUBLISH_STATUS_TEXT[v] || v;
         }
 
         function formatSize(bytes) {
@@ -1447,9 +1461,10 @@ createApp({
             window.location.href = '/audit-log.html';
         }
 
-        function goToolApproval() {
-            // 审批面板：新窗口打开，便于边聊天边关注审批
-            window.open('/tool-approval', '_blank');
+        function goApprovalCenter() {
+            // 审批中心：工具审批与发布审批合成一个入口、两个 Tab（数据不合并，权限差异由页面内 Tab 可见性保留）。
+            // 新窗口打开，便于边聊天边关注审批。
+            window.open('/approval-center', '_blank');
         }
 
         function goEval() {
@@ -1475,7 +1490,7 @@ createApp({
             messages, userInput, isLoading, documents, selectedDocId,
             hasStreamingMessage,
             showUpload, showMetrics, splitStrategy, currentTenantId, role, displayName, chatContainer,
-            metrics, uploadUrl, uploadHeaders, formatSize, renderMarkdown,
+            metrics, uploadUrl, uploadHeaders, formatSize, renderMarkdown, publishStatusText,
             sendMessage, loadDocuments, beforeUpload, onUploadSuccess,
             deleteDocument,
             // 会话管理
@@ -1490,7 +1505,7 @@ createApp({
             // 高级模式
             chatMode, showAdvanced,
             // 认证
-            handleLogout, goAuditLog, goEval, goMcpStatus, goToolApproval
+            handleLogout, goAuditLog, goEval, goMcpStatus, goApprovalCenter
         };
     }
 }).use(ElementPlus).mount('#app');

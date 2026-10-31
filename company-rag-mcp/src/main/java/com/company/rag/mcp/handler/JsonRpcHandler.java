@@ -38,7 +38,15 @@ public class JsonRpcHandler {
             if (request.getMethod() == null || request.getMethod().isBlank()) {
                 throw new IllegalArgumentException("method 不能为空");
             }
-            
+
+            // params 声明为 Object（initialize 等方法需要保留原始 Map 形态），
+            // Jackson 只会把 JSON 对象反序列化成 LinkedHashMap；而 tools/call 需要强类型
+            // JsonRpcParams，故在此显式转换，否则 McpController 的 instanceof 判断永远为假，
+            // 导致 tools/call 一律返回 -32602 Invalid request parameters。
+            if ("tools/call".equals(request.getMethod()) && request.getParams() instanceof java.util.Map<?, ?>) {
+                request.setParams(objectMapper.convertValue(request.getParams(), JsonRpcRequest.JsonRpcParams.class));
+            }
+
             return request;
             
         } catch (Exception e) {

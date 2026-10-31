@@ -5,7 +5,7 @@
 #   - rag_request_total / rag_retrieval_duration / rag_rerank_duration / rag_llm_duration（Timer，单位秒，含 _count/_sum/_max）
 # 说明：
 #   - 阈值均为初始建议值，需结合线上真实基线调整后启用
-#   - Alertmanager 通知渠道为占位（见 alertmanager.yml），跑通链路后替换为真实接收器
+#   - Alertmanager 通知渠道为占位（见 alertmanager.yml 的 blackhole 空接收器），跑通链路后替换为真实接收器
 #   - 指标命名基于 Micrometer Timer 默认行为（追加 _seconds），启用前请用 /actuator/prometheus 核对实际 MetricFamily 名
 groups:
   - name: company-rag-availability
@@ -23,7 +23,7 @@ groups:
 
       # 应用已启动但长时间无任何 RAG 请求（可能服务端僵死 / 入站被切断）
       - alert: CompanyRagNoTraffic
-        expr: absent(rag_requests_total) or max_over_time(rag_requests_total[10m]) == 0
+        expr: absent(rag_requests_total) or increase(rag_requests_total[10m]) == 0
         for: 5m
         labels:
           severity: warning
@@ -71,8 +71,7 @@ groups:
 
       # 缓存命中率过低
       - alert: CompanyRagCacheHitRateLow
-        expr: (rag_cache_misses_total + rag_cache_hits_total) > 0
-              and (sum(rate(rag_cache_misses_total[5m])) / (sum(rate(rag_cache_hits_total[5m])) + sum(rate(rag_cache_misses_total[5m])))) > 0.8
+        expr: sum(rate(rag_cache_misses_total[5m])) / (sum(rate(rag_cache_hits_total[5m])) + sum(rate(rag_cache_misses_total[5m]))) > 0.8
         for: 10m
         labels:
           severity: warning

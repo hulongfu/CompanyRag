@@ -36,12 +36,15 @@ class DocumentParseServiceImplEventTest {
     private JdbcTemplate jdbcTemplate;
     @Mock
     private ApplicationEventPublisher eventPublisher;
+    @Mock
+    private DocumentPublishService publishService;
 
     private DocumentParseServiceImpl service;
 
     @org.junit.jupiter.api.BeforeEach
     void setUp() {
-        service = new DocumentParseServiceImpl(vectorStore, splitters, documentMapper, chunkMapper, jdbcTemplate, eventPublisher);
+        service = new DocumentParseServiceImpl(vectorStore, splitters, documentMapper, chunkMapper,
+                jdbcTemplate, eventPublisher, publishService);
         // 设置租户上下文，因为 deleteDocument 需要
         TenantContext.setSchema("test_tenant");
         TenantContext.setTenantId(1L);

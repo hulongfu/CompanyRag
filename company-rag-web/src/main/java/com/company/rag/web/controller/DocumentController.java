@@ -84,6 +84,20 @@ public class DocumentController {
     }
 
     /**
+     * 文档详情（含 chunk 内容预览，供审批评审）。全部认证角色可读：
+     * 能进审批中心的人需要看正文才能评审；跨租户 ID 由 Service 统一按 404 处理。
+     */
+    @GetMapping("/{id}")
+    @PreAuthorize("hasAnyRole('ADMIN', 'USER', 'VIEWER')")
+    public R<DocumentParseService.DocumentDetail> detail(@PathVariable Long id) {
+        Long tenantId = TenantContext.getTenantId();
+        if (tenantId == null) {
+            tenantId = 1L;
+        }
+        return R.ok(documentParseService.getDocumentDetail(id, tenantId));
+    }
+
+    /**
      * 删除文档（admin 和 user 可操作，viewer 不可）
      */
     @DeleteMapping("/{id}")
@@ -95,6 +109,23 @@ public class DocumentController {
             tenantId = 1L;
         }
         documentParseService.deleteDocument(id, tenantId);
+        return R.ok();
+    }
+
+    /**
+     * 下架文档（仅 admin）：PUBLISHED → NONE，清理向量并失效检索缓存。
+     * <p>下架影响全租户检索可见性，权限收到 ADMIN；理由必填并随审计落库，保证追责链完整。</p>
+     */
+    @PostMapping("/{id}/unpublish")
+    @PreAuthorize("hasRole('ADMIN')")
+    @AuditLog(actionType = "UNPUBLISH_DOCUMENT", targetType = "document", targetId = "#id",
+              detail = "'下架文档：ID=' + #id + '，理由=' + #reason")
+    public R<Void> unpublish(@PathVariable Long id, @RequestParam String reason) {
+        Long tenantId = TenantContext.getTenantId();
+        if (tenantId == null) {
+            tenantId = 1L;
+        }
+        documentParseService.unpublishDocument(id, tenantId, reason);
         return R.ok();
     }
 }

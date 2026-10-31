@@ -3,6 +3,7 @@ package com.company.rag.agent.approve;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.company.rag.agent.config.ApprovalProperties;
 import com.company.rag.agent.tool.AgentTool;
+import com.company.rag.common.security.SensitiveDataRedactor;
 import com.company.rag.tenant.context.TenantContext;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -164,12 +165,16 @@ public class ToolApprovalService {
                 .collect(Collectors.toSet());
     }
 
+    /**
+     * 审批单入参序列化。出口统一脱敏：入参可能携带密钥，而 args_json 会落库并被审批中心页面渲染。
+     * 脱敏只遮盖值、保留键名与结构，否则审批人无法判断该不该放行。
+     */
     private String toJson(Map<String, Object> params) {
         try {
-            return objectMapper.writeValueAsString(params);
+            return SensitiveDataRedactor.redact(objectMapper.writeValueAsString(params));
         } catch (JsonProcessingException e) {
             log.warn("参数序列化失败，存原始 toString", e);
-            return String.valueOf(params);
+            return SensitiveDataRedactor.redact(String.valueOf(params));
         }
     }
 

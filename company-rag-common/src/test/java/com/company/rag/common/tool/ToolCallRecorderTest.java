@@ -1,12 +1,17 @@
 package com.company.rag.common.tool;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -29,6 +34,26 @@ class ToolCallRecorderTest {
         MDC.put("traceId", "trace-1");
         long start = recorder.recordStart("testTool", Map.of("key", "value"));
         assertTrue(start > 0);
+    }
+
+    @Test
+    void recordStart_logsRedactedInput_neverRawSecret() {
+        Logger logger = (Logger) LoggerFactory.getLogger(ToolCallRecorder.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            // 密钥刻意落在 50 字符截断窗口内：否则旧代码靠截断也能"通过"，测试失去判别力
+            recorder.recordStart("execute", Map.of("command", "auth: Bearer sk-abcdefgh12345678"));
+        } finally {
+            logger.detachAppender(appender);
+        }
+
+        String logged = appender.list.stream()
+                .map(ILoggingEvent::getFormattedMessage)
+                .collect(Collectors.joining("\n"));
+        assertFalse(logged.contains("sk-abcdefgh12345678"), "INFO 日志禁止出现密钥原文");
+        assertTrue(logged.contains("auth"), "命令意图仍应可见，便于排查");
     }
 
     @Test

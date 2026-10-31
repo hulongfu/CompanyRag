@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>审批中心 - CompanyRag</title>
+    <link rel="stylesheet" href="https://cdn.staticfile.net/element-plus/2.6.1/index.css">
+    <style>
+        body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f7fa; }
+        .app-header { height: 56px; background: #303133; color: white; display: flex; align-items: center; padding: 0 24px; justify-content: space-between; }
+        .container { max-width: 1200px; margin: 24px auto; padding: 0 16px; }
+        .card { background: white; border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+        .card h3 { font-size: 16px; margin-bottom: 16px; }
+        .muted { color: #909399; font-size: 12px; }
+        .hdr-btn{display:inline-flex;align-items:center;justify-content:center;padding:5px 15px;height:32px;border-radius:16px;border:1px solid rgba(255,255,255,.5);background:rgba(255,255,255,.15);color:#fff !important;font-size:13px;cursor:pointer;transition:all .2s;white-space:nowrap;line-height:1;margin-left:8px}
+        .hdr-btn:hover{background:rgba(255,255,255,.3);border-color:rgba(255,255,255,.8);color:#fff !important}
+        .toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+        .args-cell { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+        .detail-block { margin-bottom: 12px; }
+        .detail-block .t { font-size: 12px; color: #909399; margin-bottom: 4px; }
+        .detail-block .c { background: #f5f7fa; border-radius: 6px; padding: 10px; white-space: pre-wrap; font-size: 13px; word-break: break-all; max-height: 200px; overflow: auto; }
+    </style>
+</head>
+<body>
+<div id="app">
+    <header class="app-header">
+        <h1>🛂 CompanyRag 审批中心</h1>
+        <div>
+            <button class="hdr-btn" @click="goHome">← 返回首页</button>
+            <button class="hdr-btn" @click="goDocuments" v-if="canApproveDoc">📚 文档管理</button>
+            <button class="hdr-btn" @click="goAdmin">⚙️ 管理后台</button>
+        </div>
+    </header>
+    <div class="container">
+        <!-- 两套审批刻意不合并数据：工具审批是「他人会话里的危险工具调用」（isAuthenticated 即可处理），
+             文档发布审批是「流程实例上的发布待办」（需 approverRole/ADMIN）。语义与权限都不同，
+             故只做入口归并，用 Tab 隔离，权限差异由 v-if 保留。 -->
+        <el-tabs v-model="activeTab" @tab-change="onTabChange">
+            <el-tab-pane name="tool">
+                <template #label>🛡️ 工具审批<span class="muted" v-if="tool.list.length">（{{ tool.list.length }}）</span></template>
+                <div class="card">
+                    <h3>
+                        📋 待审批的工具调用
+                        <span class="muted">（每 5s 自动刷新，共 {{ tool.list.length }} 条）</span>
+                    </h3>
+                    <el-table :data="tool.list" v-loading="tool.loading" border stripe>
+                        <el-table-column prop="id" label="ID" width="70"></el-table-column>
+                        <el-table-column label="工具" width="120">
+                            <template #default="{ row }"><el-tag type="warning" size="small">{{ row.toolName }}</el-tag></template>
+                        </el-table-column>
+                        <el-table-column label="参数快照" min-width="260">
+                            <template #default="{ row }">
+                                <span class="args-cell" :title="row.argsJson">{{ row.argsJson }}</span>
+                            </template>
+                        </el-table-column>
+                        <el-table-column label="发起用户" width="100">
+                            <template #default="{ row }">{{ row.requesterUserId || '-' }}</template>
+                        </el-table-column>
+                        <el-table-column label="会话" width="140">
+                            <template #default="{ row }"><span class="muted">{{ row.sessionId || '-' }}</span></template>
+                        </el-table-column>
+                        <el-table-column label="申请时间" width="170">
+                            <template #default="{ row }">{{ formatTime(row.requestedAt) }}</template>
+                        </el-table-column>
+                        <el-table-column label="操作" width="200" fixed="right">
+                            <template #default="{ row }">
+                                <el-button type="success" size="small" @click="toolApprove(row)">批准</el-button>
+                                <el-button type="danger" size="small" @click="toolDeny(row)">拒绝</el-button>
+                                <el-button size="small" @click="showToolDetail(row)">详情</el-button>
+                            </template>
+                        </el-table-column>
+                    </el-table>
+                    <el-alert v-if="!tool.loading && tool.list.length === 0" type="success" :closable="false" show-icon
+                        title="暂无待审批的工具调用。" style="margin-top:16px;"></el-alert>
+                </div>
+            </el-tab-pane>
+
+            <el-tab-pane name="doc" v-if="canApproveDoc">
+                <template #label>📄 发布审批<span class="muted" v-if="doc.list.length">（{{ doc.list.length }}）</span></template>
+                <div class="card">
+                    <h3>
+                        📋 待审批的文档发布单
+                        <span class="muted">（每 5s 自动刷新，共 {{ doc.list.length }} 条。通过后文档将异步向量化并上架）</span>
+                    </h3>
+                    <el-table :data="doc.list" v-loading="doc.loading" border stripe>
+                        <el-table-column prop="id" label="单号" width="80"></el-table-column>
+                        <el-table-column label="文档 ID" width="100">
+                            <template #default="{ row }">
+                                <el-link type="primary" @click="showDocDetail(row.documentId)">{{ row.documentId != null ? '#' + row.documentId : '-' }}</el-link>
+                            </template>
+                        </el-table-column>
+                        <el-table-column label="文档名称" min-width="200" show-overflow-tooltip>
+                            <template #default="{ row }">{{ docName(row.documentId) }}</template>
+                        </el-table-column>
+                        <el-table-column prop="instanceId" label="流程实例" width="100"></el-table-column>
+                        <el-table-column label="审批角色" width="110">
+                            <template #default="{ row }"><el-tag type="warning" size="small">{{ row.approverRole || '-' }}</el-tag></template>
+                        </el-table-column>
+                        <el-table-column label="创建时间" width="170">
+                            <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
+                        </el-table-column>
+                        <el-table-column label="操作" min-width="240" fixed="right">
+                            <template #default="{ row }">
+                                <el-button type="success" size="small" @click="docApprove(row)">通过</el-button>
+                                <el-button type="danger" size="small" @click="docReject(row)">拒绝</el-button>
+                                <el-button size="small" @click="docResumeRetry(row)" title="上次审批已记录但流程续跑失败时使用">续跑重试</el-button>
+                            </template>
+                        </el-table-column>
+                    </el-table>
+                    <el-alert v-if="!doc.loading && doc.list.length === 0" type="success" :closable="false" show-icon
+                        title="暂无待审批的发布单。" style="margin-top:16px;"></el-alert>
+                </div>
+
+                <!-- 审批历史：后端 /history 仅 ADMIN 可查（防 USER 越权读全租户拒绝理由），非 admin 不渲染 -->
+                <div class="card" v-if="isAdmin">
+                    <h3>🗂 发布审批历史</h3>
+                    <div class="toolbar">
+                        <el-select v-model="historyStatus" placeholder="全部状态" clearable style="width:150px" @change="loadHistory(1)">
+                            <el-option label="待审批" value="PENDING"></el-option>
+                            <el-option label="已通过" value="APPROVED"></el-option>
+                            <el-option label="已拒绝" value="REJECTED"></el-option>
+                        </el-select>
+                        <el-input v-model="historyDocId" placeholder="按文档 ID 过滤" clearable style="width:180px" @keyup.enter="loadHistory(1)"></el-input>
+                        <el-button @click="loadHistory(1)">查询</el-button>
+                    </div>
+                    <el-table :data="history.items" v-loading="historyLoading" border stripe>
+                        <el-table-column prop="id" label="单号" width="80"></el-table-column>
+                        <el-table-column label="文档 ID" width="90">
+                            <template #default="{ row }">
+                                <el-link v-if="row.documentId != null" type="primary" @click="showDocDetail(row.documentId)">{{ '#' + row.documentId }}</el-link>
+                                <span v-else>-</span>
+                            </template>
+                        </el-table-column>
+                        <el-table-column label="结果" width="100">
+                            <template #default="{ row }">
+                                <el-tag :type="historyTagType(row.status)" size="small">{{ historyText(row.status) }}</el-tag>
+                            </template>
+                        </el-table-column>
+                        <el-table-column prop="decisionReason" label="理由" min-width="220" show-overflow-tooltip></el-table-column>
+                        <el-table-column label="决策时间" width="170">
+                            <template #default="{ row }">{{ formatTime(row.decidedAt) }}</template>
+                        </el-table-column>
+                        <el-table-column label="创建时间" width="170">
+                            <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
+                        </el-table-column>
+                    </el-table>
+                    <el-pagination style="margin-top:12px; justify-content:flex-end;" layout="total, prev, pager, next"
+                        :total="history.total" :page-size="history.size" :current-page="history.page"
+                        @current-change="loadHistory"></el-pagination>
+                </div>
+            </el-tab-pane>
+        </el-tabs>
+    </div>
+
+    <!-- 工具审批详情弹窗 -->
+    <el-dialog v-model="tool.detailVisible" title="审批单详情" width="60%" top="5vh">
+        <div class="detail-block" v-if="tool.detail">
+            <div class="t">工具名</div>
+            <div class="c">{{ tool.detail.toolName }}</div>
+            <div class="t" style="margin-top:10px;">参数快照</div>
+            <div class="c">{{ tool.detail.argsJson }}</div>
+            <div class="t" style="margin-top:10px;">发起用户 / 会话</div>
+            <div class="c">{{ tool.detail.requesterUserId || '-' }} / {{ tool.detail.sessionId || '-' }}</div>
+            <div class="t" style="margin-top:10px;">申请时间</div>
+            <div class="c">{{ formatTime(tool.detail.requestedAt) }}</div>
+        </div>
+        <template #footer>
+            <el-button type="success" @click="tool.detail && toolApprove(tool.detail)">批准</el-button>
+            <el-button type="danger" @click="tool.detail && toolDeny(tool.detail)">拒绝</el-button>
+            <el-button @click="tool.detailVisible = false">关闭</el-button>
+        </template>
+    </el-dialog>
+
+    <!-- 文档详情弹窗：审批人评审用，展示元数据 + chunk 内容预览 -->
+    <el-dialog v-model="doc.detailVisible" :title="'文档详情 ' + (doc.detailId != null ? '#' + doc.detailId : '')" width="64%" top="5vh">
+        <div v-loading="doc.detailLoading" style="min-height:120px;">
+            <template v-if="doc.detail">
+                <el-descriptions :column="2" border size="small">
+                    <el-descriptions-item label="文件名" :span="2">{{ doc.detail.document.fileName || '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="文件类型">{{ doc.detail.document.fileType || '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="文件大小">{{ formatSize(doc.detail.document.fileSize) }}</el-descriptions-item>
+                    <el-descriptions-item label="切分块数">{{ doc.detail.document.chunkCount != null ? doc.detail.document.chunkCount : '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="发布状态">{{ doc.detail.document.publishStatus || '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="上传时间" :span="2">{{ formatTime(doc.detail.document.createTime) }}</el-descriptions-item>
+                </el-descriptions>
+                <div style="margin-top:12px; font-weight:600;">内容预览（前 {{ (doc.detail.previewChunks || []).length }} 段）</div>
+                <div v-for="(c, i) in doc.detail.previewChunks" :key="i"
+                     style="margin-top:8px; padding:10px; background:#f6f7f9; border-radius:6px; white-space:pre-wrap; word-break:break-all; font-size:13px; max-height:220px; overflow:auto;">
+                    [{{ i }}] {{ c }}
+                </div>
+                <el-alert v-if="!(doc.detail.previewChunks || []).length" type="info" :closable="false" show-icon
+                          title="暂无内容切片（文档可能仍在解析切分中）。" style="margin-top:12px;"></el-alert>
+            </template>
+        </div>
+        <template #footer>
+            <el-button @click="doc.detailVisible = false">关闭</el-button>
+        </template>
+    </el-dialog>
+</div>
+<script src="https://cdn.staticfile.net/vue/3.4.21/vue.global.prod.min.js"></script>
+<script src="https://cdn.staticfile.net/element-plus/2.6.1/index.full.min.js"></script>
+<script>
+const { createApp, ref, reactive, onMounted, onUnmounted } = Vue;
+createApp({
+    setup() {
+        const currentTenantId = ref(localStorage.getItem('currentTenantId') || '1');
+        const role = (localStorage.getItem('role') || '').toLowerCase();
+        const isAdmin = role === 'admin';
+        // 发布审批的可处理角色：流程定义声明的 approverRole 是 manager，Service 层再放行 ADMIN。
+        // 当前账号 role 只有 admin/user/viewer（见 sql/init.sql），故普通用户看不到该 Tab ——
+        // 避免把「他人的发布待办」暴露给无审批权限的人（点进去后端只会返回 403）。
+        const canApproveDoc = isAdmin || role === 'manager';
+        const activeTab = ref('tool');
+
+        const tool = reactive({ list: [], loading: false, detailVisible: false, detail: null });
+        const doc = reactive({ list: [], loading: false, detailVisible: false, detailLoading: false, detail: null, detailId: null });
+        // documentId -> {fileName, title} 映射：/api/approvals 只带 documentId，名称靠 /api/document/list 补齐
+        const docNames = ref({});
+        const historyStatus = ref('');
+        const historyDocId = ref('');
+        const historyLoading = ref(false);
+        const history = reactive({ items: [], total: 0, page: 1, size: 20 });
+        let timer = null;
+        // 历史只在首次进入 admin 视图时拉一次，避免 5s 轮询反复打分页接口
+        let historyLoaded = false;
+
+        function authHeaders(extra) {
+            const h = { 'X-Tenant-Id': currentTenantId.value };
+            const token = localStorage.getItem('token');
+            if (token) h['Authorization'] = 'Bearer ' + token;
+            return Object.assign(h, extra || {});
+        }
+
+        function formatTime(t) {
+            if (!t) return '-';
+            return String(t).replace('T', ' ').substring(0, 19);
+        }
+
+        // ---------- 工具审批（/api/tool-approval，返回 R<T>） ----------
+        async function toolRequest(url, options = {}) {
+            try {
+                const res = await fetch(url, { ...options, headers: authHeaders(options.headers) });
+                if (res.status === 401) {
+                    ElementPlus.ElMessage.error('登录已过期，请重新登录');
+                    window.location.href = '/login';
+                    return null;
+                }
+                const json = await res.json();
+                if (res.status === 403) {
+                    ElementPlus.ElMessage.error(json && json.msg ? json.msg : '无权限执行该操作');
+                    return null;
+                }
+                return json;
+            } catch (e) { console.error('API 请求失败', e); return null; }
+        }
+
+        async function loadToolPending() {
+            tool.loading = true;
+            try {
+                const json = await toolRequest('/api/tool-approval/pending');
+                if (json && json.code === 200) tool.list = json.data || [];
+            } catch (e) { console.error('加载待审批列表失败', e); }
+            finally { tool.loading = false; }
+        }
+
+        async function toolApprove(row) {
+            const json = await toolRequest('/api/tool-approval/' + row.id + '/approve', { method: 'POST' });
+            if (json && json.code === 200) {
+                ElementPlus.ElMessage.success('已批准 #' + row.id + '，等待线程继续执行');
+                tool.detailVisible = false;
+                loadToolPending();
+            } else if (json) {
+                ElementPlus.ElMessage.error('批准失败：' + (json.msg || ''));
+            }
+        }
+
+        async function toolDeny(row) {
+            try {
+                const { value, action } = await ElementPlus.ElMessageBox.prompt(
+                    '请输入拒绝原因（可为空）', '拒绝 #' + row.id,
+                    { inputPlaceholder: '拒绝原因', confirmButtonText: '确认拒绝', cancelButtonText: '取消', type: 'warning' }
+                );
+                const reason = (value || '').trim();
+                const json = await toolRequest('/api/tool-approval/' + row.id + '/deny', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
+                    body: reason
+                });
+                if (json && json.code === 200) {
+                    ElementPlus.ElMessage.success('已拒绝 #' + row.id);
+                    tool.detailVisible = false;
+                    loadToolPending();
+                } else if (json) {
+                    ElementPlus.ElMessage.error('拒绝失败：' + (json.msg || ''));
+                }
+            } catch (e) { /* 用户取消 */ }
+        }
+
+        function showToolDetail(row) {
+            tool.detail = row;
+            tool.detailVisible = true;
+        }
+
+        // ---------- 发布审批（/api/approvals，成功返回裸对象） ----------
+        // 该系列成功时返回裸对象（ApproveResult/List），失败时经全局异常处理器返回 {code,msg}
+        // （BizException 为 HTTP 200 + 非 200 code；ResumeFailed 等为 HTTP 500 + body），故不能只看 HTTP 状态码。
+        async function docCall(url, options, okFn) {
+            let res, json;
+            try {
+                res = await fetch(url, { headers: authHeaders(), ...options });
+                json = await res.json().catch(() => null);
+            } catch (e) {
+                ElementPlus.ElMessage.error('网络请求失败');
+                return false;
+            }
+            if (res.status === 401) {
+                ElementPlus.ElMessage.error('登录已过期，请重新登录');
+                window.location.href = '/login';
+                return false;
+            }
+            if (res.status === 403) {
+                ElementPlus.ElMessage.error((json && json.msg) || '当前账号无审批权限（需 manager 或 admin 角色）');
+                return false;
+            }
+            if (json && json.code && json.code !== 200) {
+                ElementPlus.ElMessage.error(json.msg || ('操作失败（' + json.code + '）'));
+                return false;
+            }
+            if (!res.ok) {
+                // HTTP 500 且 body 不是 R 结构时兜底提示（如 ResumeFailedException 的可重试语义）
+                ElementPlus.ElMessage.error((json && (json.msg || json.message)) || ('服务处理失败（' + res.status + '），可稍后用「续跑重试」'));
+                return false;
+            }
+            if (okFn && json && okFn(json) === false) return false;
+            return true;
+        }
+
+        async function loadDocPending() {
+            doc.loading = true;
+            try {
+                const res = await fetch('/api/approvals', { headers: authHeaders() });
+                if (res.ok) {
+                    const data = await res.json();
+                    doc.list = Array.isArray(data) ? data : [];
+                    loadDocNames();
+                } else if (res.status === 401) {
+                    window.location.href = '/login';
+                }
+            } catch (e) { console.error('加载待审批列表失败', e); }
+            finally { doc.loading = false; }
+        }
+
+        // 名称映射只在待办列表变化时刷新一次，不阻塞主表格渲染
+        async function loadDocNames() {
+            try {
+                const res = await fetch('/api/document/list', { headers: authHeaders() });
+                const json = await res.json();
+                if (json && json.code === 200 && Array.isArray(json.data)) {
+                    const m = {};
+                    for (const d of json.data) m[d.id] = d.fileName || d.title || ('#' + d.id);
+                    docNames.value = m;
+                }
+            } catch (e) { console.error('加载文档名称映射失败', e); }
+        }
+
+        function docName(id) {
+            if (id == null) return '-';
+            return docNames.value[id] || ('#' + id + '（不在文档列表，可能已删除）');
+        }
+
+        async function showDocDetail(id) {
+            if (id == null) return;
+            doc.detailId = id;
+            doc.detail = null;
+            doc.detailVisible = true;
+            doc.detailLoading = true;
+            try {
+                const res = await fetch('/api/document/' + id, { headers: authHeaders() });
+                const json = await res.json().catch(() => null);
+                if (res.ok && json && json.code === 200) {
+                    doc.detail = json.data;
+                } else {
+                    ElementPlus.ElMessage.error((json && json.msg) || ('文档详情加载失败（' + res.status + '）'));
+                    doc.detailVisible = false;
+                }
+            } catch (e) {
+                ElementPlus.ElMessage.error('文档详情加载失败');
+                doc.detailVisible = false;
+            } finally {
+                doc.detailLoading = false;
+            }
+        }
+
+        function formatSize(bytes) {
+            if (bytes == null) return '-';
+            if (bytes < 1024) return bytes + ' B';
+            if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+            return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+        }
+
+        async function docApprove(row) {
+            try {
+                await ElementPlus.ElMessageBox.confirm(
+                    '通过后文档将自动向量化并上架（秒级生效）。确认通过发布单 #' + row.id + '（' + docName(row.documentId) + '）？',
+                    '通过审批', { confirmButtonText: '通过', cancelButtonText: '取消', type: 'success' });
+            } catch (e) { return; }
+            const ok = await docCall('/api/approvals/' + row.id + '/approve', { method: 'POST' },
+                (j) => (j.ok ? undefined : false));
+            if (ok) { ElementPlus.ElMessage.success('已通过 #' + row.id + '，文档生效中'); loadDocPending(); }
+        }
+
+        async function docReject(row) {
+            let reason = '';
+            try {
+                const r = await ElementPlus.ElMessageBox.prompt(
+                    '拒绝后文档保持「已拒绝」，可修改后重新送审。理由必填（' + docName(row.documentId) + '）',
+                    '拒绝发布单 #' + row.id,
+                    { inputPlaceholder: '拒绝理由（必填）', confirmButtonText: '确认拒绝', cancelButtonText: '取消',
+                      inputValidator: (v) => (v && v.trim()) ? true : '拒绝必须填写理由' });
+                reason = r.value.trim();
+            } catch (e) { return; }
+            const ok = await docCall('/api/approvals/' + row.id + '/reject?reason=' + encodeURIComponent(reason),
+                { method: 'POST' });
+            if (ok) { ElementPlus.ElMessage.success('已拒绝 #' + row.id); loadDocPending(); }
+        }
+
+        async function docResumeRetry(row) {
+            const ok = await docCall('/api/approvals/' + row.id + '/resume-retry', { method: 'POST' },
+                (j) => (j.ok ? undefined : false));
+            if (ok) { ElementPlus.ElMessage.success('续跑成功'); loadDocPending(); }
+        }
+
+        async function loadHistory(page) {
+            historyLoading.value = true;
+            try {
+                const params = new URLSearchParams();
+                if (historyStatus.value) params.set('status', historyStatus.value);
+                if (historyDocId.value && /^\d+$/.test(historyDocId.value)) params.set('documentId', historyDocId.value);
+                params.set('page', page || 1);
+                params.set('size', history.size);
+                const res = await fetch('/api/approvals/history?' + params.toString(), { headers: authHeaders() });
+                const json = await res.json();
+                if (json && json.code === 200 && json.data) {
+                    history.items = json.data.items || [];
+                    history.total = json.data.total || 0;
+                    history.page = json.data.page || 1;
+                    history.size = json.data.size || 20;
+                }
+            } catch (e) { console.error('加载审批历史失败', e); }
+            finally { historyLoading.value = false; }
+        }
+
+        function historyText(s) {
+            return { PENDING: '待审批', APPROVED: '已通过', REJECTED: '已拒绝', EXPIRED: '已过期' }[s] || s || '-';
+        }
+        function historyTagType(s) {
+            return { APPROVED: 'success', REJECTED: 'danger', EXPIRED: 'info' }[s] || 'warning';
+        }
+
+        // ---------- 轮询：只刷当前 Tab，避免无权 Tab 的无效请求与 403 噪音 ----------
+        function refreshActive() {
+            if (activeTab.value === 'doc') {
+                loadDocPending();
+            } else {
+                loadToolPending();
+            }
+        }
+
+        function onTabChange(name) {
+            if (name === 'doc') {
+                loadDocPending();
+                if (isAdmin && !historyLoaded) {
+                    historyLoaded = true;
+                    loadHistory(1);
+                }
+            } else {
+                loadToolPending();
+            }
+        }
+
+        onMounted(() => {
+            onTabChange(activeTab.value);
+            timer = setInterval(refreshActive, 5000);
+        });
+        onUnmounted(() => { if (timer) clearInterval(timer); });
+
+        return {
+            activeTab, canApproveDoc, isAdmin, tool, doc,
+            history, historyStatus, historyDocId, historyLoading,
+            formatTime, onTabChange,
+            toolApprove, toolDeny, showToolDetail,
+            docApprove, docReject, docResumeRetry, loadHistory, historyText, historyTagType,
+            docName, showDocDetail, formatSize,
+            goHome: () => { window.location.href = '/'; },
+            goDocuments: () => { window.location.href = '/documents'; },
+            goAdmin: () => { window.location.href = '/admin'; }
+        };
+    }
+}).use(ElementPlus).mount('#app');
+</script>
+</body>
+</html>

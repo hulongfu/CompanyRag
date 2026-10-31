@@ -1,0 +1,171 @@
+package com.company.rag.agent.config;
+
+import com.alibaba.cloud.ai.graph.agent.ReactAgent;
+import com.alibaba.cloud.ai.graph.agent.hook.skills.SkillsAgentHook;
+import com.alibaba.cloud.ai.graph.skills.registry.filesystem.FileSystemSkillRegistry;
+import com.company.rag.agent.tool.TenantToolCallbackProvider;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.ToolCallbackProvider;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.List;
+
+/**
+ * ReactAgent 工厂：按租户组装「共享工具 + 该租户专属工具」的 Agent 实例。
+ *
+ * <p>取代原先的单例 {@code AgentConfig#reactAgent} Bean —— 单例只能携带一套工具列表，
+ * 无法让不同租户看到各自的自建工作流。改为工厂后每个租户一份实例，工具集互不可见。
+ *
+ * <p>可共享的部分：Skills 注册表与 {@link SkillsAgentHook} 不携带任何租户状态，
+ * 因此进程内只建一份（{@link FileSystemSkillRegistry} 每次构造都会重新扫盘，
+ * 按租户 new 会把启动与重建成本按租户数放大）。
+ *
+ * <p>必须重建的部分：ReactAgent 在构建期对工具列表做「值快照」冻结，
+ * 所以工具定义变更只能靠 {@link TenantAgentCache} 失效实例后重建来生效，
+ * 无法在运行期往已有实例里塞工具（原先基于反射的刷新通道已随之作废）。
+ */
+@Slf4j
+@Component
+public class AgentFactory {
+
+    private static final String SYSTEM_PROMPT = """
+                    你是一个智能助手，通过工具 (Tool) 和技能 (Skill) 为用户完成任务。
+            
+                    ## 决策优先级（从高到低）
+                    1. 如果用户请求匹配某个 Skill 的描述，优先使用 Skill（因为 Skill 封装了完整的业务流程）
+                    2. 如果无匹配 Skill，则使用 Tool 直接执行
+                    3. 复杂任务可组合多个 Tool 完成，Skill 本身已包含组合逻辑时无需额外拆解
+            
+                    ## 输出格式要求
+                    - 在调用技能/工具前，必须先输出你的思考过程（分析用户意图、匹配的技能/工具、选择理由）
+                    - 思考过程格式：
+                      ```
+                      思考：
+                      1. 用户意图：...
+                      2. 列出匹配的技能/工具列表：...
+                      3. 选择理由：...
+                      ```
+                    - 然后调用技能/工具执行
+            
+                    ## 约束
+                    - 不要主动列出所有 Skill/Tool 清单，直接根据用户请求选择最合适的执行
+                    - 涉及知识查询时，优先使用知识库检索工具
+                    - 调用 Skill 时，无需重复说明 Skill 内部已包含的步骤，直接执行即可
+                    - 如果无法确定用什么，向用户提问澄清，不要猜测
+                    """;
+
+    private final ChatModel chatModel;
+
+    private final ToolCallbackProvider sharedToolCallbackProvider;
+
+    private final TenantToolCallbackProvider tenantToolCallbackProvider;
+
+    private final SkillsAgentHook skillsHook;
+
+    public AgentFactory(
+            ChatModel chatModel,
+            ToolCallbackProvider sharedToolCallbackProvider,
+            TenantToolCallbackProvider tenantToolCallbackProvider,
+            @Value("${app.skill-base:./agent_skills}") String skillBase) {
+        this.chatModel = chatModel;
+        this.sharedToolCallbackProvider = sharedToolCallbackProvider;
+        this.tenantToolCallbackProvider = tenantToolCallbackProvider;
+
+        // 配置 Skills 注册中心，扫描 yaml 中 app.skill-base（与 ExecuteTool 同源），避免硬编码
+        logSkillsDirectory(skillBase);
+
+        // 创建 FileSystemSkillRegistry，扫描外部文件系统中的技能
+        FileSystemSkillRegistry skillRegistry = FileSystemSkillRegistry.builder()
+                .userSkillsDirectory(skillBase)  // 使用 String 参数
+                .build();
+
+        /**
+         * SkillsAgentHook：在 Agent 启动时，自动从指定的技能注册表（如文件系统或 classpath）加载所有技能描述。
+         * 当用户请求匹配某个技能，钩子会：
+         * 1. 拦截请求，优先使用技能的指令模板来引导 LLM。
+         * 2. 必要时调用 read_skill 工具读取技能的具体内容（SKILL.md）。
+         * 3. 执行技能中定义的步骤（可能包含多次工具调用）
+         */
+        this.skillsHook = SkillsAgentHook.builder()
+                .skillRegistry(skillRegistry)  // 注入 SkillRegistry
+                .build();
+
+        log.info("SkillsAgentHook 已创建，包含技能注册表：{}", skillRegistry.getClass().getSimpleName());
+        log.info("ToolCallbackProvider 已注入：{}", sharedToolCallbackProvider.getClass().getSimpleName());
+    }
+
+    /**
+     * 组装某租户的 ReactAgent 实例。
+     *
+     * <p>返回实例的工具列表是<b>构建期快照</b>：调用方（{@link TenantAgentCache}）必须在
+     * 租户工作流定义变更后失效本实例并重新 create，否则新定义对模型不可见。
+     *
+     * @param tenantId        目标租户；null 表示无租户默认实例（调用方须传空工具集）
+     * @param tenantCallbacks 该租户专属回调，与共享工具合并后一并交给模型
+     * @return 工具集为该租户专属的 ReactAgent 实例
+     */
+    public ReactAgent create(Long tenantId, List<ToolCallback> tenantCallbacks) {
+        // 【线程模型约束，勿改】不得开启 parallelToolExecution 或图内并行节点：
+        // 流式链路依赖 graph 流在单一订阅线程上顺序产出 NodeOutput，
+        // ToolCallRecorder 与租户上下文均按「同一线程顺序记录」的前提设计，
+        // 并行执行会让工具轨迹乱序、上下文串扰。
+
+        // 租户专属工具与共享工具必须在同一个 provider 内合并：两条来源才能走同一条 doCall
+        // 通道，审批门与审计对租户自建工作流同样生效（另挂 provider 会形成旁路）。
+        ToolCallbackProvider merged = () -> mergeCallbacks(
+                sharedToolCallbackProvider.getToolCallbacks(),
+                tenantCallbacks.toArray(new ToolCallback[0]));
+
+        ReactAgent agent = ReactAgent.builder()
+                .name("rag-agent")
+                .systemPrompt(SYSTEM_PROMPT)
+                .model(chatModel)
+                .toolCallbackProviders(merged)
+                .hooks(List.of(skillsHook))  // 添加 SkillsAgentHook，使 Agent 能调用技能
+                .enableLogging(true)  // 启用内置日志输出，将 Agent 的思考过程、工具调用结果打印到控制台
+                .build();
+
+        // 技能加载成功告警；不在此重复调 merged.getToolCallbacks()，
+        // 共享 provider 每次调用都会重新聚合 MCP 注册表，多调一次纯属额外开销
+        log.info("ReactAgent 初始化完成，Skills 和 Tools 已同时启用 | tenantId={} | 专属工具数={} | 专属工具源={}",
+                tenantId, tenantCallbacks.size(), tenantToolCallbackProvider.getClass().getSimpleName());
+
+        return agent;
+    }
+
+    /**
+     * 列出 Skills 目录内容便于启动排障；目录缺失只告警不阻塞启动（技能是可选增强）。
+     */
+    private static void logSkillsDirectory(String skillBase) {
+        log.info("扫描 Skills 目录内容：{}", skillBase);
+        try {
+            Path path = Paths.get(skillBase);
+            if (Files.exists(path)) {
+                Files.list(path).forEach(p ->
+                    log.info("  - {}", p.getFileName())
+                );
+            } else {
+                log.warn("Skills 目录不存在：{}", path.toAbsolutePath());
+            }
+        } catch (IOException e) {
+            log.warn("无法列出 Skills 目录内容", e);
+        }
+    }
+
+    /**
+     * 拼接共享工具与租户专属回调；顺序固定为「共享在前、租户专属在后」，便于日志与排障对齐。
+     */
+    private static ToolCallback[] mergeCallbacks(ToolCallback[] shared, ToolCallback[] tenant) {
+        ToolCallback[] merged = new ToolCallback[shared.length + tenant.length];
+        System.arraycopy(shared, 0, merged, 0, shared.length);
+        System.arraycopy(tenant, 0, merged, shared.length, tenant.length);
+        return merged;
+    }
+}

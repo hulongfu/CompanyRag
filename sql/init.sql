@@ -18,7 +18,8 @@ DO $$
 BEGIN
     -- 如果用户不存在则创建
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'company_rag_app') THEN
-        CREATE USER company_rag_app WITH PASSWORD 'company_rag_app123456';
+        -- 口令由 00-init.sh 白名单 envsubst 渲染 ${RAG_DB_PASSWORD}（设计 §4.6），禁止硬编码
+        CREATE USER company_rag_app WITH PASSWORD '${RAG_DB_PASSWORD}';
     END IF;
 END
 $$;
@@ -92,6 +93,7 @@ CREATE TABLE rag_document (
     title VARCHAR(256),
     chunk_count INTEGER DEFAULT 0,
     status INTEGER DEFAULT 0,            -- -1 失败 0 待处理 1 已切分 2 已向量化
+    publish_status VARCHAR(32) NOT NULL DEFAULT 'NONE',  -- 发布审批状态 NONE/PENDING_APPROVAL/PUBLISHING/PUBLISHED/REJECTED/EXPIRED
     error_msg TEXT,
     create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -150,6 +152,86 @@ CREATE INDEX idx_session_feedback ON rag_session(tenant_id, feedback);
 CREATE INDEX idx_chunk_content_trgm ON doc_chunk USING gin (content gin_trgm_ops);
 CREATE INDEX idx_document_title_trgm ON rag_document USING gin (title gin_trgm_ops);
 
+-- 通用审批工作流表（发布审批依赖）
+-- 单一 DDL 源：company-rag-common 模块 constant.WorkflowDdl
+-- 新建租户由 TenantServiceImpl.buildWorkflowTableSql 渲染，存量租户由
+-- SchemaMigrationConfig.migrateWorkflowTables 启动兜底，此处仅为结构存档
+CREATE TABLE workflow_instance (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
+    graph_id VARCHAR(128) NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    current_node VARCHAR(128),
+    interrupted_at VARCHAR(128),
+    thread_id VARCHAR(256) NOT NULL,
+    created_by VARCHAR(64),
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP DEFAULT now()
+);
+
+CREATE TABLE workflow_approval_task (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
+    instance_id BIGINT NOT NULL,
+    node_id VARCHAR(128) NOT NULL,
+    approver_role VARCHAR(64) NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    payload_json TEXT,
+    decision_reason VARCHAR(512) NULL,
+    document_id BIGINT NULL,
+    decided_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT now()
+);
+
+CREATE INDEX idx_wf_inst_status ON workflow_instance (tenant_id, status);
+CREATE INDEX idx_wf_task_tenant_status ON workflow_approval_task (tenant_id, status);
+CREATE INDEX idx_wf_task_instance ON workflow_approval_task (instance_id);
+-- 并发去重的唯一可靠防线：同一文档只允许一张待审批单（全仓无 RLock，「查后插」必然有竞态）
+CREATE UNIQUE INDEX idx_wf_task_pending_doc ON workflow_approval_task (document_id)
+    WHERE status = 'PENDING' AND document_id IS NOT NULL;
+
+ALTER TABLE workflow_instance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workflow_instance FORCE ROW LEVEL SECURITY;
+ALTER TABLE workflow_approval_task ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workflow_approval_task FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation_wf_instance ON workflow_instance;
+CREATE POLICY tenant_isolation_wf_instance ON workflow_instance
+    FOR ALL
+    TO company_rag_app
+    USING (tenant_id = current_tenant_id())
+    WITH CHECK (tenant_id = current_tenant_id());
+DROP POLICY IF EXISTS tenant_isolation_wf_task ON workflow_approval_task;
+CREATE POLICY tenant_isolation_wf_task ON workflow_approval_task
+    FOR ALL
+    TO company_rag_app
+    USING (tenant_id = current_tenant_id())
+    WITH CHECK (tenant_id = current_tenant_id());
+
+-- Agent 可选工作流：租户自建流程定义（结构单一来源：WorkflowDdl.TEMPLATE，逐字段一致）
+CREATE TABLE IF NOT EXISTS workflow_definition (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
+    graph_id VARCHAR(128) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    description VARCHAR(1000),
+    input_schema TEXT,
+    spec_json TEXT NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_def_graph_id ON workflow_definition (graph_id);
+ALTER TABLE workflow_instance ADD COLUMN IF NOT EXISTS origin_session_id VARCHAR(128);
+ALTER TABLE workflow_instance ADD COLUMN IF NOT EXISTS origin_user_id BIGINT;
+ALTER TABLE workflow_definition ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workflow_definition FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation_wf_definition ON workflow_definition;
+CREATE POLICY tenant_isolation_wf_definition ON workflow_definition
+    FOR ALL TO company_rag_app
+    USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());
+GRANT SELECT, INSERT, UPDATE, DELETE ON workflow_definition TO company_rag_app;
+GRANT USAGE, SELECT ON SEQUENCE workflow_definition_id_seq TO company_rag_app;
+
 -- 行级安全策略（移除 postgres 后门，增加 WITH CHECK + FORCE RLS）
 -- 注意：vector_store 表不使用 RLS，仅通过 Schema 隔离
 ALTER TABLE rag_document ENABLE ROW LEVEL SECURITY;
@@ -195,18 +277,53 @@ INSERT INTO public.sys_tenant (tenant_code, tenant_name, status)
 VALUES ('default', '默认租户', 1)
 ON CONFLICT (tenant_code) DO NOTHING;
 
-UPDATE public.sys_tenant SET schema_name = 'tenant_default' WHERE tenant_code = 'default';
+-- 不在此预设 schema_name：应用启动时 tenantSchemaInitializer 仅对 schema_name 为空的租户
+-- 执行 createTenantSchema（建 schema + 业务表 + RLS + 回写 schema_name）。
+-- 若此处提前写入 schema_name，初始化器会判定"已初始化"而跳过建表，
+-- 导致全新库上 tenant_default schema 与业务表全部缺失（IT 与文档链路均不可用）。
 
 -- 默认密码：admin123 (BCrypt 加密)
 INSERT INTO public.sys_user (tenant_id, username, password, display_name, role)
 VALUES (1, 'admin', '$2a$10$TOcenEkJxTYAwu6fFcnzDuULyUwDKl1nEbY601V9qRiqZ7o0EAbbO', '管理员', 'admin')
 ON CONFLICT (tenant_id, username) DO UPDATE SET password = '$2a$10$TOcenEkJxTYAwu6fFcnzDuULyUwDKl1nEbY601V9qRiqZ7o0EAbbO';
 
+-- ========== 用户-租户关联表（登录链路必需） ==========
+-- AuthController 认证通过后需查 sys_user_tenant_rel 取用户关联租户；该表缺失会导致
+-- 全新库登录报 "relation sys_user_tenant_rel does not exist" 并返回 401。
+-- 表名/列与 company-rag-tenant/src/main/resources/sql/user_tenant_rel_ddl.sql 一致；
+-- 此处保留 sys_user.tenant_id 历史列（audit_log 等仍在用），仅补关联表。
+CREATE TABLE IF NOT EXISTS public.sys_user_tenant_rel (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES public.sys_user(id),
+    tenant_id BIGINT NOT NULL REFERENCES public.sys_tenant(id),
+    UNIQUE (user_id, tenant_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_tenant_rel_user_id ON public.sys_user_tenant_rel(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_tenant_rel_tenant_id ON public.sys_user_tenant_rel(tenant_id);
+
 -- ========== 授予 company_rag_app 对 public schema 系统表的权限 ==========
 -- 注意：这些授权必须在 RLS 策略之前，否则公司应用无法访问系统表
-GRANT SELECT ON public.sys_tenant TO company_rag_app;
+-- sys_tenant 需写权限：启动初始化器 createTenantSchema 回写 schema_name（updateById），
+-- 且 admin 通过 TenantController 支持租户增删改。仅 SELECT 会导致回写报
+-- "permission denied for table sys_tenant"，租户 schema 初始化整体失败。
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_tenant TO company_rag_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_user TO company_rag_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_user_tenant_rel TO company_rag_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO company_rag_app;
+-- 库级 CREATE：应用启动时 TenantServiceImpl.createTenantSchema 需 CREATE SCHEMA tenant_{code}。
+-- 最小权限用户 company_rag_app 若无该权限，全新库上租户 schema/业务表全部建不起来
+-- （历史 dev 用超管连库掩盖了此缺口）。范围仅限本库，不授予任何 SUPERUSER/角色权限。
+GRANT CREATE, CONNECT ON DATABASE company_rag TO company_rag_app;
+
+-- admin 关联默认租户（登录时取首个关联租户作为当前租户）
+INSERT INTO public.sys_user_tenant_rel (user_id, tenant_id)
+SELECT u.id, t.id
+FROM public.sys_user u, public.sys_tenant t
+WHERE u.username = 'admin' AND t.tenant_code = 'default'
+  AND NOT EXISTS (
+      SELECT 1 FROM public.sys_user_tenant_rel rel
+      WHERE rel.user_id = u.id AND rel.tenant_id = t.id
+  );
 
 -- ========== RLS 辅助函数（用于所有 Schema） ==========
 CREATE OR REPLACE FUNCTION set_tenant_id(p_tenant_id BIGINT) RETURNS VOID AS $$

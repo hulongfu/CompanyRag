@@ -21,16 +21,24 @@ public class SemanticChunkSplitter implements DocumentSplitter {
     // 代码块正则
     private static final Pattern CODE_BLOCK_PATTERN = Pattern.compile("```[\\\\s\\\\S]*?```", Pattern.MULTILINE);
 
+    // 安全字符数上限：Embedding 模型输入上限 512 token，400 字符实测对中英混排/代码等
+    // 高 token 密度内容均安全（FixedSizeSplitter 同款安全阀）
+    private static final int MAX_SAFE_CHARS = 400;
+
     @Override
     public List<DocumentChunk> split(String text, int chunkSize, int chunkOverlap) {
         // 第一阶段：按语义边界粗切（标题、代码块、空行分隔的段落）
         List<String> segments = semanticSegmentation(text);
 
-        // 第二阶段：对过长的段落实行滑动窗口细切
+        // 第二阶段：对过长的段落实行滑动窗口细切。
+        // 准入必须按安全阀（而非配置的 chunkSize）判定：chunkSize=512 时 401~512 字符的段落
+        // 若走短段路径直接放行，中文内容会超模型 512 token 上限，Embedding 返回 400/20015，
+        // 向量化步骤失败导致发布态永久停在 PUBLISHING（生效中）。
+        int maxChars = Math.min(chunkSize, MAX_SAFE_CHARS);
         List<DocumentChunk> chunks = new ArrayList<>();
         int index = 0;
         for (String segment : segments) {
-            if (segment.length() <= chunkSize) {
+            if (segment.length() <= maxChars) {
                 chunks.add(buildChunk(index++, segment));
             } else {
                 // 递归细切

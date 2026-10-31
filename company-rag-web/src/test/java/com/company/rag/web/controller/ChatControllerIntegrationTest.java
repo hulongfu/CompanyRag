@@ -1,143 +1,127 @@
 package com.company.rag.web.controller;
 
+import com.company.rag.agent.service.AgentResult;
+import com.company.rag.agent.service.RagAgentService;
 import com.company.rag.common.model.R;
-import com.company.rag.rag.response.ChatMetrics;
+import com.company.rag.common.security.SecurityUser;
+import com.company.rag.rag.memory.RagChatMemory;
 import com.company.rag.rag.response.ChatRequest;
 import com.company.rag.rag.response.ChatResponse;
-import com.company.rag.rag.router.ChatRouter;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.company.rag.rag.service.RagSearchService;
+import com.company.rag.rag.service.RagSessionService;
+import com.company.rag.tenant.context.TenantContext;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
-import org.springframework.context.annotation.Import;
-import org.springframework.http.MediaType;
-import org.springframework.test.context.ContextConfiguration;
-import org.springframework.test.web.servlet.MockMvc;
+import org.mockito.ArgumentCaptor;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.util.List;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.BDDMockito.given;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import static org.mockito.Mockito.when;
 
 /**
- * ChatController 集成测试
- * 验证 sessionId 和 tenantId 正确传递给 ChatRouter，确保会话记录被保存
+ * {@code POST /api/chat} 租户/会话链路验证（原为面向 ChatRouter 的 MockMvc 测试，已按现契约重写）。
+ *
+ * <p>重点验证安全关键语义：<b>租户只认请求头</b>（请求体 tenantId 不可信）、<b>用户只认认证主体</b>、
+ * 会话落库使用已验证身份、历史消息来自 RagChatMemory。
+ * 采用纯 Mockito 直接调用（与 {@code ChatControllerStreamTest} 一致），避免 @WebMvcTest 需为
+ * 控制器全部构造器依赖造 mock 且需额外装配方法级鉴权。</p>
  */
-@WebMvcTest(controllers = ChatController.class)
-@ContextConfiguration(classes = ChatControllerIntegrationTest.TestConfig.class)
 class ChatControllerIntegrationTest {
 
-    @Autowired
-    private MockMvc mockMvc;
+    private RagAgentService ragAgentService;
+    private RagSessionService ragSessionService;
+    private RagChatMemory ragChatMemory;
+    private ChatController controller;
 
-    @MockBean
-    private ChatRouter chatRouter;
+    @BeforeEach
+    void setUp() {
+        ragAgentService = mock(RagAgentService.class);
+        ragSessionService = mock(RagSessionService.class);
+        ragChatMemory = mock(RagChatMemory.class);
 
-    @Autowired
-    private ObjectMapper objectMapper;
+        controller = new ChatController(ragAgentService, mock(RagSearchService.class),
+                ragSessionService, ragChatMemory);
 
-    /**
-     * 测试验证 sessionId 和 tenantId 正确传递
-     */
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                new SecurityUser(7L, 1L, List.of(1L), "tester", "x", "user", true),
+                null, List.of()));
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
+        TenantContext.clear();
+    }
+
     @Test
-    void testChatEndpoint_SessionIdAndTenantIdPassed() throws Exception {
-        // 准备测试数据 - 包含 sessionId 和 tenantId
+    void headerTenantWinsOverUntrustedBodyTenant() {
+        // Given：请求体伪造 tenantId=999，请求头（JwtAuthenticationFilter 验证）是 10
+        when(ragChatMemory.get("s-1")).thenReturn(List.<Message>of());
+        when(ragAgentService.processWithHistory(anyList(), anyString()))
+                .thenReturn(AgentResult.builder().answer("解答").build());
+        when(ragSessionService.saveConversation(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(1L);
+
         ChatRequest request = ChatRequest.builder()
                 .query("作业执行出问题的排查方法有哪些？")
-                .tenantId(10L)
-                .sessionId("test-session-123")
-                .userId(1L)
-                .topK(10)
-                .enableRerank(true)
-                .includeDebug(false)
+                .tenantId(999L)
+                .sessionId("s-1")
                 .build();
 
-        ChatResponse response = ChatResponse.builder()
-                .answer("排查作业执行问题的方法包括：1. 检查日志 2. 验证配置 3. 查看资源使用情况...")
-                .sources(List.of("doc-1", "doc-2"))
-                .metrics(ChatMetrics.builder().totalMs(1000L).build())
-                .build();
+        // When
+        controller.chat(request, 10L);
 
-        // Mock ChatRouter 的行为
-        given(chatRouter.route(any(ChatRequest.class))).willReturn(response);
-
-        // 执行请求
-        mockMvc.perform(post("/api/chat")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .header("X-Tenant-Id", "10")
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.answer").value("排查作业执行问题的方法包括：1. 检查日志 2. 验证配置 3. 查看资源使用情况..."))
-                .andExpect(jsonPath("$.data.sources[0]").value("doc-1"))
-                .andExpect(jsonPath("$.data.sources[1]").value("doc-2"));
-
-        // 验证 ChatRouter 被调用，且传递了正确的参数
-        verify(chatRouter).route(any(ChatRequest.class));
+        // Then：落库使用请求头的 10，而非请求体的 999
+        ArgumentCaptor<Long> tenantCaptor = ArgumentCaptor.forClass(Long.class);
+        verify(ragSessionService).saveConversation(tenantCaptor.capture(), eq("s-1"), eq(7L),
+                anyString(), anyString(), any(), any(), any(), any());
+        assertThat(tenantCaptor.getValue()).isEqualTo(10L);
+        assertThat(request.getTenantId()).isEqualTo(10L);
     }
 
-    /**
-     * 测试验证请求头中的 tenantId 被正确使用
-     */
     @Test
-    void testChatEndpoint_TenantIdFromHeader() throws Exception {
-        // 准备测试数据 - 不设置 tenantId，依赖请求头
-        ChatRequest request = ChatRequest.builder()
-                .query("什么是 RAG？")
-                .sessionId("session-456")
-                .build();
+    void historyFromChatMemoryIsPassedToAgent() {
+        // Given
+        List<Message> history = List.of(new org.springframework.ai.chat.messages.UserMessage("上一轮问题"),
+                new org.springframework.ai.chat.messages.AssistantMessage("上一轮回答"));
+        when(ragChatMemory.get("s-2")).thenReturn(history);
+        when(ragAgentService.processWithHistory(eq(history), eq("继续问")))
+                .thenReturn(AgentResult.builder().answer("继续答").build());
+        when(ragSessionService.saveConversation(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(2L);
 
-        ChatResponse response = ChatResponse.builder()
-                .answer("RAG 是检索增强生成...")
-                .sources(List.of("rag-doc"))
-                .build();
+        ChatRequest request = ChatRequest.builder().query("继续问").sessionId("s-2").build();
 
-        given(chatRouter.route(any(ChatRequest.class))).willReturn(response);
+        // When
+        R<ChatResponse> result = controller.chat(request, 1L);
 
-        mockMvc.perform(post("/api/chat")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .header("X-Tenant-Id", "20")
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.answer").value("RAG 是检索增强生成..."));
+        // Then
+        verify(ragAgentService).processWithHistory(history, "继续问");
+        assertThat(result.getData().getSessionRowId()).isEqualTo(2L);
     }
 
-    /**
-     * 测试验证空会话 ID 时的处理
-     */
     @Test
-    void testChatEndpoint_WithoutSessionId() throws Exception {
-        // 准备测试数据 - 没有 sessionId
-        ChatRequest request = ChatRequest.builder()
-                .query("临时问题")
-                .tenantId(1L)
-                .build();
+    void tenantContextIsClearedAfterRequest() {
+        // Given
+        when(ragAgentService.process(anyString())).thenReturn(AgentResult.builder().answer("答").build());
+        ChatRequest request = ChatRequest.builder().query("临时问题").build();
 
-        ChatResponse response = ChatResponse.builder()
-                .answer("这是一个临时问题的回答...")
-                .sources(List.of())
-                .build();
+        // When
+        controller.chat(request, 20L);
 
-        given(chatRouter.route(any(ChatRequest.class))).willReturn(response);
-
-        mockMvc.perform(post("/api/chat")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .header("X-Tenant-Id", "1")
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.answer").value("这是一个临时问题的回答..."));
-    }
-
-    /**
-     * 测试配置类
-     */
-    @Import({ChatController.class})
-    static class TestConfig {
+        // Then：请求结束必须清理 ThreadLocal，防线程池复用串租户
+        assertThat(TenantContext.getTenantId()).isNull();
+        assertThat(TenantContext.getUserId()).isNull();
     }
 }

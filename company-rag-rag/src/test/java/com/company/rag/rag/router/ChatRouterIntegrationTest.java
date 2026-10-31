@@ -55,6 +55,14 @@ class ChatRouterIntegrationTest {
     @MockBean
     private ChatModel chatModel;
 
+    /**
+     * ChatRouter 构造器新增了 RagSessionService 依赖（会话记忆）；
+     * 本测试的 TestConfig 只扫描 router 包，取不到 rag.service 下的实现，
+     * 故用 @MockBean 补一个 bean 定义满足装配（ChatRouter 内部仅持有该引用）。
+     */
+    @MockBean
+    private com.company.rag.rag.service.RagSessionService ragSessionService;
+
     @Test
     void testEndToEnd_DocumentIntent() {
         // 测试 DOCUMENT 意图的端到端流程

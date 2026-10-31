@@ -12,19 +12,25 @@
 #   scripts/run-it.sh            # 仅跑租户 IT（推荐，稳定）
 #   scripts/run-it.sh --seed      # 先灌种子数据再跑
 #   scripts/run-it.sh --all       # 灌种子 + 租户 IT + MultiRetrieve（需外网 key）
+#   scripts/run-it.sh --strict    # 租户 IT 未实际执行（PG 未运行）时以非零码失败，供关卡强制校验
 #
 # 可覆盖的环境变量：
 #   POSTGRES_HOST / POSTGRES_PORT / POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD
 #   REDIS_HOST / REDIS_PORT
 #   DASHSCOPE_API_KEY / SILICONFLOW_API_KEY
+#   RAG_APP_DB_USER / RAG_APP_DB_PASSWORD
+#       可选。提供后 KeywordRetrievalWiringIT 会额外以该非特权身份实读 vector_store，
+#       复现「RLS 误启导致生产角色检索恒空」这类 superuser 掩盖的缺陷；不提供则跳过该用例。
 # ================================================
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-PG_CONTAINER="${PG_CONTAINER:-docker-pgvector-1}"
-REDIS_CONTAINER="${REDIS_CONTAINER:-docker-redis-1}"
+# 默认容器名对齐 docker-compose.yml 的 container_name（设计 §4.7）。
+# 本机旧容器（docker-pgvector-1 / docker-redis-1）场景用环境变量覆盖。
+PG_CONTAINER="${PG_CONTAINER:-company-rag-postgres}"
+REDIS_CONTAINER="${REDIS_CONTAINER:-company-rag-redis}"
 PG_PORT="${POSTGRES_PORT:-5433}"
 REDIS_PORT="${REDIS_PORT:-6379}"
 PG_DB="${POSTGRES_DB:-company_rag}"
@@ -33,10 +39,12 @@ PG_PASS="${POSTGRES_PASSWORD:-company_rag_app123456}"
 
 DO_SEED=false
 DO_ALL=false
+DO_STRICT=false
 for arg in "$@"; do
   case "$arg" in
-    --seed) DO_SEED=true ;;
-    --all)  DO_ALL=true; DO_SEED=true ;;
+    --seed)   DO_SEED=true ;;
+    --all)    DO_ALL=true; DO_SEED=true ;;
+    --strict) DO_STRICT=true ;;
     *) echo "未知参数: $arg(忽略)" ;;
   esac
 done
@@ -55,7 +63,10 @@ if docker ps --format '{{.Names}}' | grep -qx "$PG_CONTAINER"; then PG_RUNNING=t
 if docker ps --format '{{.Names}}' | grep -qx "$REDIS_CONTAINER"; then REDIS_RUNNING=true; fi
 
 if [ "$PG_RUNNING" = false ]; then
-  warn "未检测到 PG 容器($PG_CONTAINER)，租户 IT 将被跳过。可先 docker compose up -d 启动 docker-pgvector-1"
+  if [ "$DO_STRICT" = true ]; then
+    fail "strict 模式：未检测到 PG 容器($PG_CONTAINER)，租户 IT 无法执行。请先 docker compose up -d postgres"
+  fi
+  warn "未检测到 PG 容器($PG_CONTAINER)，租户 IT 将被跳过。可先 docker compose up -d postgres"
 fi
 if [ "$REDIS_RUNNING" = false ]; then
   warn "未检测到 Redis 容器($REDIS_CONTAINER)；RAG 检索链路的缓存相关测试可能不可用"
@@ -76,7 +87,9 @@ if [ "$DO_SEED" = true ]; then
 fi
 
 # ---- 3) 运行真实库租户 IT ----
+RUN_TENANT_IT=false
 if [ "$PG_RUNNING" = true ]; then
+  RUN_TENANT_IT=true
   info "运行租户隔离 IT (-Dit.pg=true)..."
   mvn -q -pl company-rag-tenant -am test \
       -Dit.pg=true \
@@ -87,8 +100,6 @@ if [ "$PG_RUNNING" = true ]; then
     fail "租户隔离 IT 未通过(exit=$RC)。查看 target/surefire-reports 获取详情"
   fi
   info "租户隔离 IT 全部通过 ✅"
-else
-  warn "跳过租户 IT（无 PG）"
 fi
 
 # ---- 4) 可选：MultiRetrieve 全链路（强依赖外网 embedding，默认跳过）----
@@ -99,21 +110,23 @@ if [ "$DO_ALL" = true ]; then
     #   - 需 Redis 运行：REDIS_PASSWORD 从 .env 读取（否则 Redisson 连接失败）
     #   - 需 JWT_SECRET：application-dev.yml 默认空串，JwtSecurityValidator 启动即校验
     #   - 本机 JDK17 旧版 Mockito self-attach 受限，注入 allowAttachSelf 规避
+    #   - 必须带 -am：KeywordRetrievalWiringIT 引用 rag 模块新增类，
+    #     单模块构建会解析 ~/.m2 里的旧 rag jar 而编译失败
     REDIS_PSWD="${REDIS_PASSWORD:-difyai123456}"
     [ -f "$ROOT_DIR/company-rag-bootstrap/.env" ] \
       && REDIS_PSWD="$(grep -E '^REDIS_PASSWORD=' "$ROOT_DIR/company-rag-bootstrap/.env" | head -1 | cut -d= -f2-)"
     JWT_SECRET="${JWT_SECRET:-$(openssl rand -base64 32)}"
-    mvn -q -pl company-rag-bootstrap test \
+    mvn -q -pl company-rag-bootstrap -am test \
         -Dit.pg=true \
-        -Dtest='MultiRetrieveIntegrationIT' \
+        -Dtest='MultiRetrieveIntegrationIT,KeywordRetrievalWiringIT' \
         -Dsurefire.failIfNoSpecifiedTests=false \
         -DargLine="-Djdk.attach.allowAttachSelf=true" \
         -DREDIS_PASSWORD="$REDIS_PSWD" -DJWT_SECRET="$JWT_SECRET"
     RC=$?
     if [ $RC -ne 0 ]; then
-      warn "MultiRetrieve 集成测试未通过(exit=$RC)。该测试强依赖真实向量数据与外网 embedding，仅供参考"
+      warn "bootstrap 集成测试未通过(exit=$RC)。MultiRetrieve 强依赖真实向量数据与外网 embedding，仅供参考；KeywordRetrievalWiringIT 失败则说明关键词召回的容器装配或真库召回回归"
     else
-      info "MultiRetrieveIntegrationIT 全部通过 ✅"
+      info "bootstrap 集成测试全部通过 ✅"
     fi
   else
     warn "未提供 DASHSCOPE_API_KEY / SILICONFLOW_API_KEY，跳过 MultiRetrieve 可选验证"
@@ -122,4 +135,11 @@ else
   info "未指定 --all，跳过 MultiRetrieve 可选验证（如需运行请 --all 并提供外网 key）"
 fi
 
-info "完成。核心租户隔离回归已通过 ✅"
+if [ "$RUN_TENANT_IT" = true ]; then
+  info "完成。核心租户隔离回归已通过 ✅"
+else
+  if [ "$DO_STRICT" = true ]; then
+    fail "strict 模式：租户 IT 未执行，无法判定回归通过"
+  fi
+  warn "完成。未执行租户隔离回归（PG 未运行）；如属关卡请用 --strict 强制校验"
+fi

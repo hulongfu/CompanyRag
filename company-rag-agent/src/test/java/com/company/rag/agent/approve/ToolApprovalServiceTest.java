@@ -106,6 +106,45 @@ class ToolApprovalServiceTest {
         assertEquals(9L, req.getId());
     }
 
+    @Test
+    void createRequest_masksSecretInCommandValue_beforePersist() {
+        // 有效性主证据：现有工具入参名（command/sql/keyword）无一命中敏感字段名表，
+        // 真实密钥藏在参数值里，必须靠值特征规则兜住，否则本次脱敏基本无效。
+        when(mapper.insert(any(ToolApprovalRequest.class))).thenAnswer(inv -> {
+            ((ToolApprovalRequest) inv.getArgument(0)).setId(11L);
+            return 1;
+        });
+
+        service.createRequest("execute", Map.of(
+                "command", "curl -H \"Authorization: Bearer sk-abcdefgh12345678\" http://example.com"));
+
+        ArgumentCaptor<ToolApprovalRequest> captor = ArgumentCaptor.forClass(ToolApprovalRequest.class);
+        verify(mapper).insert(captor.capture());
+        String argsJson = captor.getValue().getArgsJson();
+
+        assertFalse(argsJson.contains("sk-abcdefgh12345678"), "密钥原文禁止落库");
+        assertTrue(argsJson.contains("curl"), "命令意图必须保留，否则审批人无法判断");
+        assertTrue(argsJson.contains("example.com"));
+    }
+
+    @Test
+    void createRequest_masksSensitiveKey_keepsOtherFields() {
+        when(mapper.insert(any(ToolApprovalRequest.class))).thenAnswer(inv -> {
+            ((ToolApprovalRequest) inv.getArgument(0)).setId(12L);
+            return 1;
+        });
+
+        service.createRequest("dbQuery", Map.of("password", "p@ss", "keyword", "合同"));
+
+        ArgumentCaptor<ToolApprovalRequest> captor = ArgumentCaptor.forClass(ToolApprovalRequest.class);
+        verify(mapper).insert(captor.capture());
+        String argsJson = captor.getValue().getArgsJson();
+
+        assertFalse(argsJson.contains("p@ss"));
+        assertTrue(argsJson.contains("\"password\""), "键名保留，审批人需知道带了敏感参数");
+        assertTrue(argsJson.contains("合同"), "非敏感字段不得被牵连");
+    }
+
     // ---------- approve（原子条件更新） ----------
 
     @Test

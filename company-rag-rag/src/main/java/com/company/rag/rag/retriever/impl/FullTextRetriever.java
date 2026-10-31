@@ -1,6 +1,7 @@
 package com.company.rag.rag.retriever.impl;
 
 import com.company.rag.common.exception.BizException;
+import com.company.rag.rag.config.KeywordSearchProperties;
 import com.company.rag.rag.model.RagResult;
 import com.company.rag.tenant.context.TenantSqlHelper;
 import lombok.RequiredArgsConstructor;
@@ -12,6 +13,7 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * 全文检索器（PostgreSQL tsvector）
@@ -22,7 +24,9 @@ import java.util.Map;
 public class FullTextRetriever {
     
     private final JdbcTemplate jdbcTemplate;
-    
+
+    private final KeywordSearchProperties keywordProperties;
+
     /**
      * 全文检索
      * @param query 查询文本
@@ -33,18 +37,87 @@ public class FullTextRetriever {
         // 获取租户 schema 并拼接表名，确保租户隔离
         String schema = TenantSqlHelper.requireSchema();
         String table = TenantSqlHelper.getQualifiedTableName(schema, "vector_store");
-        
+
+        BoundSql bound = buildSearchSql(table, query, topK);
+        List<Map<String, Object>> rows =
+                jdbcTemplate.queryForList(bound.sql(), bound.params().toArray());
+        return convertToChunkResults(rows);
+    }
+
+    /**
+     * 组装全文检索 SQL：含中文词走 ILIKE 子串召回，否则走原 to_tsquery 路径。
+     *
+     * <p>包级可见以便单测直接断言分支与参数，无需 mock JdbcTemplate 的 varargs；
+     * table 由形参传入，使单测无需准备租户上下文。</p>
+     */
+    BoundSql buildSearchSql(String table, String query, int topK) {
+        List<String> terms = keywordProperties.isEnabled()
+                ? KeywordExtractor.extract(query, keywordProperties.getMaxTerms())
+                : List.of();
+
+        // 含中文词时必须改道：simple 配置不分中文词，to_tsquery 对中文整句恒不命中
+        if (KeywordExtractor.containsCjk(terms)) {
+            return buildSubstringSql(table, terms, topK);
+        }
+        return buildTsQuerySql(table, query, topK);
+    }
+
+    /**
+     * 中文子串召回：WHERE 用 ILIKE OR 扩大召回，打分按【命中词数】累加。
+     *
+     * <p>真机实测：该谓词不走 gin_trgm_ops 索引（走顺序扫描），故必须由
+     * {@code rag.keyword.max-terms} 限制 OR 分支数；当前数据量级（单租户数百 chunk）成本可接受。</p>
+     */
+    private BoundSql buildSubstringSql(String table, List<String> terms, int topK) {
+        String scoreExpr = terms.stream()
+                .map(t -> "(content ILIKE ?)::int")
+                .collect(Collectors.joining(" + "));
+        String whereExpr = terms.stream()
+                .map(t -> "content ILIKE ?")
+                .collect(Collectors.joining(" OR "));
+
+        // SQL 文本只含占位符，term 一律经参数绑定，零字符串拼接
+        String sql = "SELECT id, content, metadata, " + scoreExpr + " AS score "
+                + "FROM " + table + " "
+                + "WHERE (" + whereExpr + ") "
+                + "ORDER BY score DESC, id "
+                + "LIMIT ?";
+
+        // 参数顺序须与 ? 出现顺序严格一致：先 SELECT 打分组，再 WHERE 过滤组，最后 topK
+        List<Object> params = new ArrayList<>();
+        List<String> patterns = terms.stream().map(this::toLikePattern).toList();
+        params.addAll(patterns);
+        params.addAll(patterns);
+        params.add(topK);
+        return new BoundSql(sql, params, terms);
+    }
+
+    /** 原 tsquery 全文路径，英文/数字行为保持修复前逐字一致。 */
+    private BoundSql buildTsQuerySql(String table, String query, int topK) {
         String tsQuery = buildTsQuery(query);
-        
         String sql = "SELECT id, content, metadata, " +
                 "ts_rank(content_tsv, to_tsquery('pg_catalog.simple', ?)) AS score " +
                 "FROM " + table + " " +
                 "WHERE content_tsv @@ to_tsquery('pg_catalog.simple', ?) " +
                 "ORDER BY score DESC " +
                 "LIMIT ?";
-        
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, tsQuery, tsQuery, topK);
-        return convertToChunkResults(rows);
+        return new BoundSql(sql, List.of(tsQuery, tsQuery, topK), List.of());
+    }
+
+    /**
+     * 把关键词包成 ILIKE 模式，并转义 ILIKE 特殊字符。
+     *
+     * <p>转义顺序不可调整：必须先转义转义符本身，再转义通配符，否则 {@code \%} 会被二次转义破坏。</p>
+     */
+    String toLikePattern(String term) {
+        String escaped = term.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+        return "%" + escaped + "%";
+    }
+
+    /** 待执行 SQL 及其绑定参数；params 的顺序与 SQL 中 ? 的出现顺序严格一致。 */
+    record BoundSql(String sql, List<Object> params, List<String> terms) {
     }
     
     /**

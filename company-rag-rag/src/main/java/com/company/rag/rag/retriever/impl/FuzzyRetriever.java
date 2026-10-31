@@ -1,5 +1,6 @@
 package com.company.rag.rag.retriever.impl;
 
+import com.company.rag.rag.config.KeywordSearchProperties;
 import com.company.rag.rag.model.RagResult;
 import com.company.rag.tenant.context.TenantSqlHelper;
 import lombok.RequiredArgsConstructor;
@@ -10,6 +11,7 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * 模糊匹配器（PostgreSQL pg_trgm）
@@ -20,7 +22,9 @@ import java.util.Map;
 public class FuzzyRetriever {
     
     private final JdbcTemplate jdbcTemplate;
-    
+
+    private final KeywordSearchProperties keywordProperties;
+
     /**
      * 模糊匹配
      * @param query 查询文本
@@ -31,16 +35,67 @@ public class FuzzyRetriever {
         // 获取租户 schema 并拼接表名，确保租户隔离
         String schema = TenantSqlHelper.requireSchema();
         String table = TenantSqlHelper.getQualifiedTableName(schema, "vector_store");
-        
+
+        if (!keywordProperties.isEnabled()) {
+            BoundSql legacy = buildLegacySearchSql(table, query, topK);
+            return convertToChunkResults(
+                    jdbcTemplate.queryForList(legacy.sql(), legacy.params().toArray()));
+        }
+
+        BoundSql bound = buildSearchSql(table, query, topK);
+        if (bound == null) {
+            // 纯符号 / 单字 query：无可用关键词，整串相似度对中文恒 0，不打无效 SQL
+            return List.of();
+        }
+        return convertToChunkResults(jdbcTemplate.queryForList(bound.sql(), bound.params().toArray()));
+    }
+
+    /**
+     * 按关键词做模糊匹配：取各 term 与 content 的 word_similarity 最大值作为得分。
+     *
+     * <p>必须喂 term 而非整句：真机实测整句 word_similarity 最大值仅 0.333（阈值 0.3 下近乎全灭），
+     * term 化后最大值可达 1.0 且有区分度。该谓词不走索引，依赖关键词数量上限控制成本。</p>
+     *
+     * @return 组装好的 SQL 与参数；无可用关键词时返回 {@code null}，由调用方降级为空结果
+     */
+    BoundSql buildSearchSql(String table, String query, int topK) {
+        List<String> terms = KeywordExtractor.extract(query, keywordProperties.getMaxTerms());
+        if (terms.isEmpty()) {
+            return null;
+        }
+
+        String greatest = terms.stream()
+                .map(t -> "word_similarity(?, content)")
+                .collect(Collectors.joining(", "));
+
+        String sql = "SELECT id, content, metadata, GREATEST(" + greatest + ") AS score "
+                + "FROM " + table + " "
+                + "WHERE GREATEST(" + greatest + ") > ? "
+                + "ORDER BY score DESC "
+                + "LIMIT ?";
+
+        // 参数顺序：SELECT 的 term 组 → WHERE 的 term 组 → 阈值 → topK
+        List<Object> params = new ArrayList<>();
+        params.addAll(terms);
+        params.addAll(terms);
+        params.add(keywordProperties.getFuzzyThreshold());
+        params.add(topK);
+        return new BoundSql(sql, params, terms);
+    }
+
+    /** 修复前的整串相似度路径，仅在 rag.keyword.enabled=false 时作为回退开关使用。 */
+    BoundSql buildLegacySearchSql(String table, String query, int topK) {
         String sql = "SELECT id, content, metadata, " +
                 "similarity(content, ?) AS score " +
                 "FROM " + table + " " +
                 "WHERE similarity(content, ?) > 0.1 " +
                 "ORDER BY score DESC " +
                 "LIMIT ?";
-        
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, query, query, topK);
-        return convertToChunkResults(rows);
+        return new BoundSql(sql, List.of(query, query, topK), List.of());
+    }
+
+    /** 待执行 SQL 及其绑定参数；params 的顺序与 SQL 中 ? 的出现顺序严格一致。 */
+    record BoundSql(String sql, List<Object> params, List<String> terms) {
     }
     
     private List<RagResult.ChunkResult> convertToChunkResults(List<Map<String, Object>> rows) {

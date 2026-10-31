@@ -35,10 +35,10 @@ public class PageController {
         return "eval";
     }
 
-    /** 工具审批面板页面 */
-    @GetMapping("/tool-approval")
-    public String toolApproval() {
-        return "tool-approval";
+    /** 审批中心页面（工具审批 + 文档发布审批，两个 Tab） */
+    @GetMapping("/approval-center")
+    public String approvalCenter() {
+        return "approval-center";
     }
 
     /** MCP 服务器状态管理页面 */

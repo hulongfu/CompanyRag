@@ -26,10 +26,10 @@
         <div class="doc-table">
             <div class="page-title">📄 文档列表</div>
             <el-table :data="documents" stripe style="width:100%">
-                <el-table-column prop="fileName" label="文件名" min-width="200" />
-                <el-table-column prop="fileType" label="类型" width="80" />
-                <el-table-column prop="fileSize" label="大小" width="100" :formatter="fmtSize" />
-                <el-table-column prop="chunkCount" label="切分块数" width="100" />
+                <el-table-column prop="fileName" label="文件名" min-width="200"></el-table-column>
+                <el-table-column prop="fileType" label="类型" width="80"></el-table-column>
+                <el-table-column prop="fileSize" label="大小" width="100" :formatter="fmtSize"></el-table-column>
+                <el-table-column prop="chunkCount" label="切分块数" width="100"></el-table-column>
                 <el-table-column prop="status" label="状态" width="100">
                     <template #default="scope">
                         <el-tag :type="scope.row.status === 2 ? 'success' : 'warning'" size="small">
@@ -37,8 +37,19 @@
                         </el-tag>
                     </template>
                 </el-table-column>
-                <el-table-column label="操作" width="120">
+                <el-table-column prop="publishStatus" label="发布状态" width="110">
                     <template #default="scope">
+                        <el-tag :type="publishStatusTagType(scope.row.publishStatus)" size="small">
+                            {{ publishStatusText(scope.row.publishStatus) }}
+                        </el-tag>
+                    </template>
+                </el-table-column>
+                <el-table-column label="操作" width="260">
+                    <template #default="scope">
+                        <el-button v-if="canSubmit(scope.row.publishStatus)" size="small" type="primary" text
+                            @click="submitApproval(scope.row.id)">送审发布</el-button>
+                        <el-button v-if="isAdmin && scope.row.publishStatus === 'PUBLISHED'" size="small"
+                            type="warning" text @click="unpublishDoc(scope.row)">下架</el-button>
                         <el-button size="small" type="danger" text @click="deleteDoc(scope.row.id)">删除</el-button>
                     </template>
                 </el-table-column>
@@ -54,6 +65,31 @@ const { createApp, ref, onMounted } = Vue;
 createApp({
     setup() {
         const documents = ref([]);
+        // 下架入口仅对 admin 展示；真正的权限边界在后端 @PreAuthorize，这里只是体验层
+        const isAdmin = (localStorage.getItem('role') || '').toLowerCase() === 'admin';
+        // 发布态文案：六态全覆盖，未知值原样渲染（留空会让将来新增状态时前端静默显示空白）
+        const PUBLISH_STATUS_TEXT = {
+            NONE: '未发布',
+            PENDING_APPROVAL: '待审批',
+            PUBLISHING: '生效中',
+            PUBLISHED: '已上架',
+            REJECTED: '已拒绝',
+            EXPIRED: '已过期'
+        };
+        const PUBLISH_STATUS_TAG = {
+            PUBLISHED: 'success',
+            PENDING_APPROVAL: 'warning',
+            PUBLISHING: 'warning',
+            REJECTED: 'danger',
+            EXPIRED: 'danger'
+        };
+        function publishStatusText(v) {
+            if (!v) return '未发布';
+            return PUBLISH_STATUS_TEXT[v] || v;
+        }
+        function publishStatusTagType(v) {
+            return PUBLISH_STATUS_TAG[v] || 'info';
+        }
         function fmtSize(row, col, val) {
             if (!val) return '0B';
             const units = ['B','KB','MB','GB'];
@@ -61,19 +97,77 @@ createApp({
             while (s >= 1024 && i < 3) { s /= 1024; i++; }
             return s.toFixed(1) + units[i];
         }
+        // 统一认证头：/api/document 系列受 JWT + @PreAuthorize 保护，裸 fetch 会 401
+        function authHeaders(extra) {
+            const h = { 'X-Tenant-Id': localStorage.getItem('currentTenantId') || '1', ...(extra || {}) };
+            const token = localStorage.getItem('token');
+            if (token) h['Authorization'] = 'Bearer ' + token;
+            return h;
+        }
         async function loadDocs() {
-            const res = await fetch('/api/document/list?tenantId=1');
+            const res = await fetch('/api/document/list', { headers: authHeaders() });
             const json = await res.json();
             if (json.code === 200) documents.value = json.data || [];
         }
+        // 送审白名单：仅未发布/已拒绝/已过期可发起，其余状态由后端幂等兜底
+        function canSubmit(publishStatus) {
+            return !publishStatus || publishStatus === 'NONE'
+                || publishStatus === 'REJECTED' || publishStatus === 'EXPIRED';
+        }
+        async function submitApproval(id) {
+            const res = await fetch('/api/document/' + id + '/publish-approval',
+                { method: 'POST', headers: authHeaders() });
+            const json = await res.json().catch(() => ({ code: res.status }));
+            if (json.code === 200 && json.data) {
+                if (json.data.started) {
+                    ElementPlus.ElMessage.success('已发起发布审批，等待审批人处理');
+                } else {
+                    ElementPlus.ElMessage.info('该文档已在流程中，当前状态：' + publishStatusText(json.data.publishStatus));
+                }
+            } else {
+                ElementPlus.ElMessage.error(json.msg || ('送审失败（' + json.code + '）'));
+            }
+            loadDocs();
+        }
+        // 下架：仅 admin 且已上架可用；理由必填（后端同样校验并落审计）
+        async function unpublishDoc(row) {
+            let reason;
+            try {
+                const r = await ElementPlus.ElMessageBox.prompt(
+                    '下架后该文档将从检索中移除（向量数据将被清理），可重新送审再次上架。请填写下架理由：',
+                    '下架「' + (row.fileName || row.id) + '」',
+                    { confirmButtonText: '确认下架', cancelButtonText: '取消',
+                      inputValidator: (v) => (v && v.trim()) ? true : '下架理由必填',
+                      inputErrorMessage: '下架理由必填' });
+                reason = r.value.trim();
+            } catch (e) {
+                return; // 用户取消
+            }
+            const res = await fetch('/api/document/' + row.id + '/unpublish?reason=' + encodeURIComponent(reason),
+                { method: 'POST', headers: authHeaders() });
+            const json = await res.json().catch(() => ({ code: res.status }));
+            if (json.code === 200) {
+                ElementPlus.ElMessage.success('已下架，现可删除或重新送审');
+            } else {
+                ElementPlus.ElMessage.error(json.msg || ('下架失败（' + json.code + '）'));
+            }
+            loadDocs();
+        }
         async function deleteDoc(id) {
-            await fetch('/api/document/' + id, { method: 'DELETE' });
-            ElementPlus.ElMessage.success('已删除');
+            const res = await fetch('/api/document/' + id, { method: 'DELETE', headers: authHeaders() });
+            const json = await res.json().catch(() => ({ code: res.status }));
+            // 删除保护会返回 409（待审批/生效中/已上架/已过期禁删），必须回显后端理由，
+            // 否则一律提示「已删除」会让用户以为删除成功
+            if (json.code === 200) {
+                ElementPlus.ElMessage.success('已删除');
+            } else {
+                ElementPlus.ElMessage.error(json.msg || ('删除失败（' + json.code + '）'));
+            }
             loadDocs();
         }
         function goBack() { window.location.href = '/'; }
         onMounted(loadDocs);
-        return { documents, fmtSize, deleteDoc, goBack };
+        return { documents, fmtSize, deleteDoc, goBack, publishStatusText, publishStatusTagType, canSubmit, submitApproval, isAdmin, unpublishDoc };
     }
 }).use(ElementPlus).mount('#app');
 </script>

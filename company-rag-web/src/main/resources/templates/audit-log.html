@@ -41,24 +41,24 @@
                 <el-form :inline="true" :model="filters">
                     <el-form-item label="租户">
                         <el-select v-model="filters.tenantId" placeholder="全部租户" clearable filterable size="small" style="width:180px;" @focus="loadTenants">
-                            <el-option v-for="t in tenantOptions" :key="t.id" :label="t.name" :value="t.id" />
+                            <el-option v-for="t in tenantOptions" :key="t.id" :label="t.name" :value="t.id"></el-option>
                         </el-select>
                     </el-form-item>
                     <el-form-item label="用户">
                         <el-select v-model="filters.userId" placeholder="全部用户" clearable filterable size="small" style="width:180px;" @focus="loadUsers">
-                            <el-option v-for="u in userOptions" :key="u.id" :label="u.name" :value="u.id" />
+                            <el-option v-for="u in userOptions" :key="u.id" :label="u.name" :value="u.id"></el-option>
                         </el-select>
                     </el-form-item>
                     <el-form-item label="动作类型">
                         <el-select v-model="filters.actionType" placeholder="全部" clearable size="small" style="width:180px;">
-                            <el-option v-for="a in actionTypes" :key="a" :label="a" :value="a" />
+                            <el-option v-for="a in actionTypes" :key="a" :label="a" :value="a"></el-option>
                         </el-select>
                     </el-form-item>
                     <el-form-item label="开始时间">
-                        <el-date-picker v-model="filters.startTime" type="datetime" placeholder="开始时间" size="small" style="width:190px;" value-format="YYYY-MM-DDTHH:mm:ss" />
+                        <el-date-picker v-model="filters.startTime" type="datetime" placeholder="开始时间" size="small" style="width:190px;" value-format="YYYY-MM-DDTHH:mm:ss"></el-date-picker>
                     </el-form-item>
                     <el-form-item label="结束时间">
-                        <el-date-picker v-model="filters.endTime" type="datetime" placeholder="结束时间" size="small" style="width:190px;" value-format="YYYY-MM-DDTHH:mm:ss" />
+                        <el-date-picker v-model="filters.endTime" type="datetime" placeholder="结束时间" size="small" style="width:190px;" value-format="YYYY-MM-DDTHH:mm:ss"></el-date-picker>
                     </el-form-item>
                     <el-form-item>
                         <el-button type="primary" size="small" @click="search">查询</el-button>
@@ -115,7 +115,7 @@
                         :total="total"
                         :page-size="pageSize"
                         :current-page="page"
-                        @current-change="changePage" />
+                        @current-change="changePage"></el-pagination>
                 </div>
             </div>
         </template>

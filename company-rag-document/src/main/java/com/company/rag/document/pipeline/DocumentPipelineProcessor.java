@@ -15,4 +15,12 @@ public interface DocumentPipelineProcessor {
      * @param task 待执行任务
      */
     void processTask(PipelineTask task);
+
+    /**
+     * 执行后置段（审批通过后的向量化）并收尾。
+     * 与 {@link #processTask} 的区别：不重跑前置段，成功置 SUCCESS 并上架；失败置 FAILED 后异常上抛。
+     *
+     * @return 终态；文档已被删除时返回 null
+     */
+    PipelineStatus processPostFlow(PipelineTask task);
 }

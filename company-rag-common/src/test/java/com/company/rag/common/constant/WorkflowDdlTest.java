@@ -1,0 +1,166 @@
+package com.company.rag.common.constant;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.junit.jupiter.api.Test;
+
+/**
+ * {@link WorkflowDdl} 单元测试。
+ *
+ * <p>该模板是三处结构的单一来源（新建租户 TenantServiceImpl、存量租户启动 runner、
+ * V6 手动迁移），一旦占位符展开出错，会让存量租户与新租户结构静默漂移，故重点验证
+ * 「schema 渲染到每一个限定名」与「无残留占位符」。</p>
+ */
+class WorkflowDdlTest {
+
+    private static final Pattern PLACEHOLDER = Pattern.compile("%(?:\\d+\\$)?s");
+
+    @Test
+    void build_containsBothTablesAndKeyParts() {
+        String ddl = WorkflowDdl.build("tenant_a");
+
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.workflow_instance"));
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.workflow_approval_task"));
+        assertTrue(ddl.contains("idx_tenant_a_wf_inst_status"));
+        assertTrue(ddl.contains("idx_tenant_a_wf_task_tenant_status"));
+        assertTrue(ddl.contains("idx_tenant_a_wf_task_instance"));
+        assertTrue(ddl.contains("ENABLE ROW LEVEL SECURITY"));
+        assertTrue(ddl.contains("FORCE ROW LEVEL SECURITY"));
+        assertTrue(ddl.contains("tenant_isolation_wf_instance"));
+        assertTrue(ddl.contains("tenant_isolation_wf_task"));
+        assertTrue(ddl.contains("current_tenant_id()"));
+        assertTrue(ddl.contains("GRANT USAGE, SELECT ON SEQUENCE tenant_a.workflow_instance_id_seq"));
+        assertTrue(ddl.contains("GRANT USAGE, SELECT ON SEQUENCE tenant_a.workflow_approval_task_id_seq"));
+    }
+
+    @Test
+    void build_containsApprovalReadabilityColumnsAndPartialUniqueIndex() {
+        String ddl = WorkflowDdl.build("tenant_a");
+
+        // 审批可读性两列（decision_reason 供列表页直接展示理由，document_id 供去重与反查）
+        assertTrue(ddl.contains("decision_reason VARCHAR(512) NULL"));
+        assertTrue(ddl.contains("document_id BIGINT NULL"));
+        // 并发去重唯一防线：部分唯一索引必须带 WHERE 条件，否则会禁掉同一文档的历史审批记录
+        assertTrue(ddl.contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_tenant_a_wf_task_pending_doc "
+                + "ON tenant_a.workflow_approval_task (document_id)"));
+        assertTrue(ddl.contains("WHERE status = 'PENDING' AND document_id IS NOT NULL"));
+    }
+
+    @Test
+    void build_containsCheckpointTablesMatchingFrameworkSaverSchema() {
+        String ddl = WorkflowDdl.build("tenant_a");
+
+        // checkpoint 表由 graph-core 的 PostgresSaver 读写：表名/列名必须与其内置 DDL 一致，
+        // 且必须用裸名（不加引号）—— PG 折叠为小写，加引号会让 saver 按裸名查不到表。
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.GraphThread"));
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.GraphCheckpoint"));
+        assertTrue(ddl.contains("thread_id UUID PRIMARY KEY"));
+        assertTrue(ddl.contains("is_released BOOLEAN DEFAULT FALSE NOT NULL"));
+        assertTrue(ddl.contains("state_data JSONB NOT NULL"));
+        assertTrue(ddl.contains("state_content_type VARCHAR(100) NOT NULL"));
+        assertTrue(ddl.contains("REFERENCES tenant_a.GraphThread (thread_id) ON DELETE CASCADE"));
+        assertTrue(ddl.contains("idx_tenant_a_lg4jcheckpoint_thread_id_saved_at_desc"));
+        assertTrue(ddl.contains("idx_tenant_a_unique_lg4jthread_thread_name_unreleased"));
+        // 应用身份必须拿到 DML 权限，否则 saver 读写 checkpoint 直接 42501
+        assertTrue(ddl.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_a.GraphThread"));
+        assertTrue(ddl.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_a.GraphCheckpoint"));
+        // 无 tenant_id 列 → 严禁套 RLS，否则策略条件引用不存在的列会让该租户完全读不到
+        assertEquals(3, ddl.split("ENABLE ROW LEVEL SECURITY", -1).length - 1,
+                "RLS 只能套在三张带 tenant_id 的 workflow 表上，checkpoint 表加了会完全读不到");
+    }
+
+    @Test
+    void build_leavesNoUnrenderedPlaceholder() {
+        String ddl = WorkflowDdl.build("tenant_abc_123");
+        Matcher matcher = PLACEHOLDER.matcher(ddl);
+        assertFalse(matcher.find(), "模板存在未渲染的占位符：索引式 %1$s 被误改为普通 %s 时只会填第一个");
+    }
+
+    @Test
+    void build_rendersSchemaIntoEverySchemaQualifiedName() {
+        String schema = "tenant_7";
+        String ddl = WorkflowDdl.build(schema);
+        // 每张表/索引/策略/grant 都必须落在指定 schema 下，漏一处会建到 public 造成跨租户可见
+        int occurrences = ddl.split(schema, -1).length - 1;
+        assertTrue(occurrences >= 20, "schema 名出现次数异常，疑似有未限定 schema 的对象：" + occurrences);
+        assertFalse(ddl.contains(" public.workflow"));
+    }
+
+    @Test
+    void build_isIdempotentReplaySafe() {
+        // 启动 runner 每次启动都会重放，模板内不得出现无 IF NOT EXISTS 的 CREATE / 裸 DROP
+        String ddl = WorkflowDdl.build("tenant_a");
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS"));
+        assertTrue(ddl.contains("CREATE INDEX IF NOT EXISTS"));
+        assertTrue(ddl.contains("CREATE UNIQUE INDEX IF NOT EXISTS"));
+        assertTrue(ddl.contains("DROP POLICY IF EXISTS"));
+        // workflow 三表 + checkpoint 两表
+        assertEquals(5, ddl.split("CREATE TABLE IF NOT EXISTS", -1).length - 1);
+    }
+
+    @Test
+    void build_doesNotValidateSchemaName() {
+        // 校验责任归属明确：本类只做渲染，schema 名白名单校验在 TenantServiceImpl.buildWorkflowTableSql
+        // 与 SchemaMigrationConfig.forAllTenantSchemas 各自完成，故这里固化「不校验」的行为
+        assertTrue(WorkflowDdl.build("bad; DROP TABLE x").contains("bad; DROP TABLE x.workflow_instance"));
+    }
+
+    /** 从 TEMPLATE 渲染结果提取「列名 + 类型 token」清单（以 TEMPLATE 为基准做包含式比对） */
+    private static final java.util.List<String> DEFINITION_COLUMNS = java.util.List.of(
+            "graph_id VARCHAR(128) NOT NULL",
+            "name VARCHAR(255) NOT NULL",
+            "description VARCHAR(1000)",
+            "input_schema TEXT",
+            "spec_json TEXT NOT NULL",
+            "status VARCHAR(32) NOT NULL");
+    private static final java.util.List<String> INSTANCE_ORIGIN_COLUMNS = java.util.List.of(
+            "origin_session_id VARCHAR(128)",
+            "origin_user_id BIGINT");
+
+    private static String readClasspath(String path) throws Exception {
+        try (var in = new org.springframework.core.io.ClassPathResource(path).getInputStream()) {
+            return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+    }
+
+    @Test
+    void build_containsWorkflowDefinitionTableWithRlsAndOriginColumns() {
+        String ddl = WorkflowDdl.build("tenant_a");
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.workflow_definition"));
+        for (String col : DEFINITION_COLUMNS) {
+            assertTrue(ddl.contains(col), "workflow_definition 缺列定义：" + col);
+        }
+        assertTrue(ddl.contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_tenant_a_wf_def_graph_id ON tenant_a.workflow_definition (graph_id)"));
+        assertTrue(ddl.contains("ALTER TABLE tenant_a.workflow_definition ENABLE ROW LEVEL SECURITY"));
+        assertTrue(ddl.contains("ALTER TABLE tenant_a.workflow_definition FORCE ROW LEVEL SECURITY"));
+        assertTrue(ddl.contains("CREATE POLICY tenant_isolation_wf_definition ON tenant_a.workflow_definition"));
+        assertTrue(ddl.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_a.workflow_definition TO company_rag_app"));
+        assertTrue(ddl.contains("GRANT USAGE, SELECT ON SEQUENCE tenant_a.workflow_definition_id_seq TO company_rag_app"));
+        // 存量租户补列：workflow_instance 建表语句对存量租户是 no-op，两列必须 ADD COLUMN IF NOT EXISTS 单独补
+        assertTrue(ddl.contains("ALTER TABLE tenant_a.workflow_instance ADD COLUMN IF NOT EXISTS origin_session_id VARCHAR(128)"));
+        assertTrue(ddl.contains("ALTER TABLE tenant_a.workflow_instance ADD COLUMN IF NOT EXISTS origin_user_id BIGINT"));
+    }
+
+    @Test
+    void initSqlAndV7MigrationContainEveryTemplateColumn() throws Exception {
+        // S1 机器守卫：TEMPLATE 有、init.sql 或 V7 缺 = 实现期最常见的漏抄方向（读不到文件即失败）
+        String initSql = readClasspath("init.sql");
+        String v7 = readClasspath("migrations/V7__workflow_definition.sql");
+        for (String col : DEFINITION_COLUMNS) {
+            assertTrue(initSql.contains(col), "TEMPLATE 有、sql/init.sql 缺 workflow_definition 列：" + col);
+            assertTrue(v7.contains(col), "TEMPLATE 有、sql/migrations/V7__workflow_definition.sql 缺列：" + col);
+        }
+        for (String col : INSTANCE_ORIGIN_COLUMNS) {
+            assertTrue(initSql.contains("ADD COLUMN IF NOT EXISTS " + col), "init.sql 缺 workflow_instance 补列：" + col);
+            assertTrue(v7.contains("ADD COLUMN IF NOT EXISTS " + col), "V7 缺 workflow_instance 补列：" + col);
+        }
+        // 无残留占位符守卫：V7 是「未渲染模板原文」，合法含 %1$I / %1$s（format 位置参数），
+        // 不能用 WorkflowDdlTest.PLACEHOLDER（%(?:\d+\$)?s 会连 %1$s 一起命中，恒红）。
+        // 只想拦「漏写位置参数的裸 %s」——而 "%1$s".contains("%s")==false，故字面量子串判定即可。
+        assertFalse(v7.contains("%s"), "V7 存在未带位置参数的裸 %s 占位符");
+    }
+}

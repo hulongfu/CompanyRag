@@ -34,6 +34,22 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_user TO company_rag_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.sys_user_tenant_rel TO company_rag_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO company_rag_app;
 
+-- ========== 2.1 public 认证/共享表不使用 RLS ==========
+-- 登录认证（CustomUserDetailsService.findByUsername）在这些全局共享表执行查询时，
+-- search_path 仅置为 public、app.tenant_id=0，尚未关联任何租户 schema，RLS 没有合理的
+-- 谓词可满足。若这些表落入「RLS 启用 + 零策略」状态，非属主的应用用户 company_rag_app
+-- （无 BYPASSRLS）将被 RLS 过滤掉所有行 → 登录报「用户不存在」。因此对 public 全局表
+-- 必须显式 DISABLE 并 NO FORCE RLS，与 vector_store 的同类教训一致。
+-- 迁移由 superuser 执行，幂等（对未启用的表是 no-op）。
+ALTER TABLE public.sys_user DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sys_user NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.sys_tenant DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sys_tenant NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.sys_user_tenant_rel DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sys_user_tenant_rel NO FORCE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.audit_log TO company_rag_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO company_rag_app;
+
 -- ========== 3. 为现有租户 schema 授权 ==========
 -- 注意：此部分需要在实际环境中根据存在的租户 schema 执行
 -- 以下为示例，假设存在 tenant_default schema
@@ -126,8 +142,13 @@ BEGIN
         
         -- 清理 vector_store 表的旧 RLS 策略和 tenant_id 列（如果存在）
         -- 这是为了修复之前错误添加的 RLS 回归
+        -- 必须同时 DISABLE ROW LEVEL SECURITY：只 DROP POLICY 会让表停留在
+        -- 「RLS 启用 + 零策略」状态，PostgreSQL 下非特权角色（生产应用用户
+        -- company_rag_app）将看不到任何行，检索静默返回空
         EXECUTE format('
             DROP POLICY IF EXISTS tenant_isolation_vector ON %1$I.vector_store;
+            ALTER TABLE %1$I.vector_store DISABLE ROW LEVEL SECURITY;
+            ALTER TABLE %1$I.vector_store NO FORCE ROW LEVEL SECURITY;
             ALTER TABLE %1$I.vector_store DROP COLUMN IF EXISTS tenant_id;
         ', schema_record.schema_name);
         

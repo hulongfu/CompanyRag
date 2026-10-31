@@ -56,4 +56,17 @@
             <artifactId>spring-boot-starter-aop</artifactId>
         </dependency>
     </dependencies>
+
+    <build>
+        <!-- DDL 三处一致性守卫（WorkflowDdlTest）需读取仓库根 ./sql 下的部署 SQL 文本；
+             该目录不在默认测试 classpath，显式挂载并与 CWD 解耦（classpath: 读取）。
+             必须保留默认 src/test/resources 一组，否则覆盖默认行为。 -->
+        <testResources>
+            <testResource><directory>${project.basedir}/src/test/resources</directory></testResource>
+            <testResource>
+                <directory>${project.basedir}/../sql</directory>
+                <includes><include>init.sql</include><include>migrations/**</include></includes>
+            </testResource>
+        </testResources>
+    </build>
 </project>

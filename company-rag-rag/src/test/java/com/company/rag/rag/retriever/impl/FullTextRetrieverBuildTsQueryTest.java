@@ -20,7 +20,7 @@ class FullTextRetrieverBuildTsQueryTest {
     @BeforeEach
     void setUp() throws Exception {
         // 创建测试实例（不需要真实的 JdbcTemplate）
-        fullTextRetriever = new FullTextRetriever(null);
+        fullTextRetriever = new FullTextRetriever(null, new com.company.rag.rag.config.KeywordSearchProperties());
         buildTsQueryMethod = FullTextRetriever.class.getDeclaredMethod("buildTsQuery", String.class);
         buildTsQueryMethod.setAccessible(true);
     }
@@ -80,7 +80,8 @@ class FullTextRetrieverBuildTsQueryTest {
     @Test
     @DisplayName("null 查询")
     void testNullQuery() throws Exception {
-        String result = (String) buildTsQueryMethod.invoke(fullTextRetriever, null);
+        // 必须强转 Object：裸 null 会被当作 null 的 Object[] 传给 varargs，抛 IllegalArgumentException
+        String result = (String) buildTsQueryMethod.invoke(fullTextRetriever, (Object) null);
         assertNotNull(result);
         assertEquals("", result);
     }

@@ -143,12 +143,24 @@ rag:
       core-pool-size: 4
       max-pool-size: 8
       queue-capacity: 100
+    # 每租户 ReactAgent 实例缓存上限（LRU 淘汰；租户数远小于该值，仅防无界增长）
+    tenant-cache:
+      max-entries: 64
 
   # 会话历史读取窗口
   # 单位 = 轮（turn）：一轮 = 一行用户消息 + 一行助手回答（rag_session 中 Q/A 各占一行）
   # 实现层 DB LIMIT 取 window-size × 2 行；设置为 -1 表示退化为全量读取（运维显式打开，知晓 O(n)+token 风险）
   memory:
     window-size: 50
+
+  # 中文关键词召回（全文路 ILIKE 子串 + 模糊路 word_similarity）
+  # 关闭后两路检索器回退到修复前行为：全文路仅 to_tsquery、模糊路仅整串 similarity
+  keyword:
+    enabled: true
+    # 参与召回的关键词上限，限制 ILIKE 的 OR 分支数以兜住顺序扫描成本
+    max-terms: 8
+    # 模糊路 word_similarity 下限；实测 term 化后 0.3 为有效区分带
+    fuzzy-threshold: 0.3
 
   # 回答评估配置（spec §3.4；enabled 为端点装配总开关，基段必须有，prod/test 忽略未书写键则 /api/eval/** 全 404）
   eval:
@@ -206,6 +218,10 @@ resilience4j:
 
 # Actuator / Prometheus
 management:
+  # 独立管理端口：所有 actuator 端点（含 liveness/readiness 探针）迁至 9081，
+  # 只经 compose expose / k8s containerPort 对内，不对宿主机发布（设计 §3.2/§3.2.1）
+  server:
+    port: 9081
   # 启用 Micrometer Tracing，将 traceId/spanId 自动写入日志 MDC
   tracing:
     enabled: true
@@ -228,9 +244,13 @@ management:
   metrics:
     tags:
       application: ${spring.application.name}
-  # 安全配置：敏感端点需要认证
-  security:
-    enabled: true
+    # 为 P95 告警所需 Timer 开启百分位直方图，使 *_bucket 序列真实存在（设计 §3.3 根因 1）
+    distribution:
+      percentiles-histogram:
+        rag.llm.duration: true
+        rag.request.total: true
+  # ⚠️ 原 management.security.enabled 为 Spring Boot 2.x 遗留死配置，
+  #   3.4 下不绑定任何 @ConfigurationProperties，属"账面配置" —— 已删除（设计 §3.2.2）
 
 # Agent 配置
 agent:
@@ -258,6 +278,9 @@ agent:
   # 默认关闭：关闭时全部工具直接执行、不走审批门（向后兼容，主链路零变化）。
   # 开启后命中审批的工具调用会落 PENDING 单并同步等待人工 approve/deny，
   # 超时自动转 DENIED；execute 为高危工具兜底集（强制审批）。
+  # ⚠ 启用前必读：await() 为同步轮询阻塞，Agent 线程池有效并发=4，
+  #   4 个并发待审批即阻塞后续请求。先完成审批门异步化改造再开启本开关，
+  #   见 docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md §6。
   approval:
     enabled: ${AGENT_APPROVAL_ENABLED:false}
     # 同步等待人工审批的上限（秒），超时自动转 DENIED
@@ -288,6 +311,9 @@ app:
   # ExecuteTool 未匹配技能时的默认工作目录（独立沙箱，与项目路径无关，避免污染项目代码）
   # 可被环境变量 AGENT_WORK_DIR 覆盖
   default-work-dir: ${AGENT_WORK_DIR:D:/workspace}
+  workflow:
+    # http 节点目标 host 白名单（逗号分隔；空 = 拒绝一切 HTTP 节点，fail-closed）
+    http-allowed-hosts: ${WORKFLOW_HTTP_ALLOWED_HOSTS:}
 
 # 日志
 logging:
@@ -309,5 +335,26 @@ document:
       vectorize-max-attempts: 3
     # 崩溃补偿并发上限
     compensate-concurrency: 2
+    # 发布态自愈收敛器：周期扫描「生效失败」（FAILED+VECTORIZE+PUBLISHING）并自动重投后置段，
+    # 修复审批通过后外部 Embedding 调用失败导致发布态永久停在 PUBLISHING（生效中）的问题
+    self-healing:
+      # 总开关：false=回到仅人工 retryStep 的旧行为
+      enabled: ${PUBLISHING_SELF_HEALING_ENABLED:true}
+      # 扫描周期（分钟）
+      scan-interval-minutes: ${PUBLISHING_SELF_HEALING_SCAN_MINUTES:5}
+      # 终态冷却（分钟）：FAILED 停留超过该时长才自动重投，避开人工补跑竞争窗口
+      stale-threshold-minutes: ${PUBLISHING_SELF_HEALING_STALE_MINUTES:5}
+      # 自动重投上限（由 retry_count 承载）：超限永久留人工处理，防坏文档打爆外部 API
+      max-retries: ${PUBLISHING_SELF_HEALING_MAX_RETRIES:3}
     # 上传文件临时落盘目录
     file-temp-dir: ${UPLOAD_TEMP_DIR:./data/uploads}
+
+# ---------- 文档发布审批（全局作用域，D1-a）----------
+publish:
+  approval:
+    # true=强制审批：管道只做解析→切分→落库，向量化延后到审批通过后（检索才可见）
+    # false=免审：维持全自动上架，管道末端直接置为已发布
+    # 运行期切换只影响新上传，在途任务按提交时的路径跑完（D1-b）
+    enabled: ${PUBLISH_APPROVAL_ENABLED:false}
+    # 审批超时阈值（小时），超时后审批单与文档发布态一并置 EXPIRED（D6）
+    timeout-hours: ${PUBLISH_APPROVAL_TIMEOUT_HOURS:24}

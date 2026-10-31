@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicReference;
 @RequiredArgsConstructor
 public class StreamingAgentExecutor {
 
-    private final ReactAgent reactAgent;
+    private final TenantReactAgentProvider tenantReactAgentProvider;
 
     private final ToolCallRecorder recorder;
 
@@ -76,6 +76,10 @@ public class StreamingAgentExecutor {
         log.info("[AGENT-EXEC] 开始执行 Agent 调用");
 
         try {
+            // 按当前线程租户取实例：不同租户的工具集（含自建工作流）互不可见，
+            // 实例由 TenantAgentCache 缓存，同租户复用
+            Long tenantId = TenantContext.getTenantId();
+            ReactAgent reactAgent = tenantReactAgentProvider.agentFor(tenantId);
             // 工具节点跑在 graph 框架线程上，ThreadLocal 租户上下文跟不过去，
             // 统一通过 RunnableConfig metadata 把快照显式传给 ToolCallback
             AssistantMessage response = reactAgent.call(messages, configWithTenantSnapshot());
@@ -266,6 +270,10 @@ public class StreamingAgentExecutor {
         Map<String, Object> inputs = new HashMap<>();
         inputs.put("messages", messages);
         inputs.put(OverAllState.DEFAULT_INPUT_KEY, lastUserText(messages));
+
+        // 就近按当前线程租户取实例：与阻塞链路同源（此处线程已在 runStream 内恢复租户上下文），
+        // 不能提前在请求线程取，否则拿到的可能是别的租户实例
+        ReactAgent reactAgent = tenantReactAgentProvider.agentFor(TenantContext.getTenantId());
 
         // 必须用 getAndCompileGraph()：ReactAgent.getCompiledGraph() 只读字段不做懒加载，
         // 而框架只在 call()/asNode() 内部才编译图。阻塞链路先跑过才会有值，

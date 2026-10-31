@@ -183,4 +183,16 @@ class SqlSchemaValidatorTest {
         assertFalse(r.contains("passwd"), "缺失列名不应原样回显");
         assertTrue(r.contains("[脱敏列]"), "敏感列应以 [脱敏列] 屏蔽");
     }
+
+    @Test
+    void sensitiveColumn_unionWithQueryToolSet_alsoMasked() {
+        // email 只存在于旧 DatabaseQueryTool.SENSITIVE_COLUMNS，不在旧 SENSITIVE_NAMES 中；
+        // 它被脱敏才证明校验器真的改为引用并集词表。
+        stubTables(List.of("users"));
+        stubColumns("users", List.of("id"));
+        String r = validator.validate("SELECT email FROM users", SCHEMA);
+        assertNotNull(r);
+        assertFalse(r.contains("email"), "并集后 email 列名也应被遮蔽");
+        assertTrue(r.contains("[脱敏列]"));
+    }
 }

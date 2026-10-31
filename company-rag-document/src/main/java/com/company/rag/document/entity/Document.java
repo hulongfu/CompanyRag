@@ -21,6 +21,14 @@ public class Document {
     private String title;
     private Integer chunkCount;    // 切分后的块数
     private Integer status;        // 0-待处理 1-处理中 2-已完成 3-失败
+    /**
+     * 发布审批状态（与 status 的 ETL 进度语义解耦）：NONE/PENDING_APPROVAL/PUBLISHING/PUBLISHED/REJECTED/EXPIRED。
+     *
+     * <p>updateStrategy = NEVER：框架层封死 updateById(整实体) 对本列的写入（ChunkStep/VectorizeStep 正是这种写法，
+     * MP 默认 NOT_NULL 会静默覆写权威发布态）。唯一写入口是 DocumentPublishService 的 UpdateWrapper.set。</p>
+     */
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String publishStatus;
     private String errorMsg;
     @TableField(fill = FieldFill.INSERT)
     private LocalDateTime createTime;

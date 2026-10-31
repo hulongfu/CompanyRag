@@ -47,6 +47,18 @@ public class ExecuteTool implements AgentTool {
     // 进程内只读查看文本文件的最大字节数，防止一次性读取超大文件
     private static final long MAX_DIAG_READ_BYTES = 64 * 1024;
 
+    /**
+     * 命令输出返回给 LLM 的最大字节数（约 8K Token）。
+     * 不设上限会让一条命令的完整输出直接进入上下文，造成 Token 失控与上下文溢出。
+     */
+    private static final long MAX_OUTPUT_RETAINED_BYTES = 32 * 1024;
+
+    /** 进程正常退出后等待读线程收尾的上限（毫秒），用于读完管道尾部缓冲。 */
+    private static final long DRAIN_JOIN_NORMAL_MS = 2000;
+
+    /** 强杀进程后等待读线程退出的上限（毫秒）。 */
+    private static final long DRAIN_JOIN_AFTER_KILL_MS = 1000;
+
     @Value("${agent.python-exec-path:D:/uv_project/mcp-server-docker/.venv/Scripts/python.exe}")
     private String pythonExecPath;
 
@@ -497,21 +509,33 @@ public class ExecuteTool implements AgentTool {
 
     /**
      * 统一执行 ProcessBuilder 并读取输出，带超时。
+     * <p>
+     * 输出必须由独立守护线程边跑边读：若等 waitFor 返回后再读，子进程输出超过管道缓冲
+     * （Windows 约 64KB）就会写阻塞，表现为"假超时"且已产生输出一并丢失。
      */
     private String runWithTimeout(ProcessBuilder processBuilder, String displayCommand) {
+        OutputCapture capture = new OutputCapture();
         try {
             Process process = processBuilder.start();
+            Thread drainThread = new Thread(() -> drainOutput(process, capture), "execute-tool-output-drain");
+            drainThread.setDaemon(true);
+            drainThread.start();
+
             boolean completed = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!completed) {
                 process.destroyForcibly();
+                drainThread.join(DRAIN_JOIN_AFTER_KILL_MS);
                 log.warn("命令执行超时（{}秒）：{}", COMMAND_TIMEOUT_SECONDS, displayCommand);
-                return "错误：命令执行超时（超过 " + COMMAND_TIMEOUT_SECONDS + " 秒）";
+                // 已捕获的输出对排查有价值，不能因为超时就整体丢弃
+                String partial = capture.text();
+                return "错误：命令执行超时（超过 " + COMMAND_TIMEOUT_SECONDS + " 秒）"
+                        + (partial.isEmpty() ? "" : "，已捕获部分输出：\n" + partial);
             }
-            String output;
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                output = reader.lines().collect(Collectors.joining("\n"));
-            }
+            // 进程已退出，给读线程读完管道尾部缓冲的时间
+            drainThread.join(DRAIN_JOIN_NORMAL_MS);
+
             int exitCode = process.exitValue();
+            String output = capture.text();
             log.info("命令执行完成，退出码={}, 输出长度={}", exitCode, output.length());
             if (exitCode == 0) {
                 return output.isEmpty() ? "命令执行成功，无输出" : output;
@@ -524,6 +548,62 @@ public class ExecuteTool implements AgentTool {
             Thread.currentThread().interrupt();
             log.error("命令执行被中断：{}", displayCommand, e);
             return "命令执行被中断";
+        }
+    }
+
+    /**
+     * 读线程主体：持续读到流结束。超过上限后只计数不再拼接，但必须继续读，
+     * 否则子进程依旧会被管道缓冲阻塞，问题回到原点。
+     */
+    private void drainOutput(Process process, OutputCapture capture) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                capture.appendLine(line);
+            }
+        } catch (IOException e) {
+            // 超时强杀会让流提前关闭，属正常终止路径，不能记 ERROR 污染告警
+            log.debug("命令输出流提前结束（进程可能已被终止）：{}", e.getMessage());
+        }
+    }
+
+    /**
+     * 子进程输出累积器：保留前 {@value #MAX_OUTPUT_RETAINED_BYTES} 字节，其余只统计总量。
+     * 未超限时输出内容与逐行拼接结果完全一致。
+     */
+    private static final class OutputCapture {
+
+        private final StringBuilder retained = new StringBuilder();
+
+        /** 已保留字节数。 */
+        private long retainedBytes;
+
+        /** 输出总字节数（含被丢弃部分）。 */
+        private long totalBytes;
+
+        private boolean overflowed;
+
+        synchronized void appendLine(String line) {
+            // +1 是行分隔符，与旧实现 joining("\n") 的字节量保持一致
+            long lineBytes = line.getBytes(StandardCharsets.UTF_8).length + 1L;
+            totalBytes += lineBytes;
+            if (retainedBytes + lineBytes > MAX_OUTPUT_RETAINED_BYTES) {
+                overflowed = true;
+                return;
+            }
+            retained.append(line).append('\n');
+            retainedBytes += lineBytes;
+        }
+
+        synchronized String text() {
+            String body = retained.length() > 0 && retained.charAt(retained.length() - 1) == '\n'
+                    ? retained.substring(0, retained.length() - 1)
+                    : retained.toString();
+            if (!overflowed) {
+                return body;
+            }
+            String marker = "（输出共 " + totalBytes + " 字节，仅返回前 " + retainedBytes + " 字节）";
+            return body.isEmpty() ? marker : body + "\n" + marker;
         }
     }
 

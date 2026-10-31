@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# verify.sh —— 提交/推送前的本地门禁（替代 GitHub Actions）
+#
+# 为什么不用 Actions：本仓库部署形态为 docker-compose 单机、GitHub 网络常不可达，
+# 建在不可达基础设施上的门禁等于没有门禁。故门禁落在本地，零新依赖、离线可用。
+#
+# 默认窄范围：只编译并测试「有改动的模块」（mvn -o -pl <模块> -am），
+# 全仓 888 个测试方法非必要不跑；确需全量时显式加 --full。
+#
+# 用法：
+#   scripts/verify.sh [--full]
+#   退出码：0 全部通过；1 任一步骤失败。
+#
+# 启用推送拦截（属本地仓库配置，需自行执行一次）：
+#   git config core.hooksPath .githooks
+
+set -uo pipefail
+
+cd "$(dirname "$0")/.." || exit 1
+
+FULL=0
+[ "${1:-}" = "--full" ] && FULL=1
+
+MVN_ARGS=(-o -q)
+fail=0
+
+step() {
+    local name="$1"; shift
+    echo "[verify] ▶ $name"
+    if "$@"; then
+        echo "[verify] ✓ $name"
+    else
+        echo "[verify] ✗ $name 失败" >&2
+        fail=1
+    fi
+}
+
+# 从工作区 + 暂存区 + 未推送提交推导受影响模块，避免全仓跑测试
+changed_modules() {
+    local base files
+    base="$(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || echo HEAD)"
+    files="$( { git diff --name-only HEAD; git diff --name-only --cached; git diff --name-only "$base"...HEAD 2>/dev/null; } \
+        | sort -u | grep '^company-rag-' || true )"
+    printf '%s\n' "$files" | cut -d/ -f1 | sort -u | grep '^company-rag-' || true
+}
+
+step "模块依赖方向（R1）" bash scripts/check-module-deps.sh
+
+if [ "$FULL" -eq 1 ]; then
+    step "全仓测试" mvn "${MVN_ARGS[@]}" test
+else
+    MODULES="$(changed_modules | paste -sd, -)"
+    if [ -z "$MODULES" ]; then
+        echo "[verify] 无 Java 模块改动，跳过编译与测试"
+    else
+        echo "[verify] 受影响模块：$MODULES"
+        # 先把依赖模块装到本地仓库（跳过其测试），再只对受影响模块跑测试，
+        # 否则 -am 会把依赖模块的全部测试重跑一遍，窄范围就失去意义
+        step "依赖模块安装" mvn "${MVN_ARGS[@]}" -pl "$MODULES" -am install -DskipTests
+        step "受影响模块测试" mvn "${MVN_ARGS[@]}" -pl "$MODULES" test
+    fi
+fi
+
+# 部署预检查的是 .env 填写完整性，属部署期约束而非代码正确性：
+# 本地 .env 不全很常见，若据此阻断推送，等于没配全部署变量的人永远无法提交代码。
+# 故此处只告警不置失败，真正部署前仍需单独跑 scripts/preflight.sh。
+if [ -f .env ]; then
+    if bash scripts/preflight.sh; then
+        echo "[verify] ✓ 部署前必填项预检"
+    else
+        echo "[verify] ! 部署前预检未通过（仅告警，不阻断推送；部署前必须单独跑通 scripts/preflight.sh）" >&2
+    fi
+else
+    echo "[verify] 跳过部署预检：无 .env"
+fi
+
+if [ "$fail" -ne 0 ]; then
+    echo "[verify] 门禁未通过" >&2
+    exit 1
+fi
+echo "[verify] 门禁通过"
+exit 0
