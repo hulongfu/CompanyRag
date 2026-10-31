@@ -86,7 +86,7 @@ public class WorkflowInstanceService {
             NodeOutput out = cg.invokeAndGetOutput(init, rc).orElse(null);   // 阻塞取中断/完成
 
             if (out instanceof InterruptionMetadata im) {
-                String node = resolveInterruptedNode(im);  // 见下方，依据 Task5 探针 Q5
+                String node = resolveInterruptedNode(graphId, rc, im);
                 updateInstance(instanceId, "INTERRUPTED", node, node);
                 Long taskId = approvalService.createTask(instanceId, node, registry.approverRoleOf(graphId, node),
                         im, tenantId, asLong(init.get("documentId")));
@@ -118,7 +118,7 @@ public class WorkflowInstanceService {
             NodeOutput out = cg.invokeAndGetOutput(resumeState(cg, inst.getGraphId(), rc, updates), rc).orElse(null);
 
             if (out instanceof InterruptionMetadata im) {
-                String node = resolveInterruptedNode(im);
+                String node = resolveInterruptedNode(inst.getGraphId(), rc, im);
                 updateInstance(instanceId, "INTERRUPTED", node, node);
                 Long taskId = approvalService.createTask(inst.getId(), node,
                         registry.approverRoleOf(inst.getGraphId(), node), im, tenantId,
@@ -161,18 +161,29 @@ public class WorkflowInstanceService {
     }
 
     /**
-     * 中断节点解析（依据 Task5 探针 Q5）：InterruptionMetadata 继承 NodeOutput，门节点 id 经
-     * {@code im.node()} 直接取回（public String node()）。回退：InterruptionMetadata 自身 metadata 的 nodeId。
+     * 解析「停在哪个门节点上」——即被 interruptBefore 拦住、<b>尚未执行</b>的那个节点。
      *
-     * <p>注：中断经 {@code invokeAndGetOutput(...)} 的 last NodeOutput 返回（即 InterruptionMetadata），
-     * 而非 invokeAndGetResponse 的 getOutput()（其中断路径 output future 为 null，实测 NPE）。</p>
+     * <p><b>为什么不能用 {@code im.node()}</b>：框架 {@code MainGraphExecutor} 构造中断元数据时传的是
+     * {@code GraphRunnerContext.getCurrentNodeId()}，语义是「最后一个<b>已执行完</b>的节点」。例如
+     * {@code tpl_intro → gate_1}，中断时 {@code im.node()} 返回的是 {@code tpl_intro}。用它去查
+     * approverRole 必然查不到而回落默认 manager，审批任务就会派给错误的角色（越权级缺陷），实例的
+     * currentNode 也会记错。demo-approval 图从未断言过节点 id，所以这个错位一直没被发现。</p>
+     *
+     * <p>真正的待执行门节点只落在 checkpoint 的 {@code nextNodeId} 上（框架在每个节点执行完后写
+     * {@code checkpoint(nodeId=已执行节点, nextNodeId=下一节点)}，随后 shouldInterrupt 命中直接返回，
+     * 不再产生新 checkpoint），因此以它为准。</p>
+     *
+     * <p>取不到就抛，不做「退回 im.node()」的兜底：宁可让这次启动失败，也不能把审批任务静默派给
+     * 错误的角色。</p>
      */
-    private String resolveInterruptedNode(InterruptionMetadata im) {
-        String node = im.node();
-        if (node != null && !node.isBlank()) {
-            return node;
-        }
-        return im.metadata("nodeId").map(String::valueOf).orElse("unknown");
+    private String resolveInterruptedNode(String graphId, RunnableConfig rc, InterruptionMetadata im) {
+        return registry.getSaver(graphId).get(rc)
+                .map(cp -> cp.getNextNodeId())
+                .filter(n -> n != null && !n.isBlank())
+                .orElseThrow(() -> new IllegalStateException(
+                        "无法确定中断节点：checkpoint 缺少 nextNodeId，graphId=" + graphId
+                                + ", threadId=" + rc.threadId().orElse("?")
+                                + ", im.node=" + im.node()));
     }
 
     /**
