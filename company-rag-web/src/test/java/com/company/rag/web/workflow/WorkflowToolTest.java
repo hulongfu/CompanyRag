@@ -62,6 +62,12 @@ class WorkflowToolTest {
     }
 
     @Test
+    void requiresToolApprovalGate() {
+        // 设计 §5.3：WorkflowTool 必须过工具审批门（拦「LLM 自主选流程」），与图内 interrupt 不冲突
+        assertThat(tool.requiresApproval()).isTrue();
+    }
+
+    @Test
     void malformedInputSchemaFallsBackToEmptyObjectSchema() {
         WorkflowTool broken = new WorkflowTool(
                 def("wf-x", "n", "d", "{not json"), instanceService);

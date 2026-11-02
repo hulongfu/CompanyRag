@@ -220,6 +220,14 @@
 - **与 Agent 工具审批门的区别（两套独立机制，刻意不合并）**：工具审批走 `tool_approval_request` 表 +「工具审批」Tab（Agent 高危工具执行前人工门，`AgentTool.requiresApproval()`）；通用工作流走 workflow 两表 +「发布审批」Tab（围绕 `rag_document.publish_status` 状态机）。均按 `X-Tenant-Id` 隔离，页面在 `approval-center.html` 分 Tab。
 - **实现路径**：Superpowers 工作流，代码见 `company-rag-workflow/.../`（`engine/`：`WorkflowGraphRegistry`·`TenantAwareDataSource`·`TenantAwarePostgresSaver`·`WorkflowStateSerializer`；`service/`：`WorkflowInstanceService`·`WorkflowApprovalService`；`job/WorkflowReconcileJob`）。
 
+### 🧩 租户可选工作流（Agent 自主选流程，一期）
+- **能力**：管理员在 `/workflow-definitions` 页维护租户级 JSON DSL 工作流（start/llm/knowledge/http/condition/template/set_var/interrupt/end 节点）；启用后每个租户的 Agent 自动把本租户启用中的定义暴露为工具，由 LLM 自主决定是否调用。定义页仅 ADMIN 可维护，工具按 `X-Tenant-Id` 动态装配、绝不跨租户泄漏。
+- **两道人工门（防不同的事，都会触发）**：① 工具审批门——`WorkflowTool.requiresApproval()=true`，拦「LLM 自主选了流程」这一步（需 `AGENT_APPROVAL_ENABLED=true`）；② 图内 `interrupt` 节点——拦流程中段（走「发布审批」同款 workflow 审批机制）。
+- **⚠️ 中断语义（一期取舍，S7）**：Agent 调工作流遇到图内 interrupt **不阻塞等待**，立即返回说明文本（含「等待审批」与实例 ID），审批通过后结果经 `WorkflowCompletedEvent` **自动回写发起人会话**——不是界面卡住，也不需要再问一次 Agent。
+- **condition 沙箱红线（fail-closed）**：DSL condition 表达式的 `T(...)`/`new`/`@bean` 属沙箱拒绝，命中即**终止实例（FAILED）并记 error 日志**，不静默走 else 分支——防止恶意 DSL 用求值异常探测沙箱；普通求值失败（如变量缺失）仍按 false 继续。
+- **http 节点 SSRF 防线**：目标 host 必须在 `app.workflow.http-allowed-hosts` 白名单内（空 = 拒绝一切），关重定向、限 http/https。
+- **实现路径**：`company-rag-web/.../workflow/`（`WorkflowTool`·`WorkflowToolSource`·`SessionWorkflowResultListener`）+ `company-rag-workflow/.../dsl/`（编译器与 handler）；spec `2026-10-27-agent-selectable-workflow-design.md`。
+
 #### 📖 审批中心使用说明（两个 Tab）
 
 页面 `http://localhost:8080/approval-center`，首页「🛂 审批中心」按钮新窗口打开。

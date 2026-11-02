@@ -56,7 +56,15 @@ public class ConditionNodeHandler implements NodeSpecHandler {
                         return Map.of(WorkflowKeys.ROUTE_PREFIX + spec.id(), HANDLE_CASE_PREFIX + i);
                     }
                 } catch (Exception e) {
-                    // 求值失败（含 null 上调方法、T/new/bean 被沙箱拒绝）按 false 继续下一分支，绝不抛穿整图
+                    if (VariableBoundEvaluationContext.isSandboxDenial(e)) {
+                        // 沙箱拒绝（T/new/@bean）必须 fail-closed：静默走 else 会让恶意 DSL
+                        // 把「探测是否被沙箱拦截」变成稳定的分支信号（设计 §3.3.3 / 安全红线）
+                        log.error("[condition:{}] 表达式命中沙箱红线，终止实例 | expr={} | err={}",
+                                spec.id(), spel, e.toString());
+                        throw new IllegalStateException(
+                                "condition 表达式包含被禁止的类型引用/构造器/bean 引用: " + spel, e);
+                    }
+                    // 普通求值失败（null 上调方法、路径缺失等）按 false 继续下一分支，绝不抛穿整图
                     log.warn("[condition:{}] 表达式求值失败按 false 处理 | expr={} | err={}",
                             spec.id(), spel, e.toString());
                 }

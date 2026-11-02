@@ -42,6 +42,15 @@ public class WorkflowTool implements AgentTool {
         return definition.getDescription();
     }
 
+    /**
+     * 工具级审批门必须开（设计 §5.3）：拦的是「LLM 自主选了流程」这一步，
+     * 与图内 interrupt 节点（拦流程中段）防的不是同一件事，二次介入是有意取舍。
+     */
+    @Override
+    public boolean requiresApproval() {
+        return true;
+    }
+
     @Override
     public Map<String, Object> getParameterSchema() {
         try {

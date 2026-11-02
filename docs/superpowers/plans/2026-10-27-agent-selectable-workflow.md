@@ -2737,7 +2737,7 @@ public class WorkflowTool implements AgentTool {
 }
 ```
 
-（`OverAllState.value(String)` 返回 `Optional`，与 `WorkflowInstanceService` 内既有用法一致；`WorkflowTool` 不需要 `requiresApproval()`——审批语义在图内 interrupt 节点，不在工具门。）
+（`OverAllState.value(String)` 返回 `Optional`，与 `WorkflowInstanceService` 内既有用法一致；~~`WorkflowTool` 不需要 `requiresApproval()`~~ **实现期修订**：按 spec §5.3 恢复 `requiresApproval()=true`——工具门拦「LLM 自主选流程」，图内 interrupt 拦「流程中段」，二者防不同的事，见 spec :542。）
 
 - [ ] **Step 3: `WorkflowToolSourceTest` + 实现（`TenantToolSource` 唯一实现）**
 

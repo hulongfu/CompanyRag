@@ -77,6 +77,14 @@ class HttpNodeHandlerTest {
     }
 
     @Test
+    void rejectsNonHttpSchemeBeforeAllowlistCheck() throws Exception {
+        // 协议关在 host 关之前：file:// 即便配了白名单也不放行（挡住带 host 的 jar://、gopher:// 同理）
+        Map<String, Object> out = run(new WorkflowHttpClient("api.example.com"),
+                Map.of("url", "file:///etc/passwd"));
+        assertThat(String.valueOf(out.get("http_1_output"))).contains("仅支持 http/https");
+    }
+
+    @Test
     void rendersUrlHeadersAndBodyBeforeExchange() throws Exception {
         RecordingClient client = new RecordingClient();
         Map<String, Object> out = run(client, Map.of(

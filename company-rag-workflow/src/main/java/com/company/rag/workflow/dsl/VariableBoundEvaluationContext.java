@@ -48,6 +48,30 @@ import java.util.Set;
  */
 public final class VariableBoundEvaluationContext implements EvaluationContext {
 
+    /**
+     * 沙箱拒绝的三类错误码：{@code T(...)} 类型引用、{@code new} 构造器、{@code @bean} 引用。
+     * 本上下文下构造器解析器恒为空，故 CONSTRUCTOR_NOT_FOUND 只可能来自 new 尝试；
+     * TYPE_NOT_FOUND 只可能来自 T(...)（普通属性/变量缺失报的是 EL1007/EL1008，不在此列）。
+     */
+    private static final Set<SpelMessage> SANDBOX_DENIALS = Set.of(
+            SpelMessage.TYPE_NOT_FOUND,
+            SpelMessage.CONSTRUCTOR_NOT_FOUND,
+            SpelMessage.NO_BEAN_RESOLVER_REGISTERED);
+
+    /**
+     * 是否命中沙箱逃逸通道（T/new/@bean 被拒）。condition 据此区分
+     * 「普通求值失败（按 false 继续）」与「沙箱拒绝（fail-closed 终止实例）」，
+     * 避免恶意 DSL 靠求值异常稳定命中 else 分支。
+     */
+    public static boolean isSandboxDenial(Throwable t) {
+        for (Throwable c = t; c != null && c.getCause() != c; c = c.getCause()) {
+            if (c instanceof SpelEvaluationException e && SANDBOX_DENIALS.contains(e.getMessageCode())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private final SimpleEvaluationContext delegate;
     private final Map<String, Object> variables;
 

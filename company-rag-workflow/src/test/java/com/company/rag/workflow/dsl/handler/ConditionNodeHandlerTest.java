@@ -8,12 +8,14 @@ import com.company.rag.workflow.dsl.VariableResolver;
 import com.company.rag.workflow.engine.NodeAction;
 import com.company.rag.workflow.engine.WorkflowKeys;
 import org.junit.jupiter.api.Test;
+import org.springframework.expression.spel.SpelEvaluationException;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 决定性测试：condition 必须把 {{path}} 绑定为 SpEL <b>变量</b>（#vN）而不是文本替换。
@@ -107,17 +109,28 @@ class ConditionNodeHandlerTest {
     }
 
     @Test
-    void typeNewAndBeanReferenceAreRejected() throws Exception {
-        // 安全红线：DSL 由租户提供，等同用户输入，T(...)/new/bean 引用必须求值失败（走 else）
+    void sandboxDenialsFailClosedInsteadOfFallingToElse() {
+        // 安全红线：DSL 由租户提供，等同用户输入。T(...)/new/@bean 被沙箱拒绝时
+        // 必须抛穿（实例 FAILED），不能静默走 else —— 否则「探测沙箱」本身就是可用的分支信号
         Map<String, Object> state = stateWithKb(List.of("a"));
-        assertThat(route(conditionNode("cond_1", List.of(
+        assertThatThrownBy(() -> route(conditionNode("cond_1", List.of(
                 Map.of("expression", "T(java.lang.Runtime).getRuntime().exec('calc') == null"))), state))
-                .containsEntry(WorkflowKeys.ROUTE_PREFIX + "cond_1", "else");
-        assertThat(route(conditionNode("cond_2", List.of(
+                .hasMessageContaining("被禁止").getRootCause()
+                .isInstanceOf(SpelEvaluationException.class);
+        assertThatThrownBy(() -> route(conditionNode("cond_2", List.of(
                 Map.of("expression", "new java.io.File('/etc/passwd').exists()"))), state))
-                .containsEntry(WorkflowKeys.ROUTE_PREFIX + "cond_2", "else");
-        assertThat(route(conditionNode("cond_3", List.of(
+                .hasMessageContaining("被禁止");
+        assertThatThrownBy(() -> route(conditionNode("cond_3", List.of(
                 Map.of("expression", "@runtimeBean.exec('calc') == null"))), state))
-                .containsEntry(WorkflowKeys.ROUTE_PREFIX + "cond_3", "else");
+                .hasMessageContaining("被禁止");
+    }
+
+    @Test
+    void sandboxDenialDoesNotLeakIntoNormalEvaluationFailures() throws Exception {
+        // 普通求值失败（变量缺失）与沙箱拒绝必须区分：前者仍按 false 走 else
+        Map<String, Object> out = route(
+                conditionNode("cond_1", List.of(Map.of("expression", "{{missing}} > 0"))),
+                stateWithKb(List.of("a")));
+        assertThat(out).containsEntry(WorkflowKeys.ROUTE_PREFIX + "cond_1", "else");
     }
 }
