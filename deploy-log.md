@@ -1576,4 +1576,47 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 
   本记录仅为 Git Push 证据，不构成发布/部署证据。
 
+### Git Push #28
+
+- date: 2026-10-31
+- branch: `main`（本地 = gitee/main）
+- commits:
+  - `fix(workflow)`: condition 沙箱违规 fail-closed + WorkflowTool 恢复工具审批门（偏离修复）
+  - `feat(web)`: 工作流定义管理页（方案 C A 阶段）+ 首页入口 + Security 放行
+- files:
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/dsl/VariableBoundEvaluationContext.java（修改 - 新增 `isSandboxDenial()` 按 `SpelMessage` 错误码识别沙箱拒绝：TYPE_NOT_FOUND / CONSTRUCTOR_NOT_FOUND / NO_BEAN_RESOLVER_REGISTERED）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/dsl/handler/ConditionNodeHandler.java（修改 - 沙箱违规抛异常置实例 FAILED，普通求值失败仍按 false 走 else）
+  - company-rag-workflow/src/test/.../ConditionNodeHandlerTest.java（修改 - 沙箱用例改为断言抛穿，补良性失败不误伤用例，9 例）
+  - company-rag-workflow/src/test/.../HttpNodeHandlerTest.java（修改 - 补 `file://` 非 http(s) 协议拒绝用例，5 例）
+  - company-rag-web/src/main/java/com/company/rag/web/workflow/WorkflowTool.java（修改 - 恢复 `requiresApproval()=true`，对齐 spec §5.3）
+  - company-rag-web/src/test/.../WorkflowToolTest.java（修改 - 补 requiresApproval 断言，8 例）
+  - company-rag-web/src/main/resources/templates/workflow-definitions.html（新增 - 工作流定义管理页，Vue3 + Element Plus CDN 单文件，CRUD/启停/删除/JSON 校验/示例填充）
+  - company-rag-web/src/main/java/com/company/rag/web/controller/PageController.java（修改 - `/workflow-definitions` 路由）
+  - company-rag-bootstrap/src/main/java/com/company/rag/bootstrap/config/SecurityConfig.java（修改 - `/workflow-definitions` 页面放行）
+  - company-rag-web/src/main/resources/templates/index.html、admin.html（修改 - 首页/管理台入口按钮）
+  - README.md（修改 - 新增「租户可选工作流（一期）」小节：两道人工门、S7 中断语义、condition fail-closed、http SSRF 白名单）
+  - docs/superpowers/plans/2026-10-27-agent-selectable-workflow.md（修改 - :2740 与 spec 矛盾的 requiresApproval 注释标注实现期修订）
+
+- result: 推送 gitee 成功；github(origin) 仍因网络不可达（443 连接失败），待网络恢复补推 `git push origin main`。
+
+  **背景**：spec v1.6 与实现的偏离审计确认 7 条全部成立，本次修复其中 2 条安全相关偏离 + 3 条次要项，其余（REST 路径复数、新建默认 DISABLED）为实现期有意取舍，已在本记录与 README 留痕。
+
+  **偏离一（安全，condition 求值异常 fail-open）**：`ConditionNodeHandler` 原 `catch (Exception)` 一律 warn 后按 false 走 else，导致 DSL 里 `T(...)`/`new`/`@bean` 三类沙箱逃逸尝试被拒后静默放行，攻击者可借异常有无探测沙箱。修复按异常语义分诊：命中沙箱拒绝错误码（`SpelEvaluationException.getMessageCode()`，字节码探针实测 EL1005E/EL1002E/EL1057E）→ error 日志 + 抛异常，经 `TenantAwareNodeAction`（不吞异常）到 `WorkflowInstanceService` 置实例 FAILED；普通求值失败（变量缺失等）保持按 false 继续，不打死良性表达式。
+
+  **偏离二（审批门绕过）**：`WorkflowTool` 未重写 `requiresApproval()`（接口 default false），`highRiskTools` 默认仅 `execute`，导致无 interrupt 节点的工作流被 LLM 直接触发执行外部副作用且零人工确认。恢复返回 true，与图内 interrupt 分别拦「选流程」与「流程中段」两道门（spec :542）。
+
+  **验证（均为实跑）**：
+  - `mvn -o -pl company-rag-workflow,company-rag-web -am clean test` → BUILD SUCCESS，workflow 121/0/0/0、web 125/0/0/0（含新增/改写用例）。
+  - 定向：`ConditionNodeHandlerTest` 9/9（沙箱三通道断言抛穿 + 良性失败仍走 else）、`HttpNodeHandlerTest` 5/5、`WorkflowToolTest` 8/8。
+  - 前端 `index.html` 内联 JS `node` 语法校验 SYNTAX OK。
+
+  **风险点**：
+  - **行为变更**：存量库中含 `T(...)`/`new`/`@bean` 的 condition 定义，下次执行将从「静默走 else」变为「实例 FAILED」。这是 spec 要求的正确行为；运维排查看 error 日志「命中沙箱红线」。
+  - `requiresApproval()=true` 仅在 `AGENT_APPROVAL_ENABLED=true` 时生效（总开关语义不变）；开启后每次 LLM 调用工作流工具都会多一道工具审批，属预期。
+  - 新页面 `/workflow-definitions` 仅放行页面本身（无数据），数据接口 `/api/workflow/definitions` 仍受 JWT + `X-Tenant-Id` + ADMIN 校验保护。
+  - 生产部署前置不变：租户 schema 建表须 superuser 手动执行 `sql/migrations/V7__workflow_definition.sql`（应用身份无 CREATE 权限，启动 runner 会 warn 跳过）。
+  - 本次未跑全仓 `mvn -o clean test`（改动集中在 workflow/web 两模块，已跑受影响模块全量 + 上游依赖模块编译测试）。
+
+  本记录仅为 Git Push 证据，不构成发布/部署证据。
+
 
