@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -71,7 +72,7 @@ public class AgentFactory {
 
     public AgentFactory(
             ChatModel chatModel,
-            ToolCallbackProvider sharedToolCallbackProvider,
+            @Qualifier("aggregatedToolCallbackProvider") ToolCallbackProvider sharedToolCallbackProvider,
             TenantToolCallbackProvider tenantToolCallbackProvider,
             @Value("${app.skill-base:./agent_skills}") String skillBase) {
         this.chatModel = chatModel;

@@ -1,6 +1,7 @@
 package com.company.rag.workflow.dsl;
 
 import com.company.rag.workflow.engine.WorkflowKeys;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.*;
@@ -30,6 +31,7 @@ public class GraphSpecValidator {
 
     private final Set<String> knownTypes;
 
+    @Autowired
     public GraphSpecValidator(List<NodeSpecHandler> handlers) {
         this(handlers.stream().map(NodeSpecHandler::type).collect(java.util.stream.Collectors.toSet()));
     }
