@@ -24,6 +24,7 @@
     <header class="app-header">
         <h1>⚙️ CompanyRag 管理后台</h1>
         <div>
+            <button class="hdr-btn" @click="goWorkflow">🧩 工作流定义</button>
             <button class="hdr-btn" @click="goEval">📊 回答评估</button>
             <button class="hdr-btn" @click="goHome">← 返回首页</button>
         </div>
@@ -59,7 +60,8 @@ createApp({
         function saveConfig() { ElementPlus.ElMessage.success('配置已保存'); }
         function goHome() { window.location.href = '/'; }
         function goEval() { window.location.href = '/eval'; }
-        return { stats, config, saveConfig, goHome, goEval };
+        function goWorkflow() { window.location.href = '/workflow-definitions'; }
+        return { stats, config, saveConfig, goHome, goEval, goWorkflow };
     }
 }).use(ElementPlus).mount('#app');
 </script>

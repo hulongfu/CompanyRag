@@ -47,6 +47,12 @@ public class PageController {
         return "mcp-status";
     }
 
+    /** 租户工作流定义管理页面（DSL 表单 CRUD + 启停） */
+    @GetMapping("/workflow-definitions")
+    public String workflowDefinitions() {
+        return "workflow-definitions";
+    }
+
     @GetMapping("/audit-log.html")
     public String auditLog() {
         return "audit-log";

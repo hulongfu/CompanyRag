@@ -98,6 +98,7 @@ public class SecurityConfig {
                 auth.requestMatchers(new AntPathRequestMatcher("/documents")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/approval-center")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/mcp-status")).permitAll();
+                auth.requestMatchers(new AntPathRequestMatcher("/workflow-definitions")).permitAll();
 
                 // 放行静态资源
                 auth.requestMatchers(new AntPathRequestMatcher("/static/**")).permitAll();

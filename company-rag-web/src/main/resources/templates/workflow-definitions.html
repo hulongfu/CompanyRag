@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>工作流定义 - CompanyRag</title>
+    <link rel="stylesheet" href="https://cdn.staticfile.net/element-plus/2.6.1/index.css">
+    <style>
+        body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f7fa; }
+        .app-header { height: 56px; background: linear-gradient(135deg, #303133, #1f2d3d); color: white; display: flex; align-items: center; padding: 0 24px; justify-content: space-between; }
+        .app-header h1 { font-size: 18px; }
+        .hdr-btn{display:inline-flex;align-items:center;justify-content:center;padding:5px 15px;height:32px;border-radius:16px;border:1px solid rgba(255,255,255,.5);background:rgba(255,255,255,.15);color:#fff !important;font-size:13px;cursor:pointer;transition:all .2s;white-space:nowrap;line-height:1;margin-left:8px}
+        .hdr-btn:hover{background:rgba(255,255,255,.3);border-color:rgba(255,255,255,.8);color:#fff !important}
+        .container { max-width: 1100px; margin: 24px auto; padding: 0 16px; }
+        .table-card { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+        .page-title { font-size: 18px; font-weight: 600; margin-bottom: 16px; display:flex; align-items:center; justify-content:space-between; }
+        .spec-json { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 12px; line-height:1.5; }
+        .el-dialog .json-help { font-size:12px; color:#909399; margin-bottom:8px; }
+    </style>
+</head>
+<body>
+<div id="app">
+    <header class="app-header">
+        <h1>⚙️ CompanyRag - 工作流定义</h1>
+        <div>
+            <button class="hdr-btn" @click="goAdmin">🏠 管理后台</button>
+            <button class="hdr-btn" @click="goHome">← 返回首页</button>
+        </div>
+    </header>
+    <div class="container">
+        <div class="table-card">
+            <div class="page-title">
+                <span>📋 租户工作流定义</span>
+                <el-button type="primary" size="small" @click="openCreate">+ 新建定义</el-button>
+            </div>
+            <el-alert type="info" :closable="false" show-icon style="margin-bottom:14px"
+                title="已启用（ENABLED）的定义会作为本租户的一个 Agent 工具出现在对话模型中；启停可随时切换，不影响已存数据。">
+            </el-alert>
+            <el-table :data="rows" v-loading="loading" stripe style="width:100%">
+                <el-table-column prop="graphId" label="graphId" min-width="150"></el-table-column>
+                <el-table-column prop="name" label="名称" min-width="130"></el-table-column>
+                <el-table-column prop="description" label="描述" min-width="180" show-overflow-tooltip></el-table-column>
+                <el-table-column prop="status" label="状态" width="90">
+                    <template #default="scope">
+                        <el-tag :type="scope.row.status === 'ENABLED' ? 'success' : 'info'" size="small">
+                            {{ scope.row.status === 'ENABLED' ? '已启用' : '已停用' }}
+                        </el-tag>
+                    </template>
+                </el-table-column>
+                <el-table-column label="操作" width="260">
+                    <template #default="scope">
+                        <el-button size="small" type="primary" text @click="openEdit(scope.row)">编辑</el-button>
+                        <el-button size="small" :type="scope.row.status === 'ENABLED' ? 'warning' : 'success'" text
+                            @click="toggle(scope.row)">
+                            {{ scope.row.status === 'ENABLED' ? '停用' : '启用' }}
+                        </el-button>
+                        <el-button size="small" type="danger" text @click="remove(scope.row)">删除</el-button>
+                    </template>
+                </el-table-column>
+            </el-table>
+            <div style="margin-top:16px; text-align:right;">
+                <el-pagination background layout="prev, pager, next" :total="total" :page-size="size"
+                    :current-page="current" @current-change="onPageChange"></el-pagination>
+            </div>
+        </div>
+    </div>
+
+    <el-dialog v-model="dlgOpen" :title="isCreate ? '新建工作流定义' : '编辑工作流定义'" width="720px">
+        <el-form label-width="110px">
+            <el-form-item label="graphId" required>
+                <el-input v-model="form.graphId" :disabled="!isCreate" placeholder="如 notify-email"></el-input>
+                <div v-if="!isCreate" style="font-size:12px;color:#909399">graphId 创建后不可修改</div>
+            </el-form-item>
+            <el-form-item label="名称" required>
+                <el-input v-model="form.name" placeholder="如 邮件通知流程"></el-input>
+            </el-form-item>
+            <el-form-item label="描述" required>
+                <el-input type="textarea" :rows="2" v-model="form.description"
+                    placeholder="对 LLM 可见：描述该流程何时使用，帮助模型正确选中"></el-input>
+            </el-form-item>
+            <el-form-item label="状态">
+                <el-switch v-model="enabled" active-text="启用" inactive-text="停用"
+                    :active-value="'ENABLED'" :inactive-value="'DISABLED'"></el-switch>
+            </el-form-item>
+        </el-form>
+
+        <el-divider content-position="left">input_schema（JSON Schema）</el-divider>
+        <div class="json-help">定义本工作流的入参结构，LLM 依赖它生成调用参数。必须是合法 JSON Object。</div>
+        <el-input class="spec-json" type="textarea" :rows="6" v-model="form.inputSchema"
+            placeholder='{"type":"object","properties":{"topic":{"type":"string"}},"required":["topic"]}'></el-input>
+
+        <el-divider content-position="left">spec_json（GraphSpec 定义）</el-divider>
+        <div class="json-help">
+            节点类型：start / end / llm / template / setvar / condition / interrupt / http / tool / knowledge / agent。
+            condition 节点的出边须带 sourceHandle（case_0 / else），end 节点须声明 outputVariable。
+        </div>
+        <el-input class="spec-json" type="textarea" :rows="14" v-model="form.specJson"></el-input>
+        <div style="margin-top:8px; display:flex; gap:8px;">
+            <el-button size="small" @click="fillTemplate">📄 填充示例（预算审批）</el-button>
+            <el-button size="small" @click="validateSpec">🔍 校验 JSON</el-button>
+        </div>
+
+        <template #footer>
+            <el-button @click="dlgOpen=false">取消</el-button>
+            <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        </template>
+    </el-dialog>
+</div>
+<script src="https://cdn.staticfile.net/vue/3.4.21/vue.global.prod.min.js"></script>
+<script src="https://cdn.staticfile.net/element-plus/2.6.1/index.full.min.js"></script>
+<script src="https://cdn.staticfile.net/element-plus-icons-vue/2.3.1/global.min.js"></script>
+<script>
+const { createApp, ref, onMounted } = Vue;
+createApp({
+    setup() {
+        const rows = ref([]);
+        const total = ref(0);
+        const size = ref(20);
+        const current = ref(1);
+        const loading = ref(false);
+        const dlgOpen = ref(false);
+        const isCreate = ref(true);
+        const saving = ref(false);
+        const enabled = ref('ENABLED');
+        const form = ref({});
+
+        // 统一认证头：/api/workflow/definitions 受 JWT + @PreAuthorize 保护，裸 fetch 会 401
+        function authHeaders(extra) {
+            const h = { 'X-Tenant-Id': localStorage.getItem('currentTenantId') || '1', 'Content-Type': 'application/json', ...(extra || {}) };
+            const token = localStorage.getItem('token');
+            if (token) h['Authorization'] = 'Bearer ' + token;
+            return h;
+        }
+        async function load() {
+            loading.value = true;
+            try {
+                const res = await fetch('/api/workflow/definitions?page=' + current.value + '&size=' + size.value,
+                    { headers: authHeaders() });
+                const json = await res.json();
+                if (json.code === 200 && json.data) {
+                    rows.value = json.data.records || [];
+                    total.value = json.data.total || 0;
+                    current.value = json.data.current || 1;
+                    size.value = json.data.size || 20;
+                } else {
+                    ElementPlus.ElMessage.error(json.msg || ('加载失败（' + json.code + '）'));
+                }
+            } catch (e) {
+                ElementPlus.ElMessage.error('加载失败：' + (e.message || e));
+            } finally {
+                loading.value = false;
+            }
+        }
+        function onPageChange(p) { current.value = p; load(); }
+
+        function emptyForm() {
+            return {
+                graphId: '', name: '', description: '',
+                inputSchema: '{"type":"object","properties":{"topic":{"type":"string"}},"required":["topic"]}',
+                specJson: demoSpec(), status: 'ENABLED'
+            };
+        }
+        // 预算审批示例图：start → template → interrupt → condition → (ok/reject) → end
+        function demoSpec() {
+            return JSON.stringify({
+                nodes: [
+                    { id: 'start_1', type: 'start', name: '开始', config: {} },
+                    { id: 'tpl_intro', type: 'template', name: '生成送审说明', config: { template: '预算申请：{{input.topic}}（金额 {{input.amount}} 元），等待人工审批。' } },
+                    { id: 'gate_1', type: 'interrupt', name: '预算审批门', config: { approverRole: 'finance_manager', note: '请确认预算是否充足' } },
+                    { id: 'cond_1', type: 'condition', name: '按审批判决分流', config: { conditions: [{ expression: '{{approved}} == true' }] } },
+                    { id: 'tpl_ok', type: 'template', name: '通过文案', config: { template: '已通过：{{input.topic}}' } },
+                    { id: 'end_ok', type: 'end', name: '结束-通过', config: { outputVariable: 'tpl_ok_output' } },
+                    { id: 'tpl_reject', type: 'template', name: '驳回文案', config: { template: '已驳回：{{input.topic}}' } },
+                    { id: 'end_reject', type: 'end', name: '结束-驳回', config: { outputVariable: 'tpl_reject_output' } }
+                ],
+                edges: [
+                    { id: 'e1', source: 'start_1', target: 'tpl_intro' },
+                    { id: 'e2', source: 'tpl_intro', target: 'gate_1' },
+                    { id: 'e3', source: 'gate_1', target: 'cond_1' },
+                    { id: 'e4', source: 'cond_1', target: 'tpl_ok', sourceHandle: 'case_0' },
+                    { id: 'e5', source: 'cond_1', target: 'tpl_reject', sourceHandle: 'else' },
+                    { id: 'e6', source: 'tpl_ok', target: 'end_ok' },
+                    { id: 'e7', source: 'tpl_reject', target: 'end_reject' }
+                ]
+            }, null, 2);
+        }
+
+        function openCreate() {
+            isCreate.value = true;
+            enabled.value = 'ENABLED';
+            form.value = emptyForm();
+            dlgOpen.value = true;
+        }
+        function openEdit(row) {
+            isCreate.value = false;
+            enabled.value = row.status || 'DISABLED';
+            form.value = {
+                graphId: row.graphId, name: row.name, description: row.description,
+                inputSchema: row.inputSchema, specJson: row.specJson, status: row.status
+            };
+            dlgOpen.value = true;
+        }
+        function fillTemplate() { form.value.specJson = demoSpec(); }
+        // 仅做本地 JSON 合法性检查；语义校验（条件边/outVariable 等）由后端 GraphSpecValidator 兜底
+        function validateSpec() {
+            try { JSON.parse(form.value.specJson); JSON.parse(form.value.inputSchema); return true; }
+            catch (e) { ElementPlus.ElMessage.error('JSON 不合法：' + e.message); return false; }
+        }
+        async function save() {
+            if (!form.value.graphId || !form.value.name || !form.value.description) {
+                ElementPlus.ElMessage.warning('graphId / 名称 / 描述 均为必填'); return;
+            }
+            if (!validateSpec()) return;
+            saving.value = true;
+            try {
+                form.value.status = enabled.value;
+                const url = isCreate.value
+                    ? '/api/workflow/definitions'
+                    : '/api/workflow/definitions/' + encodeURIComponent(form.value.graphId);
+                const res = await fetch(url, {
+                    method: isCreate.value ? 'POST' : 'PUT',
+                    headers: authHeaders(),
+                    body: JSON.stringify(form.value)
+                });
+                const json = await res.json();
+                if (json.code === 200) {
+                    ElementPlus.ElMessage.success(isCreate.value ? '已创建' : '已保存');
+                    dlgOpen.value = false;
+                    load();
+                } else {
+                    ElementPlus.ElMessage.error(json.msg || ('保存失败（' + json.code + '）'));
+                }
+            } catch (e) {
+                ElementPlus.ElMessage.error('保存失败：' + (e.message || e));
+            } finally {
+                saving.value = false;
+            }
+        }
+        async function toggle(row) {
+            const res = await fetch('/api/workflow/definitions/' + encodeURIComponent(row.graphId) + '/toggle',
+                { method: 'POST', headers: authHeaders() });
+            const json = await res.json();
+            if (json.code === 200) {
+                ElementPlus.ElMessage.success(json.data.status === 'ENABLED' ? '已启用' : '已停用');
+            } else {
+                ElementPlus.ElMessage.error(json.msg || ('操作失败（' + json.code + '）'));
+            }
+            load();
+        }
+        async function remove(row) {
+            try {
+                await ElementPlus.ElMessageBox.confirm(
+                    '删除「' + (row.name || row.graphId) + '」后该工作流将不再可选，确认删除？', '删除确认',
+                    { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' });
+            } catch (e) { return; }
+            const res = await fetch('/api/workflow/definitions/' + encodeURIComponent(row.graphId),
+                { method: 'DELETE', headers: authHeaders() });
+            const json = await res.json();
+            if (json.code === 200) {
+                ElementPlus.ElMessage.success('已删除');
+            } else {
+                // 后端可能返回 409/404，回显后端理由
+                ElementPlus.ElMessage.error(json.msg || ('删除失败（' + json.code + '）'));
+            }
+            load();
+        }
+        function goAdmin() { window.location.href = '/admin'; }
+        function goHome() { window.location.href = '/'; }
+        onMounted(load);
+        return { rows, total, size, current, loading, dlgOpen, isCreate, saving, enabled, form,
+            onPageChange, openCreate, openEdit, fillTemplate, validateSpec, save, toggle, remove, goAdmin, goHome };
+    }
+}).use(ElementPlus).mount('#app');
+</script>
+</body>
+</html>
