@@ -1619,4 +1619,51 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 
   本记录仅为 Git Push 证据，不构成发布/部署证据。
 
+### Git Push #29
+
+- record_no:              29
+- push_time:              2026-11-03T20:50:01+08:00
+- commit_type:            Task
+- task_id:                0000
+- task_name:              untitled
+- commit_hash:            d8795222fab4ee4898c0c5a042bc3a03ab64e29a
+- branch:                 main
+- remote:                 gitee（成功）+ origin/github（失败，网络）
+- staged_files:
+  - company-rag-bootstrap/src/main/java/com/company/rag/bootstrap/config/SecurityConfig.java（修改 +8 - 放行 ASYNC 派发授权）
+  - company-rag-bootstrap/src/test/java/com/company/rag/bootstrap/config/SecurityConfigAsyncDispatchTest.java（新增 133 行 - ASYNC 派发鉴权回归测试 2 例）
+  - company-rag-web/src/main/resources/templates/approval-center.html（修改 +180 -5 - 新增「流程审批」Tab）
+  - README.md（修改 +48 -12 - 工作流章节实况修正 + 遗留风险表）
+  - .gientech/memories/session-memory/2026-10-31-companyrag-agent-selectable-workflow-phase-1.md（新增 - 会话记忆，按用户「所有修改都提交」要求纳入）
+- commit_message:         Task:0000_untitled：permit ASYNC dispatch for SSE auth, add flow approval tab and refresh workflow docs
+- commit_command:         git add README.md company-rag-bootstrap/.../SecurityConfig.java company-rag-bootstrap/.../SecurityConfigAsyncDispatchTest.java company-rag-web/.../approval-center.html .gientech/memories/ && git commit -m "Task:0000_untitled：permit ASYNC dispatch for SSE auth, add flow approval tab and refresh workflow docs"
+- commit_exit_code:       0
+- push_command:           git push gitee main; git push origin main
+- push_exit_code:         gitee=0（bd471b9..d879522，pre-push 门禁 scripts/verify.sh 通过）；github(origin) 失败：`fatal: unable to access 'https://github.com/hulongfu/CompanyRag.git/': Recv failure: Connection was reset`
+- remote_head_check_command: git ls-remote gitee refs/heads/main
+- remote_head:            d8795222fab4ee4898c0c5a042bc3a03ab64e29a（gitee，ls-remote 实测与本地 HEAD 完全一致；github 因连接被重置未取回远端值）
+- result:                 推送证据完整（gitee 侧）：提交哈希、推送命令 exit=0、分支 main、`ls-remote` 远端 tip 与本地一致、暂存文件清单与本记录一致，pre-push 门禁实跑通过（受影响模块 bootstrap/web 编译 + 测试，部署预检仅告警不阻断）。github(origin) 因网络不可达推送失败，待网络恢复补推 `git push origin main`。
+
+  **本次变更背景与内容**：
+
+  1. **SSE ASYNC 二次派发 Access Denied（根因修复）**：Spring Security 6.4 起 `AuthorizationFilter` 默认 `filterAsyncDispatch=true`（`javap` 读 6.4.4 字节码 `iconst_1; putfield filterAsyncDispatch` 取证），而项目是 `STATELESS` + JWT 仅在初始 REQUEST 派发写入 SecurityContext，`/chat/stream` 返回 `Flux` 收尾的 ASYNC 转发必然取不到认证信息被判匿名 → `AuthorizationFilter:99` 抛 `AuthorizationDeniedException: Access Denied`；此时响应已提交，异常无法转 401/403，只剩两条「response already committed」ERROR 刷屏。业务结果不受影响（会话落库、审批实例均正常）。修复取声明式最小改动 `auth.dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()`，不用全局 `spring.security.filter.dispatcher-types`；授权已在初始 REQUEST 完成、方法级 `@PreAuthorize` 在 handler 执行时仍生效，不构成越权通道。
+  2. **回归测试**：新增 `SecurityConfigAsyncDispatchTest` 2 例。首版断言无效（MockMvc 把过滤器异常存入 `MvcResult.getResolvedException()` 不抛到测试线程，注释掉修复行仍全绿），改为显式断言 resolved exception 与状态码后才取得真红灯：修复注释态 `200→401` 用例失败，恢复修复后 `Tests run: 2, Failures: 0, Errors: 0` / `BUILD SUCCESS`。
+  3. **审批中心新增「📋 流程审批」Tab**：`GET /api/approvals` 返回的 `workflow_approval_task` 一表两用途（`document_id` 非空=文档发布单，为空=DSL `interrupt` 人工门产生的通用流程单），前端按此分流到「发布审批」/「流程审批」两个 Tab，共用同一次请求；三个 Tab 标签带待办角标且 `onMounted` 预拉，避免「没点进 Tab 就以为没待办」。浏览器真机验证 task 17/18 正确渲染、详情弹窗与拒绝必填校验正常、发布审批分流后空态正确。顺带修掉两个真实缺陷：`flowBrief is not a function`（Vue setup 漏导出到 `return {}`，表现为表头渲染但 0 行）、`loadDefNames()` 用 `Object.keys().length` 做守卫导致新增流程类型永远取不到中文名。
+  4. **README 工作流章节实况修正**：删除错误描述「定义页仅 ADMIN 可维护」（`WorkflowDefinitionController` 全部端点实为 `@PreAuthorize("isAuthenticated()")`，curl admin 实测 GET 200）；补 `WorkflowController` 无类级注解、`/api/approvals` 返回裸数组、一表两用途、三个 Tab 使用说明、`/workflow-definitions` 页面入口；新增「⚠️ 工作流遗留风险（已知、未修）」6 条表格（审批角色与账号体系脱节、角色不来自 authorities、接口无类型过滤、超时参数复用 `publish.approval.timeout-hours`、`resume-retry` decision 默认 false 的 fail-closed 语义、定义接口仅要求已登录）。
+
+  **验证（均为实跑，窄范围）**：
+  - `mvn -o -pl company-rag-bootstrap -am install -DskipTests` → exit=0。
+  - `mvn -o -pl company-rag-bootstrap test -Dtest=SecurityConfigAsyncDispatchTest` → `Tests run: 2, Failures: 0, Errors: 0` / `BUILD SUCCESS`。
+  - pre-push 门禁 `scripts/verify.sh`（VERIFY_BASE 由 hook 注入 gitee 远端 tip）→ 「门禁通过」，受影响模块 bootstrap/web 编译 + 测试实跑，`preflight.sh` 仅 `POSTGRES_SUPERUSER_PASSWORD` 占位符告警（按脚本设计不阻断）。
+  - 前端 `approval-center.html` 经 `mvn -o -pl company-rag-web process-resources` 同步 + `thymeleaf.cache: false` 热加载，chrome_devtools 真机验证（详见变更点 3）。
+  - 未跑全仓 `mvn -o clean test`（改动集中在 bootstrap 配置与 web 模板，已按受影响模块跑）。
+
+  **风险点**：
+  - **安全相关（已评估）**：`dispatcherTypeMatchers(ASYNC).permitAll()` 使 ASYNC 派发不再重复授权。依赖前提是「初始 REQUEST 派发已完成授权、ASYNC 复用同一 handler 与同一请求」；若将来引入自定义 ASYNC 转发到不同 URI，该前提不再成立，需重新评估。
+  - 遗留风险 6 条已写入 README，其中「定义接口仅 `isAuthenticated()`」与「`approverRole` 与账号角色脱节」属越权/可用性面，本次仅记录未修。
+  - `budget-apply-workflow` 的 `gate_1` 配置 `approver_role=finance_manager`，系统内无该角色（仅 admin/user/viewer），非 admin 账号无法审批该单。
+  - 生产部署前置不变：租户 schema 需 superuser 手动执行 `sql/migrations` 下工作流相关 DDL。
+
+  本记录仅为 Git Push 证据，不构成发布/部署证据。
+
 
