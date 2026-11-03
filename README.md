@@ -211,26 +211,28 @@
   - `workflow_instance`：流程实例（id / graph_id / status：RUNNING·INTERRUPTED·COMPLETED·FAILED·EXPIRED / current_node / thread_id 等）
   - `workflow_approval_task`：审批单（instance_id / node_id / approver_role / status：PENDING·APPROVED·REJECTED·EXPIRED / payload_json / decision_reason / document_id 等）
 - **对账收敛**：`WorkflowReconcileJob`（每小时）把超时（`publish.approval.timeout-hours`，默认 24h）的 PENDING 单连同实例置 EXPIRED；带 `document_id` 时经 common 事件 `ApprovalExpiredEvent` 解耦（workflow 模块不依赖 document，满足 R1）。
-- **API**（`/api/workflow`、`/api/approvals`；类级 `@PreAuthorize(hasAnyRole('ADMIN','USER'))`）：
-  - `POST /api/workflow/{graphId}/start`、`GET /api/workflow/{instanceId}`
-  - `GET /api/approvals?role=`：待办列表
+- **API**（`/api/workflow`、`/api/approvals`、`/api/workflow/definitions`）：
+  - `POST /api/workflow/{graphId}/start`、`GET /api/workflow/{instanceId}`（`WorkflowController`，**无类级 `@PreAuthorize`**，仅受「已认证」兜底）
+  - `GET /api/approvals?role=`：待办列表（类级 `@PreAuthorize(hasAnyRole('ADMIN','USER'))`，返回**裸数组**、无分页）
   - `POST /api/approvals/{id}/approve`、`POST /api/approvals/{id}/reject?reason=`
   - `POST /api/approvals/{id}/resume-retry?decision=`：**resume 失败重试**。`decision` 默认 `false` 是 fail-closed——宁可让审批人多点一次「通过」，也绝不因重试把拒绝翻成通过
   - `GET /api/approvals/history`：**仅 ADMIN**（比类级更严，防 USER 看到全租户审批记录与拒绝理由）
-- **与 Agent 工具审批门的区别（两套独立机制，刻意不合并）**：工具审批走 `tool_approval_request` 表 +「工具审批」Tab（Agent 高危工具执行前人工门，`AgentTool.requiresApproval()`）；通用工作流走 workflow 两表 +「发布审批」Tab（围绕 `rag_document.publish_status` 状态机）。均按 `X-Tenant-Id` 隔离，页面在 `approval-center.html` 分 Tab。
+  - `GET|POST /api/workflow/definitions`、`GET|PUT|DELETE /api/workflow/definitions/{graphId}`、`POST .../{graphId}/toggle`：均为 `@PreAuthorize("isAuthenticated()")`，即**任何已登录用户**可维护本租户定义（详见下方遗留风险 #6）
+- **与 Agent 工具审批门的区别（两套独立机制，刻意不合并）**：工具审批走 `tool_approval_request` 表 +「工具审批」Tab（Agent 高危工具执行前人工门，`AgentTool.requiresApproval()`）；通用工作流走 workflow 两表（围绕 `rag_document.publish_status` 状态机、以及 DSL 里的 `interrupt` 人工门）。均按 `X-Tenant-Id` 隔离，页面在 `approval-center.html` 分三个 Tab。
+- **⚠️ 同一张 `workflow_approval_task` 表承载两类业务单**：靠 `document_id` 是否为空区分——非空是「文档发布审批」，为空是「通用流程审批」（DSL `interrupt` 人工门产生的单没有文档）。前端据此把 `GET /api/approvals` 的一次返回分流到两个 Tab，接口本身**不区分**、也没有过滤参数。
 - **实现路径**：Superpowers 工作流，代码见 `company-rag-workflow/.../`（`engine/`：`WorkflowGraphRegistry`·`TenantAwareDataSource`·`TenantAwarePostgresSaver`·`WorkflowStateSerializer`；`service/`：`WorkflowInstanceService`·`WorkflowApprovalService`；`job/WorkflowReconcileJob`）。
 
 ### 🧩 租户可选工作流（Agent 自主选流程，一期）
-- **能力**：管理员在 `/workflow-definitions` 页维护租户级 JSON DSL 工作流（start/llm/knowledge/http/condition/template/set_var/interrupt/end 节点）；启用后每个租户的 Agent 自动把本租户启用中的定义暴露为工具，由 LLM 自主决定是否调用。定义页仅 ADMIN 可维护，工具按 `X-Tenant-Id` 动态装配、绝不跨租户泄漏。
-- **两道人工门（防不同的事，都会触发）**：① 工具审批门——`WorkflowTool.requiresApproval()=true`，拦「LLM 自主选了流程」这一步（需 `AGENT_APPROVAL_ENABLED=true`）；② 图内 `interrupt` 节点——拦流程中段（走「发布审批」同款 workflow 审批机制）。
+- **能力**：管理员在 `/workflow-definitions` 页维护租户级 JSON DSL 工作流（start/llm/knowledge/http/condition/template/set_var/interrupt/end 节点）；启用后每个租户的 Agent 自动把本租户启用中的定义暴露为工具，由 LLM 自主决定是否调用。⚠️ 定义接口实际只要求「已登录」（见遗留风险 #6），工具按 `X-Tenant-Id` 动态装配、绝不跨租户泄漏。
+- **两道人工门（防不同的事，都会触发）**：① 工具审批门——`WorkflowTool.requiresApproval()=true`，拦「LLM 自主选了流程」这一步（需 `AGENT_APPROVAL_ENABLED=true`）；② 图内 `interrupt` 节点——拦流程中段，产生的审批单落 `workflow_approval_task` 且 `document_id` 为空，在审批中心「流程审批」Tab 处理。
 - **⚠️ 中断语义（一期取舍，S7）**：Agent 调工作流遇到图内 interrupt **不阻塞等待**，立即返回说明文本（含「等待审批」与实例 ID），审批通过后结果经 `WorkflowCompletedEvent` **自动回写发起人会话**——不是界面卡住，也不需要再问一次 Agent。
 - **condition 沙箱红线（fail-closed）**：DSL condition 表达式的 `T(...)`/`new`/`@bean` 属沙箱拒绝，命中即**终止实例（FAILED）并记 error 日志**，不静默走 else 分支——防止恶意 DSL 用求值异常探测沙箱；普通求值失败（如变量缺失）仍按 false 继续。
 - **http 节点 SSRF 防线**：目标 host 必须在 `app.workflow.http-allowed-hosts` 白名单内（空 = 拒绝一切），关重定向、限 http/https。
 - **实现路径**：`company-rag-web/.../workflow/`（`WorkflowTool`·`WorkflowToolSource`·`SessionWorkflowResultListener`）+ `company-rag-workflow/.../dsl/`（编译器与 handler）；spec `2026-10-27-agent-selectable-workflow-design.md`。
 
-#### 📖 审批中心使用说明（两个 Tab）
+#### 📖 审批中心使用说明（三个 Tab）
 
-页面 `http://localhost:8080/approval-center`，首页「🛂 审批中心」按钮新窗口打开。
+页面 `http://localhost:8080/approval-center`，首页「🛂 审批中心」按钮新窗口打开。Tab 标签在**有待办时**会显示条数（如「📋 流程审批（2）」），且进页面就预拉一次审批数据，不必先点进 Tab 才知道有没有单。
 
 **Tab 1「工具审批」（全部角色可见）**
 1. 前提：`AGENT_APPROVAL_ENABLED=true`，否则不会有单进来（工具直接执行）。
@@ -238,16 +240,37 @@
 3. 没人点会怎样：同步等待上限 `AGENT_APPROVAL_TIMEOUT`（默认 300s）后自动转 DENIED；会话已断开残留的 PENDING 由后台 `ToolApprovalConverger` 收敛。
 4. 重复点不会出错：状态更新是 `WHERE id=? AND status=PENDING` 的原子条件更新，天然幂等。
 
-**Tab 2「发布审批」（仅 admin 可见）**
-1. ⚠️ **可见性坑**：该 Tab 前端条件是 `role === 'admin' || role === 'manager'`。当前账号体系只有 admin/user/viewer 三种角色（`manager` 只存在于流程定义的 `approverRole` 声明里，不是账号角色），所以**普通用户看不到这个 Tab**，审批请用 admin 账号。
+**Tab 2「发布审批」（仅 admin / manager 可见）**
+1. ⚠️ **可见性坑**：该 Tab 与 Tab 3 的前端条件都是 `role === 'admin' || role === 'manager'`。当前账号体系只有 admin/user/viewer 三种角色（`manager` 只存在于流程定义的 `approverRole` 声明里，不是账号角色），所以**普通用户看不到这两个 Tab**，审批请用 admin 账号。
 2. 前提：`PUBLISH_APPROVAL_ENABLED=true`。免审模式下文档不会进入待审批。
-3. 待办列表来自 `GET /api/approvals`；文件名靠 `/api/document/list` 按 `documentId` 补齐。
+3. 待办列表来自 `GET /api/approvals`，前端按 `documentId != null` 才归入本 Tab（其余进 Tab 3）；文件名靠 `/api/document/list` 按 `documentId` 补齐。
 4. 决策：
    - 「通过」→ 流程 resume，置 `PUBLISHING` 并异步投递向量化，向量化成功后变 `PUBLISHED`（**不是点完就立刻可用**，大文档要等向量化跑完）。
    - 「拒绝」（填理由，落 `decision_reason`）→ 文档置 `REJECTED`。
    - 「重试 resume」→ 用于「已通过但流程没往下走」的场景（如审批时向量化投递异常）；注意 `decision` 默认 false 是 fail-closed。
 5. 超时：PENDING 超过 `publish.approval.timeout-hours`（默认 24h）由 `WorkflowReconcileJob` 每小时对账，连同流程实例置 `EXPIRED`，需重新送审。
 6. 「审批历史」需 admin，可看历次决策与拒绝理由。
+
+**Tab 3「流程审批」（仅 admin / manager 可见）**
+1. 收的是 DSL 图内 `interrupt` 人工门产生的单，即 `GET /api/approvals` 里 `documentId == null` 的那部分（如「预算申请工作流」的 `gate_1`）。Tab 2 与 Tab 3 共用**同一次**请求结果做分流，不额外打接口。
+2. 列：单号 / 流程 / 中断节点 / 审批角色 / 申请内容 / 创建时间 / 操作。「流程」列名靠 `instanceId → /api/workflow/{id} 拿 graphId → /api/workflow/definitions 拿 name` 两级缓存解析，解析不到时退回显示原始 graphId。「申请内容」是从 `payload_json` 里正则提取 `topic` 做的摘要，提不到时降级显示中断节点名。
+3. 点单号开详情弹窗：实例状态（`RUNNING`·`INTERRUPTED`·…）、中断节点、完整申请摘要，弹窗内也可直接决策。
+4. 决策：「通过」→ `POST /api/approvals/{id}/approve`，流程从中断节点继续跑，跑完经 `WorkflowCompletedEvent` 自动回写发起人会话；「拒绝」→ `POST /api/approvals/{id}/reject?reason=`，**理由必填**（前端拦截空值），流程按「不通过」收尾并同样回写会话。
+5. 「重试 resume」同 Tab 2，用于「已决策但流程没往下走」；`decision` 默认 `false` 是 fail-closed。
+6. 超时同样由 `WorkflowReconcileJob` 按 `publish.approval.timeout-hours`（默认 24h）收敛为 `EXPIRED`——注意该超时参数名字带 `publish`，但**同时作用于文档发布单和通用流程单**，目前没有独立的流程超时配置。
+
+> **前端改动生效方式**：`thymeleaf.cache: false`，模板改动只需同步到 `target/classes`（`mvn -pl company-rag-web process-resources`）即可被运行中的服务加载，**不必重启**。
+
+#### ⚠️ 工作流遗留风险（已知、未修）
+
+| # | 风险 | 现状与影响 |
+|---|------|-----------|
+| 1 | **审批角色与账号体系脱节**（最需处理） | 流程定义里 `interrupt` 节点的 `approverRole` 是自由字符串（如 `finance_manager`、`manager`），而账号 `authorities` 只有 `ROLE_admin/user/viewer`。`WorkflowApprovalService` 的角色校验是 fail-closed：`当前角色 != task.approverRole && 当前角色 != ADMIN` → 403。结果**只有 admin 能审批所有流程单**，非 admin 即使被定义为审批人也过不了；反之 admin 又能越过角色限制批别人的单。修法二选一：把工作流定义的 `approverRole` 改成已有账号角色，或补建对应角色/账号并打通 `authorities`。 |
+| 2 | 审批人角色不来自账号 authorities | 见 `WorkflowApprovalController#history` 注释：图 `nodeRoles` 声明的 `manager` 与用户角色是两套命名空间，故历史接口只按 `hasRole('ADMIN')` 收紧，无法按业务审批人放行。 |
+| 3 | `GET /api/approvals` 无类型过滤 | 返回裸数组、无分页、无 `documentId` 过滤参数，两类业务单混在一起由前端分流。单量增长后前端要拉全量待办；如需按类型查询得改接口。 |
+| 4 | 流程单超时参数复用 `publish.approval.timeout-hours` | 语义上属文档发布审批，却同时兜底通用流程单；改这个值会同时影响两类业务，目前没有独立开关。 |
+| 5 | `resume-retry` 的 `decision` 默认 `false` | 刻意 fail-closed（宁可让审批人多点一次「通过」，也不因重试把拒绝翻成通过）。前端已按此语义传参，改动时不要顺手改成 `true`。 |
+| 6 | **工作流定义接口只要求「已登录」** | `WorkflowDefinitionController` 全部端点是 `@PreAuthorize("isAuthenticated()")`，`WorkflowDefinitionService` 内也无角色判断。即 viewer 这类只读账号也能**增删改本租户的 DSL**，而 DSL 里可写 `http`/`llm` 节点、能驱动 Agent 行为，属越权面。当前仅靠 `http-allowed-hosts` 白名单和 condition 沙箱兜底。页面 `/workflow-definitions` 在 `SecurityConfig` 里是 `permitAll`（框架不含数据），鉴权全在 API 层，所以拦不住已登录的低权账号。建议收紧为 `hasRole('ADMIN')`。 |
 
 ### 🛂 工具审批门（Agent 高危工具人工确认）
 - **能力**：Agent 强制调用某些高危工具前，落一条 PENDING 审批单并同步阻塞等待，人工 approve 才继续执行、deny 则返回拒绝文案给 LLM
@@ -395,10 +418,11 @@ java -jar company-rag-bootstrap/target/company-rag-bootstrap-1.0.0-SNAPSHOT.jar
 | http://localhost:8080/login | 登录页 |
 | http://localhost:8080/documents | 文档管理（列表 / 送审发布 / 下架 / 删除） |
 | http://localhost:8080/eval | 回答评估（手动评估、结果列表、回归闭环） |
-| http://localhost:8080/approval-center | 审批中心（「工具审批」+「发布审批」两个 Tab） |
+| http://localhost:8080/approval-center | 审批中心（「工具审批」+「发布审批」+「流程审批」三个 Tab） |
 | http://localhost:8080/admin | 管理后台占位页（需 admin 权限，**当前为静态壳**，见下方说明） |
 | http://localhost:8080/audit-log.html | 审计日志查询（需 admin 权限） |
 | http://localhost:8080/mcp-status | MCP 服务器连接状态（需 admin 权限） |
+| http://localhost:8080/workflow-definitions | 工作流定义（租户级 JSON DSL 维护，**无首页入口，需直达 URL**） |
 | http://localhost:9090 | Prometheus |
 | http://localhost:3000 | Grafana (admin/admin) |
 

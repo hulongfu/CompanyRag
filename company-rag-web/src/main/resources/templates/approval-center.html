@@ -149,6 +149,48 @@
                         @current-change="loadHistory"></el-pagination>
                 </div>
             </el-tab-pane>
+
+            <!-- 流程审批：与发布审批同源（/api/approvals），按 documentId 是否为空分流。
+                 通用工作流（如预算申请）的中断单没有 documentId，混在发布审批里只会显示成「-」，
+                 审批人无法判断在批什么，故单独成 Tab 并展示流程名与申请内容摘要。 -->
+            <el-tab-pane name="flow" v-if="canApproveDoc">
+                <template #label>📋 流程审批<span class="muted" v-if="flow.list.length">（{{ flow.list.length }}）</span></template>
+                <div class="card">
+                    <h3>
+                        📋 待审批的工作流人工门
+                        <span class="muted">（每 5s 自动刷新，共 {{ flow.list.length }} 条。批准后流程继续执行，结果会自动回传发起人会话）</span>
+                    </h3>
+                    <el-table :data="flow.list" v-loading="flow.loading" border stripe>
+                        <el-table-column prop="id" label="单号" width="80"></el-table-column>
+                        <el-table-column label="流程" min-width="180" show-overflow-tooltip>
+                            <template #default="{ row }">
+                                <el-link type="primary" @click="showFlowDetail(row)">{{ row.instanceId != null ? (instName(row.instanceId) + ' #' + row.instanceId) : '-' }}</el-link>
+                            </template>
+                        </el-table-column>
+                        <el-table-column label="中断节点" width="120">
+                            <template #default="{ row }"><el-tag size="small">{{ row.nodeId || '-' }}</el-tag></template>
+                        </el-table-column>
+                        <el-table-column label="审批角色" width="140">
+                            <template #default="{ row }"><el-tag type="warning" size="small">{{ row.approverRole || '-' }}</el-tag></template>
+                        </el-table-column>
+                        <el-table-column label="申请内容" min-width="260" show-overflow-tooltip>
+                            <template #default="{ row }">{{ flowBrief(row) }}</template>
+                        </el-table-column>
+                        <el-table-column label="创建时间" width="170">
+                            <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
+                        </el-table-column>
+                        <el-table-column label="操作" width="240" fixed="right">
+                            <template #default="{ row }">
+                                <el-button type="success" size="small" @click="flowApprove(row)">通过</el-button>
+                                <el-button type="danger" size="small" @click="flowReject(row)">拒绝</el-button>
+                                <el-button size="small" @click="docResumeRetry(row)" title="上次审批已记录但流程续跑失败时使用">续跑重试</el-button>
+                            </template>
+                        </el-table-column>
+                    </el-table>
+                    <el-alert v-if="!flow.loading && flow.list.length === 0" type="success" :closable="false" show-icon
+                        title="暂无待审批的流程人工门。" style="margin-top:16px;"></el-alert>
+                </div>
+            </el-tab-pane>
         </el-tabs>
     </div>
 
@@ -196,6 +238,32 @@
             <el-button @click="doc.detailVisible = false">关闭</el-button>
         </template>
     </el-dialog>
+
+    <!-- 流程实例详情弹窗：通用工作流没有文档可看，改为展示实例状态 + 待办上的业务摘要 -->
+    <el-dialog v-model="flow.detailVisible" :title="'流程审批单 ' + (flow.detail ? '#' + flow.detail.id : '')" width="60%" top="5vh">
+        <div v-loading="flow.detailLoading" style="min-height:100px;">
+            <template v-if="flow.detail">
+                <el-descriptions :column="2" border size="small">
+                    <el-descriptions-item label="流程" :span="2">{{ instName(flow.detail.instanceId) }}</el-descriptions-item>
+                    <el-descriptions-item label="实例 ID">#{{ flow.detail.instanceId }}</el-descriptions-item>
+                    <el-descriptions-item label="实例状态">{{ flow.detailStatus ? flow.detailStatus.status : '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="中断节点">{{ flow.detail.nodeId || '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="审批角色">{{ flow.detail.approverRole || '-' }}</el-descriptions-item>
+                    <el-descriptions-item label="单号状态">{{ historyText(flow.detail.status) }}</el-descriptions-item>
+                    <el-descriptions-item label="创建时间">{{ formatTime(flow.detail.createdAt) }}</el-descriptions-item>
+                </el-descriptions>
+                <div style="margin-top:12px; font-weight:600;">申请内容摘要</div>
+                <div style="margin-top:8px; padding:10px; background:#f6f7f9; border-radius:6px; white-space:pre-wrap; word-break:break-all; font-size:13px; max-height:260px; overflow:auto;">
+                    {{ flowBrief(flow.detail) }}
+                </div>
+            </template>
+        </div>
+        <template #footer>
+            <el-button type="success" @click="flow.detail && flowApprove(flow.detail)">通过</el-button>
+            <el-button type="danger" @click="flow.detail && flowReject(flow.detail)">拒绝</el-button>
+            <el-button @click="flow.detailVisible = false">关闭</el-button>
+        </template>
+    </el-dialog>
 </div>
 <script src="https://cdn.staticfile.net/vue/3.4.21/vue.global.prod.min.js"></script>
 <script src="https://cdn.staticfile.net/element-plus/2.6.1/index.full.min.js"></script>
@@ -214,6 +282,10 @@ createApp({
 
         const tool = reactive({ list: [], loading: false, detailVisible: false, detail: null });
         const doc = reactive({ list: [], loading: false, detailVisible: false, detailLoading: false, detail: null, detailId: null });
+        const flow = reactive({ list: [], loading: false, detailVisible: false, detailLoading: false, detail: null, detailStatus: null });
+        // instanceId -> graphId、graphId -> 定义名：待办列表只有 graphId，流程中文名靠定义列表补齐
+        const instGraph = ref({});
+        const defNames = ref({});
         // documentId -> {fileName, title} 映射：/api/approvals 只带 documentId，名称靠 /api/document/list 补齐
         const docNames = ref({});
         const historyStatus = ref('');
@@ -335,19 +407,113 @@ createApp({
             return true;
         }
 
+        // 一次 /api/approvals 同时喂「发布审批」和「流程审批」两个 Tab：
+        // 两者是同一张 workflow_approval_task 表，靠 documentId 是否为空区分业务语义，
+        // 分两次请求只会让 5s 轮询翻倍打库。
         async function loadDocPending() {
             doc.loading = true;
+            flow.loading = true;
             try {
                 const res = await fetch('/api/approvals', { headers: authHeaders() });
                 if (res.ok) {
                     const data = await res.json();
-                    doc.list = Array.isArray(data) ? data : [];
+                    const rows = Array.isArray(data) ? data : [];
+                    doc.list = rows.filter(r => r.documentId != null);
+                    flow.list = rows.filter(r => r.documentId == null);
                     loadDocNames();
+                    loadFlowGraphs();
                 } else if (res.status === 401) {
                     window.location.href = '/login';
                 }
             } catch (e) { console.error('加载待审批列表失败', e); }
-            finally { doc.loading = false; }
+            finally { doc.loading = false; flow.loading = false; }
+        }
+
+        // ---------- 流程审批：待办只有 instanceId，流程名要经 实例→graphId→定义名 两跳补齐 ----------
+        async function loadFlowGraphs() {
+            const missing = flow.list.map(r => r.instanceId).filter(id => id != null && instGraph.value[id] == null);
+            if (!missing.length) return;
+            await Promise.all(missing.map(async id => {
+                try {
+                    const res = await fetch('/api/workflow/' + id, { headers: authHeaders() });
+                    if (res.ok) {
+                        const j = await res.json();
+                        if (j && j.graphId) instGraph.value = { ...instGraph.value, [id]: j.graphId };
+                    }
+                } catch (e) { /* 名称缺失只影响可读性，不打断列表渲染 */ }
+            }));
+            loadDefNames();
+        }
+
+        async function loadDefNames() {
+            const need = Object.values(instGraph.value).filter(g => g && defNames.value[g] == null);
+            if (!need.length) return;
+            try {
+                const res = await fetch('/api/workflow/definitions?page=1&size=200', { headers: authHeaders() });
+                const json = await res.json();
+                const records = json && json.data && Array.isArray(json.data.records) ? json.data.records : [];
+                const m = {};
+                for (const d of records) m[d.graphId] = d.name || d.graphId;
+                defNames.value = m;
+            } catch (e) { console.error('加载流程定义名称失败', e); }
+        }
+
+        function instName(instanceId) {
+            const g = instGraph.value[instanceId];
+            return (g && defNames.value[g]) || g || '流程实例';
+        }
+
+        // payload_json 存的是 InterruptionMetadata.toString()（非 JSON），只能按已知字段名抠取；
+        // 抠不到就退回节点名，绝不让列表渲染抛错。
+        function flowBrief(row) {
+            const raw = row.payloadJson || '';
+            const m = raw.match(/"topic"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+            if (m) return m[1].replace(/\\"/g, '"').replace(/\\n/g, ' ');
+            return row.nodeId ? ('（无业务摘要，中断于 ' + row.nodeId + '）') : '-';
+        }
+
+        async function showFlowDetail(row) {
+            flow.detail = row;
+            flow.detailStatus = null;
+            flow.detailVisible = true;
+            flow.detailLoading = true;
+            try {
+                const res = await fetch('/api/workflow/' + row.instanceId, { headers: authHeaders() });
+                const json = await res.json().catch(() => null);
+                if (res.ok && json) flow.detailStatus = json;
+            } catch (e) {
+                ElementPlus.ElMessage.error('流程实例状态加载失败');
+            } finally { flow.detailLoading = false; }
+        }
+
+        function flowLabel(row) {
+            return '流程审批单 #' + row.id + '（' + instName(row.instanceId) + ' #' + row.instanceId + '）';
+        }
+
+        async function flowApprove(row) {
+            try {
+                await ElementPlus.ElMessageBox.confirm(
+                    '通过后流程将从中断节点继续执行，结果自动回传发起人会话。确认通过' + flowLabel(row) + '？',
+                    '通过审批', { confirmButtonText: '通过', cancelButtonText: '取消', type: 'success' });
+            } catch (e) { return; }
+            const ok = await docCall('/api/approvals/' + row.id + '/approve', { method: 'POST' },
+                (j) => (j.ok ? undefined : false));
+            if (ok) { ElementPlus.ElMessage.success('已通过 #' + row.id + '，流程继续执行'); loadDocPending(); }
+        }
+
+        async function flowReject(row) {
+            let reason = '';
+            try {
+                const r = await ElementPlus.ElMessageBox.prompt(
+                    '拒绝后流程按「不通过」收尾并回传发起人会话。理由必填（' + flowLabel(row) + '）',
+                    '拒绝流程审批单 #' + row.id,
+                    { inputPlaceholder: '拒绝理由（必填）', confirmButtonText: '确认拒绝', cancelButtonText: '取消',
+                      inputValidator: (v) => (v && v.trim()) ? true : '拒绝必须填写理由' });
+                reason = r.value.trim();
+            } catch (e) { return; }
+            const ok = await docCall('/api/approvals/' + row.id + '/reject?reason=' + encodeURIComponent(reason),
+                { method: 'POST' });
+            if (ok) { ElementPlus.ElMessage.success('已拒绝 #' + row.id); loadDocPending(); }
         }
 
         // 名称映射只在待办列表变化时刷新一次，不阻塞主表格渲染
@@ -459,7 +625,7 @@ createApp({
 
         // ---------- 轮询：只刷当前 Tab，避免无权 Tab 的无效请求与 403 噪音 ----------
         function refreshActive() {
-            if (activeTab.value === 'doc') {
+            if (activeTab.value === 'doc' || activeTab.value === 'flow') {
                 loadDocPending();
             } else {
                 loadToolPending();
@@ -467,7 +633,7 @@ createApp({
         }
 
         function onTabChange(name) {
-            if (name === 'doc') {
+            if (name === 'doc' || name === 'flow') {
                 loadDocPending();
                 if (isAdmin && !historyLoaded) {
                     historyLoaded = true;
@@ -479,18 +645,22 @@ createApp({
         }
 
         onMounted(() => {
+            // 默认停在工具审批 Tab，若不预拉一次 approvals，「发布审批 / 流程审批」标签上的待办条数
+            // 会一直是空（角标只在列表加载后才渲染），审批人容易误判为「没有待办」。
+            if (canApproveDoc) loadDocPending();
             onTabChange(activeTab.value);
             timer = setInterval(refreshActive, 5000);
         });
         onUnmounted(() => { if (timer) clearInterval(timer); });
 
         return {
-            activeTab, canApproveDoc, isAdmin, tool, doc,
+            activeTab, canApproveDoc, isAdmin, tool, doc, flow,
             history, historyStatus, historyDocId, historyLoading,
             formatTime, onTabChange,
             toolApprove, toolDeny, showToolDetail,
             docApprove, docReject, docResumeRetry, loadHistory, historyText, historyTagType,
             docName, showDocDetail, formatSize,
+            flowBrief, flowApprove, flowReject, showFlowDetail, instName,
             goHome: () => { window.location.href = '/'; },
             goDocuments: () => { window.location.href = '/documents'; },
             goAdmin: () => { window.location.href = '/admin'; }

@@ -3,6 +3,7 @@ package com.company.rag.bootstrap.config;
 import com.company.rag.common.security.JwtTokenProvider;
 import com.company.rag.mcp.filter.McpSecurityFilter;
 import com.company.rag.tenant.service.TenantService;
+import jakarta.servlet.DispatcherType;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -83,6 +84,13 @@ public class SecurityConfig {
             
             // 配置请求授权规则
             .authorizeHttpRequests(auth -> {
+                // ASYNC 转发不做授权：Spring Security 6.4 起 AuthorizationFilter 默认也拦截 ASYNC 派发，
+                // 但 STATELESS 会话下 SecurityContext 只在初始 REQUEST 派发写入，SSE/Flux 收尾时的 ASYNC
+                // 转发必然取不到认证信息而被判为匿名 → 抛 AuthorizationDeniedException。
+                // 此时响应已提交，异常无法转成 401/403，只会刷 ERROR 日志（业务结果不受影响）。
+                // 授权在初始 REQUEST 派发已完成一次，ASYNC 转发复用同一 handler，跳过不构成越权通道。
+                auth.dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll();
+
                 // 放行认证相关接口
                 auth.requestMatchers(new AntPathRequestMatcher("/api/auth/**", HttpMethod.POST.name())).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/api/auth/**", HttpMethod.GET.name())).permitAll();
