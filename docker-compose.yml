@@ -1,7 +1,11 @@
 version: '3.8'
 
 services:
+  # 默认不启动：本机已有 dify 的 pgvector / redis 在跑并占用 5432 / 6379，
+  # 同时启动会端口冲突。app 通过外部网络 docker_default 直连 dify 实例（见 app.networks）。
+  # 需要本项目自带的独立数据库栈时显式启用：docker compose --profile stack up -d
   postgres:
+    profiles: ["stack"]
     image: pgvector/pgvector:pg16
     container_name: company-rag-postgres
     environment:
@@ -25,6 +29,7 @@ services:
       retries: 5
 
   redis:
+    profiles: ["stack"]
     image: redis:7-alpine
     container_name: company-rag-redis
     ports:
@@ -40,13 +45,19 @@ services:
 
   app:
     build: .
+    # 固定镜像名：本地已有构建好的 company-rag:latest 时可用
+    #   docker compose up -d --no-build app
+    # 复用现有镜像，避免每次 up 都触发完整多阶段构建
+    image: company-rag:latest
     container_name: company-rag-app
     # 凭据/开关类：唯一契约源（设计 §1.2）
     env_file: .env
     # 拓扑类：容器内网固定值，服务级 environment 优先级高于 env_file，写死覆盖（设计 §4.4）
     environment:
-      SPRING_PROFILES_ACTIVE: prod
-      POSTGRES_HOST: postgres
+      # 复用 dify 已有的 pgvector / redis：走 docker_default 网络内的服务别名与容器内端口。
+      # 宿主机看到的 5433 是 dify 的端口映射，容器间互访必须用容器内端口 5432。
+      SPRING_PROFILES_ACTIVE: dev
+      POSTGRES_HOST: pgvector
       POSTGRES_PORT: "5432"
       REDIS_HOST: redis
       REDIS_PORT: "6379"
@@ -64,10 +75,9 @@ services:
       # 生产容器内不存在待搜索的源码仓库，置空即禁用 code-search（dev profile 另有取值）
       CODE_SEARCH_SRC_BASE: ""
     ports:
-      - "8080:8080"
-    # 9081 仅供 prometheus 内部抓取，不对外发布（设计 §3.2 / §3.2.1）
-    expose:
-      - "9081"
+      # 沿用既有开发端口：18080→业务 8081（.env SERVER_PORT），19081→metrics 9081
+      - "18080:8081"
+      - "19081:9081"
     healthcheck:
       # 探针路径已随 management.server.port=9081 迁到 9081（设计 §3.2.1）
       test: ["CMD-SHELL", "wget -qO- http://localhost:9081/actuator/health/liveness >/dev/null 2>&1 || exit 1"]
@@ -75,11 +85,15 @@ services:
       timeout: 3s
       start_period: 30s
       retries: 5
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+    # Docker Desktop / 宿主机重启后自动拉起（compose 默认 restart=no，不写就不会自恢复）
+    restart: unless-stopped
+    # 不声明 depends_on：postgres/redis 默认由 profile stack 关闭，
+    # 依赖未启用的服务会让 compose 直接报错。DB/Redis 由 dify 项目独立保障。
+    networks:
+      # companyrag_default：让 prometheus / alertmanager 用服务名解析到本容器（别名 app）
+      - companyrag_default
+      # docker_default：dify 项目网络，pgvector / redis 的容器名与别名在此网络内可解析
+      - dify_default
     volumes:
       - uploads:/app/uploads
 
@@ -124,6 +138,16 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD environment variable is required}
     volumes:
       - grafanadata:/var/lib/grafana
+
+networks:
+  # 本项目网络：prometheus / alertmanager 通过服务名（别名 app）互访
+  companyrag_default:
+    external: true
+    name: companyrag_default
+  # dify 项目网络：以 external 方式接入，直接复用其 pgvector / redis 别名
+  dify_default:
+    external: true
+    name: docker_default
 
 volumes:
   pgdata:
