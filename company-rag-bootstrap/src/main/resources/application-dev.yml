@@ -114,6 +114,11 @@ logging:
   level:
     com.company.rag: DEBUG
 
+# 代码搜索根目录（dev 显式启用；全局默认为空即禁用，见 application.yml 说明）
+app:
+  code-search:
+    src-base: ${CODE_SEARCH_SRC_BASE:D:/tmp/CompanyRag}
+
 # 工具审批门配置（本地联调默认关闭，保持主链路零变化；按需通过环境变量打开）
 agent:
   approval:

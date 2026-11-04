@@ -98,6 +98,12 @@ mcp:
       enabled: true
       timeout: 60000  # 网络请求建议设置较长超时
 
+# 生产环境禁止 StdOutImpl：会把完整 SQL 与参数（含租户数据）直接打到 stdout，
+# 覆盖 application.yml 中的全局默认值，改走 SLF4J 由 logging.level 控制
+mybatis-plus:
+  configuration:
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+
 logging:
   level:
     com.company.rag: INFO

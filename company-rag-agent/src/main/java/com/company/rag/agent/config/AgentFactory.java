@@ -70,14 +70,23 @@ public class AgentFactory {
 
     private final SkillsAgentHook skillsHook;
 
+    /**
+     * ReAct 循环最大图步数上限。框架默认值为 Integer.MAX_VALUE（Agent 层 buildConfig 显式覆盖，
+     * 等于不设限），必须显式收紧，否则模型异常时可无限循环烧 token。
+     * 一个「模型→工具」回合约占 2 步，15 步约等于 7 轮工具调用。
+     */
+    private final int maxSteps;
+
     public AgentFactory(
             ChatModel chatModel,
             @Qualifier("aggregatedToolCallbackProvider") ToolCallbackProvider sharedToolCallbackProvider,
             TenantToolCallbackProvider tenantToolCallbackProvider,
-            @Value("${app.skill-base:./agent_skills}") String skillBase) {
+            @Value("${app.skill-base:./agent_skills}") String skillBase,
+            @Value("${agent.max-steps:15}") int maxSteps) {
         this.chatModel = chatModel;
         this.sharedToolCallbackProvider = sharedToolCallbackProvider;
         this.tenantToolCallbackProvider = tenantToolCallbackProvider;
+        this.maxSteps = maxSteps;
 
         // 配置 Skills 注册中心，扫描 yaml 中 app.skill-base（与 ExecuteTool 同源），避免硬编码
         logSkillsDirectory(skillBase);
@@ -132,6 +141,13 @@ public class AgentFactory {
                 .hooks(List.of(skillsHook))  // 添加 SkillsAgentHook，使 Agent 能调用技能
                 .enableLogging(true)  // 启用内置日志输出，将 Agent 的思考过程、工具调用结果打印到控制台
                 .build();
+
+        // 收紧 ReAct 循环步数上限：框架 Agent.Builder#buildConfig 未显式传 compileConfig 时，
+        // 会把 recursionLimit 置为 Integer.MAX_VALUE（等于不限步数），模型异常时可能无限循环烧 token。
+        // 这里走 CompiledGraph#setMaxIterations 而不是自定义 CompileConfig，
+        // 避免连带覆盖框架默认 saverConfig 等语义；提前触发编译让上限对
+        // call()（同步）与 getAndCompileGraph().stream()（流式）两条路径共享的缓存图实例同时生效。
+        agent.getAndCompileGraph().setMaxIterations(maxSteps);
 
         // 技能加载成功告警；不在此重复调 merged.getToolCallbacks()，
         // 共享 provider 每次调用都会重新聚合 MCP 注册表，多调一次纯属额外开销

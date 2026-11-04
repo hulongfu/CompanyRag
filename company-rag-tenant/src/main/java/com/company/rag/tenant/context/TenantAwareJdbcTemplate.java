@@ -27,14 +27,19 @@ public class TenantAwareJdbcTemplate extends JdbcTemplate {
     }
 
     /**
-     * 将 SQL 中的 public. 前缀替换为当前租户 schema
+     * 将 SQL 中的 public. 前缀替换为当前租户 schema。
+     * <p>
+     * 【fail-closed】schema 上下文缺失时直接拒绝执行：若放行，SQL 会以 {@code public.} 前缀
+     * 原样打到库上，可能命中启动期残留在 public schema 的向量表，形成跨租户读取通道。
+     * 语义与 {@link TenantSqlHelper} 对齐——租户向量通道与关系通道必须同 fail-closed。
      */
     private String resolveSchema(String sql) {
         String schema = TenantContext.getSchema();
-        if (schema != null && !schema.isBlank()) {
-            return sql.replace("public.", schema + ".");
+        if (schema == null || schema.isBlank()) {
+            throw new IllegalStateException(
+                    "租户向量通道缺少 schema 上下文，拒绝执行 SQL（防止落到 public schema 造成跨租户访问）");
         }
-        return sql;
+        return sql.replace("public.", schema + ".");
     }
 
     @Override

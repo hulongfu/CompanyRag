@@ -68,8 +68,8 @@ public class McpSecurityFilter extends OncePerRequestFilter {
                 return;
             }
             
-            // 3. 验证 Token 有效性
-            if (!jwtTokenProvider.validateToken(token)) {
+            // 3. 验证 Token 有效性（必须 type=access，禁止 refresh token 访问 MCP 业务端点）
+            if (!jwtTokenProvider.validateAccessToken(token)) {
                 log.warn("MCP Token 无效：URI={}", path);
                 response.sendError(HttpServletResponse.SC_UNAUTHORIZED, 
                         "无效的 JWT Token");

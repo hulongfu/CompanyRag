@@ -62,7 +62,7 @@ class SecurityConfigAsyncDispatchTest {
     @BeforeEach
     void setUp() throws Exception {
         JwtTokenProvider jwtTokenProvider = mock(JwtTokenProvider.class);
-        when(jwtTokenProvider.validateToken(anyString())).thenReturn(true);
+        when(jwtTokenProvider.validateAccessToken(anyString())).thenReturn(true);
         when(jwtTokenProvider.getUserIdFromToken(TEST_TOKEN)).thenReturn(1L);
         when(jwtTokenProvider.getUsernameFromToken(TEST_TOKEN)).thenReturn("tester");
         when(jwtTokenProvider.getTenantIdsFromToken(TEST_TOKEN)).thenReturn(List.of(1L));

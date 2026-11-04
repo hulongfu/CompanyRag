@@ -18,6 +18,7 @@ import com.company.rag.rag.service.RagSessionService;
 import com.company.rag.rag.service.support.RagResultContextBuilder;
 import com.company.rag.tenant.context.TenantContextSnapshot;
 import com.company.rag.tenant.context.TenantContext;
+import jakarta.annotation.PreDestroy;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -82,6 +83,20 @@ public class ChatController {
             new ArrayBlockingQueue<>(50),
             evalThreadFactory,
             new ThreadPoolExecutor.AbortPolicy());
+
+    /** 容器关闭时优雅停止自建线程池，防止热部署/重启时线程泄漏 */
+    @PreDestroy
+    public void shutdownEvalExecutor() {
+        evalExecutor.shutdown();
+        try {
+            if (!evalExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+                evalExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            evalExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
     
     /**
      * 统一对话入口（Agent 编排，LLM 自动决定调用工具）

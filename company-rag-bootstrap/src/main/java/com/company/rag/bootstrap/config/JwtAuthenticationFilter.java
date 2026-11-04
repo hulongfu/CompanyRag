@@ -36,7 +36,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         try {
             String token = extractToken(request);
 
-            if (StringUtils.hasText(token) && jwtTokenProvider.validateToken(token)) {
+            // 只接受 type=access 的 Token：防止长效 refresh token 冒充 access token 访问业务 API
+            if (StringUtils.hasText(token) && jwtTokenProvider.validateAccessToken(token)) {
                 try {
                     Long userId = jwtTokenProvider.getUserIdFromToken(token);
                     String username = jwtTokenProvider.getUsernameFromToken(token);

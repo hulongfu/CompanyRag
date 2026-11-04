@@ -125,8 +125,8 @@ public class AuthController {
         try {
             String refreshToken = request.getRefreshToken();
 
-            // 1. 验证 Refresh Token
-            if (!jwtTokenProvider.validateToken(refreshToken)) {
+            // 1. 验证 Refresh Token（必须 type=refresh，防止 access token 反向换取新凭证）
+            if (!jwtTokenProvider.validateRefreshToken(refreshToken)) {
                 log.warn("Refresh Token 无效");
                 return R.fail(401, "Refresh Token 无效或已过期");
             }
@@ -158,7 +158,8 @@ public class AuthController {
             // 6. 返回新的认证响应
             AuthResponse response = AuthResponse.builder()
                     .token(newAccessToken)
-                    .refreshToken(refreshToken)  // 返回原来的 Refresh Token
+                    // 轮换：每次刷新签发新的 Refresh Token，旧 token 随自然过期失效，降低长期泄露风险
+                    .refreshToken(jwtTokenProvider.generateRefreshToken(securityUser.getUserId()))
                     .expireIn(jwtProperties.getAccessTokenExpiration())
                     .userId(securityUser.getUserId())
                     .tenantIds(tenantIds)

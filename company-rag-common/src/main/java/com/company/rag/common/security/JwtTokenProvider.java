@@ -28,6 +28,8 @@ public class JwtTokenProvider {
 
         return Jwts.builder()
                 .subject(String.valueOf(userId))
+                // type=access：与 refresh token 区分用途，防止长效 refresh token 冒充 access token 访问业务 API
+                .claim("type", "access")
                 .claim("username", username)
                 .claim("tenantIds", tenantIds != null ? tenantIds : Collections.emptyList())
                 .claim("role", role)
@@ -100,6 +102,34 @@ public class JwtTokenProvider {
         } catch (JwtException | IllegalArgumentException e) {
             log.warn("JWT 校验失败：{}", e.getMessage());
             return false;
+        }
+    }
+
+    /**
+     * 校验 Token 有效且类型为 access。
+     * 业务 API 认证入口必须用本方法：仅验签名会让 7 天有效期的 refresh token 冒充 access token。
+     */
+    public boolean validateAccessToken(String token) {
+        return "access".equals(getTokenType(token));
+    }
+
+    /**
+     * 校验 Token 有效且类型为 refresh。/api/auth/refresh 必须用本方法，
+     * 防止 access token 反向换取新凭证。
+     */
+    public boolean validateRefreshToken(String token) {
+        return "refresh".equals(getTokenType(token));
+    }
+
+    /**
+     * 获取 Token 的 type 声明；签名无效/过期/缺 type 时返回 null（fail-closed）。
+     */
+    public String getTokenType(String token) {
+        try {
+            return parseToken(token).get("type", String.class);
+        } catch (JwtException | IllegalArgumentException e) {
+            log.warn("JWT 类型解析失败：{}", e.getMessage());
+            return null;
         }
     }
 

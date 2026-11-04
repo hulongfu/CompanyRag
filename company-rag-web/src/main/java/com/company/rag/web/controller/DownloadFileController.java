@@ -1,6 +1,7 @@
 package com.company.rag.web.controller;
 
 import com.company.rag.agent.service.DownloadService;
+import com.company.rag.tenant.context.TenantContext;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -81,7 +82,23 @@ public class DownloadFileController {
         }
         
         log.info("下载文件：{}", decodedFileId);
-        
+
+        // 【租户归属校验】fileId 第二段形如 tenant-N：
+        // - 请求携带了有效 JWT（JwtAuthenticationFilter 已建立 TenantContext）时，强校验租户归属，
+        //   防止持 A 租户身份下载 B 租户产物（跨租户越权）；
+        // - 匿名请求保持"能力 URL"语义放行（浏览器直链下载不携带 Authorization 头，强制认证会破坏
+        //   下载体验），依赖文件名中 timestamp+随机段的不可猜测性 + 次日清理，并留 WARN 审计痕迹。
+        Long currentTenantId = TenantContext.getTenantId();
+        Long fileTenantId = extractTenantIdFromFileId(decodedFileId);
+        if (currentTenantId != null && fileTenantId != null && !currentTenantId.equals(fileTenantId)) {
+            log.warn("跨租户下载被拒绝：当前租户={}，文件归属租户={}，fileId={}",
+                    currentTenantId, fileTenantId, decodedFileId);
+            return ResponseEntity.status(403).build();
+        }
+        if (currentTenantId == null) {
+            log.warn("匿名下载（能力 URL 访问，无调用者身份）：{}", decodedFileId);
+        }
+
         // 2. 异步触发清理过期目录
         // 使用 Caffeine 缓存标识，避免重复清理
         downloadService.cleanupOldDirectoriesAsync();
@@ -203,6 +220,27 @@ public class DownloadFileController {
         return true;
     }
     
+    /**
+     * 从 fileId 中解析租户 ID。
+     * fileId 格式：dateDir/tenant-N/[sessionDir]/filename，第二段为租户目录。
+     *
+     * @return 解析失败（格式异常/非数字）返回 null，调用方按"无法判定归属"处理
+     */
+    private Long extractTenantIdFromFileId(String fileId) {
+        if (fileId == null) {
+            return null;
+        }
+        String[] segments = fileId.split("/");
+        if (segments.length < 2 || !segments[1].startsWith("tenant-")) {
+            return null;
+        }
+        try {
+            return Long.parseLong(segments[1].substring("tenant-".length()));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     /**
      * 从文件 ID 中提取文件名
      * 文件 ID 格式：dateDir/tenantDir/[sessionDir]/filename

@@ -123,9 +123,6 @@ public class SecurityConfig {
                     auth.requestMatchers("/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**", "/swagger-resources/**", "/webjars/**").permitAll();
                 }
 
-                // 放行测试端点
-                auth.requestMatchers("/test/**").permitAll();
-
                 // 放行错误页面（Swagger 内部资源 404 时会转发到 /error）
                 auth.requestMatchers("/error").permitAll();
 

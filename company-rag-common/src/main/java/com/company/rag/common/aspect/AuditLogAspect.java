@@ -13,7 +13,7 @@ import org.aspectj.lang.reflect.MethodSignature;
 import org.springframework.expression.Expression;
 import org.springframework.expression.ExpressionParser;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
-import org.springframework.expression.spel.support.StandardEvaluationContext;
+import org.springframework.expression.spel.support.SimpleEvaluationContext;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.web.context.request.RequestContextHolder;
@@ -107,7 +107,10 @@ public class AuditLogAspect {
             return "";
         }
 
-        StandardEvaluationContext context = new StandardEvaluationContext();
+        // 只读数据绑定沙箱：审计表达式只允许「变量 + 属性 getter + 字符串拼接」。
+        // 禁用 StandardEvaluationContext 的类型引用/构造器/任意方法调用（如 getClass() 反射链），
+        // 防止注解表达式未来接入外部输入时形成 SpEL 注入面
+        SimpleEvaluationContext context = SimpleEvaluationContext.forReadOnlyDataBinding().build();
         // 用 MethodSignature 获取真实参数名（项目开启 -parameters 编译以保留之）
         String[] paramNames = null;
         if (point.getSignature() instanceof MethodSignature signature) {

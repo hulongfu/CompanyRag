@@ -1,5 +1,7 @@
 package com.company.rag.agent.tool;
 
+import com.company.rag.agent.approve.ToolApprovalRequest;
+import com.company.rag.agent.approve.ToolApprovalService;
 import com.company.rag.common.model.AuditLogContext;
 import com.company.rag.common.model.AuditLogContexts;
 import com.company.rag.common.service.AuditLogService;
@@ -24,6 +26,14 @@ public class AgentToolRegistry {
 
     @Autowired
     private AuditLogService auditLogService;
+
+    /**
+     * 审批门（可选依赖）：executeTool 是所有非 LLM 通道（MCP 适配器、工作流等）执行工具的统一收口点，
+     * 审批必须在此生效，否则 MCP 通道可绕过 LLM function-calling 路径上的审批门。
+     * required=false 保证纯工具单测无需 Spring 上下文；为 null 时跳过审批。
+     */
+    @Autowired(required = false)
+    private ToolApprovalService toolApprovalService;
 
     public AgentToolRegistry(List<AgentTool> toolList) {
         // 自动注册所有 AgentTool 实现
@@ -71,7 +81,22 @@ public class AgentToolRegistry {
             return "错误：工具不存在: " + name;
         }
 
-        // 尝试即记录：工具确实存在即异步落审计（放行与失败/异常场景都覆盖）
+        // 审批门统一收口：MCP 适配器、工作流等通道都经 executeTool 执行工具，
+        // 审批必须在这里生效（LLM function-calling 路径由 AggregatedToolCallbackProvider 走同一
+        // ToolApprovalService 判定，两条通道判定规则一致、互不叠加——LLM 路径不经过本方法）
+        if (toolApprovalService != null && toolApprovalService.needsApproval(name, tool)) {
+            ToolApprovalRequest req = toolApprovalService.createRequest(name, params);
+            ToolApprovalService.ApprovalVerdict verdict = toolApprovalService.await(req.getId(), name);
+            if (!verdict.shouldProceed()) {
+                String denyMsg = verdict.getDenyMessage() != null ? verdict.getDenyMessage() : "审批未通过";
+                log.info("[APPROVAL] 工具 {} 被审批门拦截（未执行）：{}", name, denyMsg);
+                return "工具调用被审批门拦截，未执行。原因：" + denyMsg;
+            }
+            log.info("[APPROVAL] 工具 {} 审批通过，继续执行", name);
+        }
+
+        // 尝试即记录：审批放行后、真实执行前异步落审计（放行与失败/异常场景都覆盖；
+        // 审批拦截路径不留工具调用痕迹，由审批单 DENIED 状态承载）
         recordToolAudit(name);
 
         try {

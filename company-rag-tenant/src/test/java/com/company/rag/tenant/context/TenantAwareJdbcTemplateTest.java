@@ -30,21 +30,20 @@ class TenantAwareJdbcTemplateTest {
     }
 
     @Test
-    void testResolveSchema_NoReplacementWhenNoTenant() {
+    void testResolveSchema_NoTenantShouldFailClosed() {
         TenantContext.clear();
         TenantAwareJdbcTemplate template = createTemplate();
         String sql = "SELECT * FROM public.vector_store";
-        String resolved = invokeResolveSchema(template, sql);
-        assertEquals("SELECT * FROM public.vector_store", resolved);
+        // fail-closed：无租户上下文必须拒绝执行，禁止 SQL 原样落到 public schema
+        assertThrows(IllegalStateException.class, () -> invokeResolveSchema(template, sql));
     }
 
     @Test
-    void testResolveSchema_EmptySchemaNoReplacement() {
+    void testResolveSchema_EmptySchemaShouldFailClosed() {
         TenantContext.setSchema("");
         TenantAwareJdbcTemplate template = createTemplate();
         String sql = "SELECT * FROM public.vector_store";
-        String resolved = invokeResolveSchema(template, sql);
-        assertEquals("SELECT * FROM public.vector_store", resolved);
+        assertThrows(IllegalStateException.class, () -> invokeResolveSchema(template, sql));
     }
 
     @Test
@@ -86,6 +85,13 @@ class TenantAwareJdbcTemplateTest {
             java.lang.reflect.Method method = TenantAwareJdbcTemplate.class.getDeclaredMethod("resolveSchema", String.class);
             method.setAccessible(true);
             return (String) method.invoke(template, sql);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            // 解包反射包装，让 fail-closed 抛出的 IllegalStateException 原样可见
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new RuntimeException(cause);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

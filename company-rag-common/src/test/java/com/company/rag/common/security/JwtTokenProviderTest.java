@@ -51,4 +51,27 @@ class JwtTokenProviderTest {
         Thread.sleep(10);
         assertFalse(shortProvider.validateToken(token));
     }
+
+    @Test
+    void validateAccessToken_withRefreshToken_shouldReturnFalse() {
+        // 越权场景：refresh token 不得通过 access token 校验
+        String refreshToken = tokenProvider.generateRefreshToken(1L);
+        assertTrue(tokenProvider.validateToken(refreshToken));
+        assertFalse(tokenProvider.validateAccessToken(refreshToken));
+    }
+
+    @Test
+    void validateRefreshToken_withAccessToken_shouldReturnFalse() {
+        // 反向场景：access token 不得用于刷新
+        String accessToken = tokenProvider.generateAccessToken(1L, "test-user", java.util.List.of(1L), "admin");
+        assertTrue(tokenProvider.validateToken(accessToken));
+        assertFalse(tokenProvider.validateRefreshToken(accessToken));
+    }
+
+    @Test
+    void validateAccessToken_withGarbageToken_shouldReturnFalse() {
+        assertFalse(tokenProvider.validateAccessToken("not-a-jwt"));
+        assertFalse(tokenProvider.validateRefreshToken(""));
+        assertNull(tokenProvider.getTokenType("garbage"));
+    }
 }

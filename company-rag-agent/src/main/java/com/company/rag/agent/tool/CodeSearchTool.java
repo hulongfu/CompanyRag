@@ -30,20 +30,24 @@ import java.util.stream.Stream;
 @Component
 public class CodeSearchTool implements AgentTool {
 
-    /** 项目根目录，默认使用 user.dir（当前工作目录） */
+    /**
+     * 项目根目录。必须显式配置 app.code-search.src-base；
+     * 未配置时为 null，工具拒绝执行（fail-closed）。
+     * 禁止回退 user.dir：生产部署目录含 .env、日志、配置文件，默认搜索会直接暴露敏感信息。
+     */
     private final Path projectRoot;
 
     @Autowired
     private AuditLogService auditLogService;
 
     public CodeSearchTool(@Value("${app.code-search.src-base:#{null}}") String srcBase) {
-        // 如果配置了 srcBase，优先使用；否则使用 user.dir
         if (srcBase != null && !srcBase.isBlank()) {
             this.projectRoot = Paths.get(srcBase).toAbsolutePath().normalize();
+            log.info("代码搜索根目录：{}", this.projectRoot);
         } else {
-            this.projectRoot = Paths.get(System.getProperty("user.dir")).normalize();
+            this.projectRoot = null;
+            log.warn("未配置 app.code-search.src-base，code_search 工具已禁用（禁止默认搜索部署目录 user.dir）");
         }
-        log.info("代码搜索根目录：{}", this.projectRoot);
     }
 
     @Override
@@ -107,6 +111,12 @@ public class CodeSearchTool implements AgentTool {
         
         if (keyword == null || keyword.isBlank()) {
             return "错误：搜索关键词不能为空";
+        }
+
+        // fail-closed：未显式配置搜索根目录时拒绝执行，防止扫到部署目录的 .env/日志/配置
+        if (projectRoot == null) {
+            log.warn("code_search 被调用但未配置 app.code-search.src-base，拒绝执行");
+            return "错误：代码搜索未启用（未配置 app.code-search.src-base）";
         }
         
         log.info("代码搜索：keyword={}, ext={}", keyword, fileExtension);

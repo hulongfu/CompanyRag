@@ -29,6 +29,13 @@ spec:
         - name: company-rag
           image: company-rag:latest
           imagePullPolicy: IfNotPresent
+          # 容器级加固：禁提权、只读根文件系统（可写路径全部走 emptyDir 挂载）、丢弃全部 capabilities
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 8080
             - containerPort: 9081      # 管理端口，仅供 k8s 内网/探针抓取，不对外（设计 §3.2.1）
@@ -76,6 +83,11 @@ spec:
                 secretKeyRef:
                   name: company-rag-secret
                   key: REDIS_PASSWORD
+            # 只读根文件系统下日志与下载产物的可写路径（对应下方 emptyDir 挂载点）
+            - name: LOG_PATH
+              value: /app/logs
+            - name: DOWNLOAD_BASE_DIR
+              value: /app/downloads
           # 存活探针：应用假死/死锁时重启容器
           # 路径依赖 application.yml 的 probes.enabled=true，SecurityConfig 已放行 /actuator/health/**
           livenessProbe:
@@ -105,8 +117,21 @@ spec:
           volumeMounts:
             - name: uploads
               mountPath: /app/uploads
+            # 只读根文件系统下的可写路径：日志（logback LOG_PATH=./logs）、下载产物、JVM/Python 临时目录
+            - name: logs
+              mountPath: /app/logs
+            - name: downloads
+              mountPath: /app/downloads
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: uploads
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+        - name: downloads
+          emptyDir: {}
+        - name: tmp
           emptyDir: {}
 ---
 apiVersion: v1
