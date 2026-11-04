@@ -21,11 +21,14 @@ COPY company-rag-web/pom.xml company-rag-web/
 COPY company-rag-bootstrap/pom.xml company-rag-bootstrap/
 COPY company-rag-mcp/pom.xml company-rag-mcp/
 COPY company-rag-mcp-client/pom.xml company-rag-mcp-client/
+COPY company-rag-workflow/pom.xml company-rag-workflow/
 # 只下载依赖（不打包），缓存该层，避免每次改业务代码都重新拉依赖
 RUN mvn -B -q dependency:go-offline
 # 再复制全部源码打包
+# 用 maven.test.skip 而非 skipTests：.dockerignore 已排除 *Test.java，
+# skipTests 仍会编译测试源码，测试源码被排除后引用缺失会直接编译失败。
 COPY . .
-RUN mvn -B -q clean package -DskipTests
+RUN mvn -B -q clean package -Dmaven.test.skip=true
 
 # ============================================
 # 阶段 2：运行（保留原依赖安装与用户创建逻辑）

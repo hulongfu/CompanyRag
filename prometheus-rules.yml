@@ -5,7 +5,7 @@
 #   - rag_request_total / rag_retrieval_duration / rag_rerank_duration / rag_llm_duration（Timer，单位秒，含 _count/_sum/_max）
 # 说明：
 #   - 阈值均为初始建议值，需结合线上真实基线调整后启用
-#   - Alertmanager 通知渠道为占位（见 alertmanager.yml 的 blackhole 空接收器），跑通链路后替换为真实接收器
+#   - Alertmanager 通知渠道为 QQ 邮箱（见 alertmanager.yml，凭据需经 alertmanager-entrypoint.sh 渲染）
 #   - 指标命名基于 Micrometer Timer 默认行为（追加 _seconds），启用前请用 /actuator/prometheus 核对实际 MetricFamily 名
 groups:
   - name: company-rag-availability

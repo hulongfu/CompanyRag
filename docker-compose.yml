@@ -50,6 +50,19 @@ services:
       POSTGRES_PORT: "5432"
       REDIS_HOST: redis
       REDIS_PORT: "6379"
+      # 文件系统路径类：.env 里存的是宿主（Windows）开发路径，供 IDE 内 dotenv 直接运行使用。
+      # 这些值若原样注入 Linux 容器，会被当作「相对路径」在 /app 下建出字面量目录（实测 /app/D:），
+      # 且 PYTHON_EXEC_PATH 指向不存在的 .exe 导致技能脚本必然执行失败。
+      # 故此处按镜像内实际布局覆盖（服务级 environment 优先级高于 env_file）。
+      PYTHON_EXEC_PATH: /usr/bin/python
+      SKILLS_PATH: /app/agent_skills
+      AGENT_SKILL_BASE: /app/agent_skills
+      AGENT_WORK_DIR: /app/workspace
+      DOWNLOAD_BASE_DIR: /app/downloads
+      UPLOAD_TEMP_DIR: /app/data/uploads
+      LOG_PATH: /app/logs
+      # 生产容器内不存在待搜索的源码仓库，置空即禁用 code-search（dev profile 另有取值）
+      CODE_SEARCH_SRC_BASE: ""
     ports:
       - "8080:8080"
     # 9081 仅供 prometheus 内部抓取，不对外发布（设计 §3.2 / §3.2.1）
@@ -71,7 +84,7 @@ services:
       - uploads:/app/uploads
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v2.53.1
     container_name: company-rag-prometheus
     ports:
       - "9090:9090"
@@ -81,7 +94,7 @@ services:
       - promdata:/prometheus
 
   alertmanager:
-    image: prom/alertmanager:latest
+    image: prom/alertmanager:v0.27.0
     container_name: company-rag-alertmanager
     ports:
       - "9093:9093"
@@ -91,15 +104,18 @@ services:
       SMTP_AUTHORIZATION_CODE: ${SMTP_AUTHORIZATION_CODE}
       SMTP_TO: ${SMTP_TO}
     volumes:
-      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml
-    command:
-      - '--config.file=/etc/alertmanager/alertmanager.yml'
-      - '--storage.path=/alertmanager'
+      # 配置以 .tmpl 只读挂载：Alertmanager 不展开 ${VAR}，需由下面脚本先渲染
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml.tmpl:ro
+      - ./alertmanager-entrypoint.sh:/usr/local/bin/render-and-start.sh:ro
+    # 渲染逻辑放在独立脚本里，而不是内联 command：
+    # 内联写法要让 compose 的 $$ 转义与 shell 的 $$ 语义共存，极易出错；
+    # 且脚本作为挂载文件不会被 compose 做变量替换，明文凭据不会出现在 docker inspect 的命令行中。
+    entrypoint: ["/bin/sh", "/usr/local/bin/render-and-start.sh"]
     depends_on:
       - prometheus
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.1.0
     container_name: company-rag-grafana
     ports:
       - "3000:3000"
