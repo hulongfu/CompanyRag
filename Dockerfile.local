@@ -1,0 +1,11 @@
+# 本地快速重建镜像：复用已有运行镜像的全部层（Python 依赖、非 root 用户等均未变），
+# 只替换构建产物 app.jar。用于避开多阶段构建在容器内全量下载 Maven 依赖的耗时。
+# 构建（上下文直接用 bootstrap 的 target 目录，只传 jar 体积，绕开全仓库上下文与忽略规则）：
+#   docker build --build-arg BASE=company-rag:base-old \
+#     -f Dockerfile.local -t company-rag:latest company-rag-bootstrap/target
+ARG BASE=company-rag:envfix-20260909
+FROM ${BASE}
+
+# 基础镜像以 appuser(1000) 运行，替换 jar 必须保持属主，否则启动时读取失败
+COPY --chown=appuser:appgroup \
+     company-rag-bootstrap-1.0.0-SNAPSHOT.jar /app/app.jar

@@ -1,0 +1,17 @@
+# 配合 Dockerfile.local 使用：只需把 bootstrap 模块的可执行 jar 送进构建上下文，
+# 其余（含 .git、全部源码、其它模块 target）一律排除，把上下文压到单个 jar 体积。
+.git
+.idea
+.vscode
+docs
+agent_skills
+sql
+k8s
+*.md
+
+# 排除所有构建产物（注意：只排除目录内容，不排除 target 目录本身，
+# 否则 Docker 无法用 ! 重新包含被排除目录下的文件）
+**/target/*
+
+# 反向放行唯一需要的可执行 jar
+!company-rag-bootstrap/target/company-rag-bootstrap-1.0.0-SNAPSHOT.jar
