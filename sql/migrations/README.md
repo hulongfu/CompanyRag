@@ -23,7 +23,7 @@
 > 原因见 `sql/_archive/README.md`。其中 `migrate_vector_store_to_uuid.sql` 含
 > `DROP TABLE vector_store CASCADE`，误跑会清空全部向量数据。
 
-> 为什么两条自动路径不够：production 以非表属主的 `company_rag_app` 连接，DDL 会因 `must be owner` 被降级为 warn 而不落地。所以**生产环境的 V4~V7 必须由 DBA 以 superuser 手动执行**。
+> 为什么两条自动路径不够：production 以非表属主的 `company_rag_app` 连接，DDL 会因 `must be owner` 被降级为 warn 而不落地。所以**生产环境的 V4~V7 必须由 DBA 以 superuser 手动执行**；执行完再跑一次 **V8** 把表属主转给 `company_rag_app`，此后启动兜底才会真正生效。
 
 ## 脚本列表
 
@@ -36,6 +36,7 @@
 | V5__document_publish_approval.sql | 2026-10-19 | 全部 `tenant_*`（`publish_status` 列） | ✅ 是 |
 | V6__document_approval_readability.sql | 2026-10-20 | 全部 `tenant_*`（审批两表 + 两列 + 部分唯一索引） | ✅ 是 |
 | V7__workflow_definition.sql | 2026-10-27 | 全部 `tenant_*`（`workflow_definition` 表 + 两列） | ✅ 是 |
+| V8__transfer_tenant_table_ownership.sql | 2026-11-05 | 全部 `tenant_*`（业务表属主 postgres → company_rag_app） | ❌ 必须手工（且只需执行一次） |
 
 ### V1__fix_tenant_isolation_security.sql
 
@@ -90,7 +91,8 @@
 
 ## 全新环境部署顺序（推荐路径）
 
-全新库必须严格按 1 → 2 → 3 走，**V1~V7 必须在应用首次启动之前跑完**（V3 例外，见第 2 步）。
+全新库必须严格按 1 → 2 → 3 → 4 走，**V1~V7 必须在应用首次启动之前跑完**（V3 例外，见第 2 步），
+**V8 必须在应用首启之后跑**（它转移的是应用建出来的表）。
 
 ### 第 1 步：public 层初始化（自动）
 
@@ -154,7 +156,22 @@ psql -h localhost -U postgres -d company_rag -f V7__workflow_definition.sql
 
 验证：日志出现 `租户 [default] Schema 初始化成功`，且 `sys_tenant.schema_name` 已回写为 `tenant_default`。
 
-### 第 4 步：跳过 `sql/_archive/`
+### 第 4 步：V8 转移表属主（DBA 手工，superuser）
+
+应用首启建完租户 schema 后执行一次：
+
+```bash
+psql -h localhost -U postgres -d company_rag -f V8__transfer_tenant_table_ownership.sql
+```
+
+把 `tenant_*` 下业务表的属主从 `postgres` 转给 `company_rag_app`，
+此后 `SchemaMigrationConfig` 的 DDL 才能真正落地（否则永久降级为 warn）。
+执行完重启应用，日志中的「无表属主权限，跳过 DDL」告警应归零。
+
+> 存量环境（已有租户 schema）同样只需跑一次 V8，不必重跑 V1~V7。
+> 全新环境若第 3 步应用自建 schema，属主本就是 `company_rag_app`，V8 会是 no-op（幂等）。
+
+### 第 5 步：跳过 `sql/_archive/`
 
 `sql/_archive/` 下 4 个脚本全部废弃，新环境**不要执行**，说明见 `sql/_archive/README.md`。
 `sql/seed-it.sql` 只供 `scripts/run-it.sh --seed` 的 IT 回归使用，生产环境不执行。
@@ -168,6 +185,8 @@ psql -h localhost -U postgres -d company_rag -f V7__workflow_definition.sql
 psql -h localhost -U postgres -d company_rag -f V1__fix_tenant_isolation_security.sql
 psql -h localhost -U postgres -d company_rag -f V2__fix_database_query_tool_cross_tenant_access.sql
 # ... 依此类推到 V7
+# V8 在应用首启建完租户 schema 后执行一次
+psql -h localhost -U postgres -d company_rag -f V8__transfer_tenant_table_ownership.sql
 ```
 
 ## 验证执行结果
@@ -204,24 +223,41 @@ FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname LIKE 'tenant_%'
   AND c.relname IN ('workflow_definition','workflow_instance','workflow_approval_task')
 ORDER BY 1, 2;
+
+-- V8：所有租户业务表属主应为 company_rag_app（应返回 0 行）
+SELECT n.nspname, c.relname, pg_get_userbyid(c.relowner) AS owner
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname LIKE 'tenant\_%'
+  AND c.relkind = 'r'
+  AND pg_get_userbyid(c.relowner) <> 'company_rag_app';
 ```
 
 ## 已知缺口（全新环境会踩，尚未修复）
 
 以下三点在按上述顺序部署时已确认存在，暂未改动代码/脚本，部署时需人工留意：
 
-### 1. 没有任何脚本授予 `CREATE ON SCHEMA`
+### 1. 租户 schema 属主（V8 已解决，全新环境仍需执行一次）
 
 `sql/init.sql` 只给了库级 `GRANT CREATE, CONNECT ON DATABASE company_rag TO company_rag_app`。
 应用自己 `CREATE SCHEMA` 的租户 schema 属主就是 `company_rag_app`，无影响；
-但 **V3 手工建的 `tenant_tenant_default` 属主是 `postgres`**，应用后续对该 schema 的
-`ALTER TABLE` 会被降级为 warn（`must be owner of table`），`SchemaMigrationConfig` 的 DDL 不落地。
+但 **V3 手工建的 `tenant_tenant_default`、以及任何由 superuser 执行 V4~V7 补建过表的 schema，
+表属主都是 `postgres`**，应用后续对该表的
+`CREATE INDEX` / `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` / `ADD COLUMN` 会被降级为 warn
+（`must be owner of table`），`SchemaMigrationConfig` 的 DDL 不落地。
 
-规避：V3 之后补一句属主转移
+**V8__transfer_tenant_table_ownership.sql 专门解决这一点**，在应用首启建完租户 schema 之后跑一次即可：
 
-```sql
-ALTER SCHEMA tenant_tenant_default OWNER TO company_rag_app;
+```bash
+psql -h localhost -U postgres -d company_rag -f V8__transfer_tenant_table_ownership.sql
 ```
+
+它只转移 `tenant_*` 下普通表（`relkind='r'`）的属主，且跳过已经是 `company_rag_app` 的表，可重复执行。
+索引与 `BIGSERIAL` 的 owned sequence 会随 `ALTER TABLE ... OWNER TO` 自动转移，无需单独处理。
+
+安全性说明：所有租户表的 RLS 均为 `ENABLE` + `FORCE`，`FORCE` 语义即"连表属主也受策略约束"，
+因此转移属主不会削弱行级隔离（实测转属主后不设 `app.tenant_id` 查各表均返回 0 行）。
+应用账号仍非 superuser、无 `bypassrls`，权限模型不变。
 
 ### 2. V3 与 `sql/init.sql` 造出两个不同的默认租户
 
