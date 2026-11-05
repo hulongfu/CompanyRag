@@ -121,19 +121,14 @@ public class McpSecurityFilter extends OncePerRequestFilter {
                     return;
                 }
             } else if (tenantIds != null && !tenantIds.isEmpty()) {
-                // 如果没有指定租户 ID，使用用户的第一个租户
-                Long defaultTenantId = tenantIds.get(0);
-                TenantContext.setTenantId(defaultTenantId);
-                
-                // 设置默认租户的 Schema
-                Tenant tenant = tenantService.getById(defaultTenantId);
-                if (tenant != null && tenant.getSchemaName() != null) {
-                    TenantContext.setSchema(tenant.getSchemaName());
-                    log.info("MCP 设置默认租户 Schema：userId={}, tenantId={}, schema={}", 
-                            userId, defaultTenantId, tenant.getSchemaName());
-                }
-                
-                log.info("MCP 使用默认租户：userId={}, defaultTenantId={}", userId, defaultTenantId);
+                // 租户上下文缺失策略（fail-closed）：
+                // 不再回落到 tenantIds.get(0)。MCP 工具会真实读写知识库与数据库，
+                // 静默选一个租户等于把调用路由到调用方未声明的租户，属跨租户风险，故直接拒绝。
+                log.warn("MCP 缺少 X-Tenant-Id 请求头，拒绝访问：userId={}, uri={}, 可选租户={}",
+                        userId, path, tenantIds);
+                response.sendError(HttpServletResponse.SC_BAD_REQUEST,
+                        "MCP 访问必须显式指定 X-Tenant-Id 请求头，可选值：" + tenantIds);
+                return;
             } else {
                 // 用户没有任何租户，拒绝访问
                 log.warn("MCP 用户无租户：userId={}", userId);

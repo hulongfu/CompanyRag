@@ -35,11 +35,7 @@ public class DocumentController {
     @AuditLog(actionType = "UPLOAD_DOCUMENT", targetType = "document",
               detail = "'上传文档：' + arg0.getOriginalFilename()", async = true)
     public R<UUID> upload(@RequestParam("file") MultipartFile file) {
-        // 从租户上下文获取租户 ID（由 TenantInterceptor 设置）
-        Long tenantId = TenantContext.getTenantId();
-        if (tenantId == null) {
-            tenantId = 1L; // 默认租户 ID（用于开发环境）
-        }
+        Long tenantId = requireTenantId();
         UUID taskId = documentPipelineService.submitUpload(file, tenantId);
         return R.ok(taskId);
     }
@@ -50,10 +46,7 @@ public class DocumentController {
     @GetMapping("/status/{taskId}")
     @PreAuthorize("hasAnyRole('ADMIN', 'USER', 'VIEWER')")
     public R<PipelineStatusVO> status(@PathVariable UUID taskId) {
-        Long tenantId = TenantContext.getTenantId();
-        if (tenantId == null) {
-            tenantId = 1L;
-        }
+        Long tenantId = requireTenantId();
         return R.ok(documentPipelineService.getStatus(taskId, tenantId));
     }
 
@@ -65,21 +58,14 @@ public class DocumentController {
     @AuditLog(actionType = "RETRY_DOCUMENT", targetType = "document", targetId = "#taskId",
               detail = "'重跑文档管道：' + #taskId")
     public R<Void> retryStep(@PathVariable UUID taskId) {
-        Long tenantId = TenantContext.getTenantId();
-        if (tenantId == null) {
-            tenantId = 1L;
-        }
+        Long tenantId = requireTenantId();
         documentPipelineService.retryStep(taskId, tenantId);
         return R.ok();
     }
 
     @GetMapping("/list")
     public R<List<Document>> list() {
-        // 从租户上下文获取租户 ID
-        Long tenantId = TenantContext.getTenantId();
-        if (tenantId == null) {
-            tenantId = 1L; // 默认租户 ID（用于开发环境）
-        }
+        Long tenantId = requireTenantId();
         return R.ok(documentParseService.listDocuments(tenantId));
     }
 
@@ -90,10 +76,7 @@ public class DocumentController {
     @GetMapping("/{id}")
     @PreAuthorize("hasAnyRole('ADMIN', 'USER', 'VIEWER')")
     public R<DocumentParseService.DocumentDetail> detail(@PathVariable Long id) {
-        Long tenantId = TenantContext.getTenantId();
-        if (tenantId == null) {
-            tenantId = 1L;
-        }
+        Long tenantId = requireTenantId();
         return R.ok(documentParseService.getDocumentDetail(id, tenantId));
     }
 
@@ -104,10 +87,7 @@ public class DocumentController {
     @PreAuthorize("hasAnyRole('ADMIN', 'USER')")
     @AuditLog(actionType = "DELETE_DOCUMENT", targetType = "document", targetId = "#id", detail = "'删除文档：ID=' + #id")
     public R<Void> delete(@PathVariable Long id) {
-        Long tenantId = TenantContext.getTenantId();
-        if (tenantId == null) {
-            tenantId = 1L;
-        }
+        Long tenantId = requireTenantId();
         documentParseService.deleteDocument(id, tenantId);
         return R.ok();
     }
@@ -121,11 +101,21 @@ public class DocumentController {
     @AuditLog(actionType = "UNPUBLISH_DOCUMENT", targetType = "document", targetId = "#id",
               detail = "'下架文档：ID=' + #id + '，理由=' + #reason")
     public R<Void> unpublish(@PathVariable Long id, @RequestParam String reason) {
-        Long tenantId = TenantContext.getTenantId();
-        if (tenantId == null) {
-            tenantId = 1L;
-        }
+        Long tenantId = requireTenantId();
         documentParseService.unpublishDocument(id, tenantId, reason);
         return R.ok();
+    }
+
+    /**
+     * 租户上下文缺失时直接拒绝（fail-closed）。
+     * <p>此前回落 tenantId=1 会让漏传 X-Tenant-Id 的请求静默读写 1 号租户数据，
+     * 属跨租户风险；与 ChatController / EvalController 的既有策略保持一致。</p>
+     */
+    private Long requireTenantId() {
+        Long tenantId = TenantContext.getTenantId();
+        if (tenantId == null) {
+            throw new IllegalArgumentException("租户 ID 不能为空，请确认请求头 X-Tenant-Id 已设置");
+        }
+        return tenantId;
     }
 }

@@ -1,6 +1,7 @@
 package com.company.rag.tenant.interceptor;
 
 import com.company.rag.common.constant.RagConstant;
+import com.company.rag.common.security.SecurityUser;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextHelper;
 import com.company.rag.tenant.mapper.TenantMapper;
@@ -8,6 +9,8 @@ import com.company.rag.tenant.model.Tenant;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.servlet.HandlerInterceptor;
 
 /**
@@ -25,6 +28,24 @@ public class TenantInterceptor implements HandlerInterceptor {
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        // 已认证请求以 JWT 结果为唯一事实来源：JwtAuthenticationFilter 已校验 X-Tenant-Id ∈ token.tenantIds
+        // 并写入 TenantContext，此处直接沿用其结论，不再用未校验的请求头覆盖，避免两处口径不一致。
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null && authentication.getPrincipal() instanceof SecurityUser securityUser) {
+            if (securityUser.getTenantId() != null) {
+                TenantContext.setTenantId(securityUser.getTenantId());
+                Tenant tenant = tenantMapper.selectById(securityUser.getTenantId());
+                if (tenant != null && tenant.getSchemaName() != null) {
+                    TenantContext.setSchema(tenant.getSchemaName());
+                }
+            }
+            // 未声明租户的平台级调用：保持上下文为空，由下游按 fail-closed 拒绝租户维度操作
+            if (securityUser.getUserId() != null) {
+                TenantContext.setUserId(securityUser.getUserId());
+            }
+            return true;
+        }
+
         // 仅从请求头获取租户 ID，禁止从 URL 参数传递（防止越权访问）
         String tenantId = request.getHeader(RagConstant.HEADER_TENANT_ID);
         String userId = request.getHeader(RagConstant.HEADER_USER_ID);

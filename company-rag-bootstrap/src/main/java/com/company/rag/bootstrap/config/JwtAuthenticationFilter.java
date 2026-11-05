@@ -62,9 +62,15 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                         }
                     }
 
-                    // 如果没有 X-Tenant-Id，使用默认租户（tenantIds 第一个）
-                    if (currentTenantId == null && tenantIds != null && !tenantIds.isEmpty()) {
-                        currentTenantId = tenantIds.get(0);
+                    // 租户上下文缺失策略（fail-closed）：
+                    // 不再回落到 tenantIds.get(0)。请求未显式声明 X-Tenant-Id 时，本次调用处于
+                    // "未声明租户"状态 —— 认证与角色仍然有效，可访问平台级接口（审计日志、租户/用户列表），
+                    // 但 TenantContext 为空，任何租户维度的读写都会被下游拦截（ChatController/EvalController/
+                    // DocumentController 显式报错，TenantAwareJdbcTemplate/TenantSqlHelper 抛异常）。
+                    // 回落会静默把请求路由到"用户的第一个租户"，一旦前端漏传即成跨租户读写，故禁止。
+                    if (currentTenantId == null) {
+                        log.warn("请求未声明有效 X-Tenant-Id，进入未声明租户状态：userId={}, uri={}",
+                                userId, request.getRequestURI());
                     }
 
                     SecurityUser securityUser = new SecurityUser(
