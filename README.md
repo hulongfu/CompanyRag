@@ -488,8 +488,9 @@ java -jar company-rag-bootstrap/target/company-rag-bootstrap-1.0.0-SNAPSHOT.jar
 
 | 时机 | 执行者 | 负责内容 |
 |------|--------|----------|
-| PostgreSQL **容器首次启动** | `sql/init.sql`（docker-compose 挂到 `/docker-entrypoint-initdb.d/`；K8s 用 `k8s/initdb-configmap.yaml`） | `public` 层平台表（`sys_user` / `sys_tenant` / `sys_user_tenant_rel` / `audit_log` 等）、默认租户及其 Schema 与业务表，并插入种子管理员 |
-| **应用每次启动** | `SchemaMigrationConfig` 的各 `ApplicationRunner`（幂等，逐租户 Schema 执行） | 后续增量：`rag_session.feedback` 列、`answer_eval_result`、`tool_approval_request`、`document_pipeline_state`、`eval_regression_report`、`vector_store` 关 RLS、workflow 两表、`publish_status` 回填等 |
+| PostgreSQL **容器首次启动** | `sql/init.sql`（docker-compose 挂到 `/docker-entrypoint-initdb.d/`；K8s 用 `k8s/initdb-configmap.yaml`） | 仅 `public` 层：扩展、平台表（`sys_user` / `sys_tenant` / `sys_user_tenant_rel` / `audit_log` 等）、RLS 函数、`company_rag_app` 角色，以及种子管理员与默认租户（`tenant_code='default'`，**故意不预设 `schema_name`**）。租户 schema 与业务表**不在**此脚本内（第 83~263 行是注释块） |
+| **应用每次启动** | `tenantSchemaInitializer` → `TenantServiceImpl.createTenantSchema()` | 对 `schema_name` 为空的租户建 schema + 全部业务表 + 索引 + RLS + GRANT + 全文检索，并回写 `schema_name` |
+| **应用每次启动** | `SchemaMigrationConfig` 的各 `ApplicationRunner`（幂等，逐租户 Schema 执行） | 后续增量：`rag_session.feedback` 列、`answer_eval_result`、`tool_approval_request`、`document_pipeline_state`、`eval_regression_report`、`vector_store` 关 RLS、workflow 两表、`publish_status` 回填等（**兜底**，生产非属主连接下 DDL 会降级为 warn，需 DBA 手工补） |
 
 **种子账号（`sql/init.sql`，BCrypt 存储）：** `admin` / `admin123`，同时默认关联租户 1。
 
@@ -504,11 +505,13 @@ psql -U postgres -d company_rag -c "SELECT id, tenant_code, schema_name FROM sys
 
 > ⚠️ 租户 Schema 名**不是** `tenant_<id>` 这种可推算格式（例如实际出现过 `tenant_concurrent_test_2`）。跨租户排查前必须先 `SELECT id, schema_name FROM public.sys_tenant` 反查真实 Schema 名。
 
-**初始化脚本会创建：**
+**`sql/init.sql` 会创建：**
 - ✅ 平台级超级管理员账号：`admin` / 密码：`admin123`
-- ✅ 默认租户：`tenant_default`（租户名称：默认租户）
-- ✅ admin 与默认租户的关联关系
-- ✅ 默认租户的 schema 和业务表（vector_store、doc_chunk、rag_document、rag_session、rag_session_meta）
+- ✅ 默认租户：`tenant_code='default'`（租户名称：默认租户），`schema_name` **故意留空**
+- ✅ admin 与默认租户的关联关系（`sys_user_tenant_rel`）
+
+**应用启动后会创建（不是 init.sql）：**
+- ✅ 默认租户的 schema（`tenant_default`）和业务表（`vector_store`、`doc_chunk`、`rag_document`、`rag_session`、`rag_session_meta` 等）
 
 **重要提示：**
 - ⚠️ 首次登录后请立即修改 admin 密码
@@ -1570,21 +1573,29 @@ company-rag/
 #### 首次部署
 
 1. 用 `sql/init.sql` 建库建表（docker compose 的 postgres 首次启动会自动执行；K8s 用 `k8s/initdb-configmap.yaml`）。
-2. 按 `sql/migrations/README.md` 顺序以 superuser 执行 `V1` ~ `V7`。其中 V3 创建平台级管理员与默认租户：
-   - 平台级超级管理员账号：`admin`（密码：`admin123`，**首次登录后立即修改**）
-   - 默认租户：`tenant_default`，关联关系写入 `sys_user_tenant_rel`，schema 为 `tenant_tenant_default`
-3. 启动应用，观察 `SchemaMigrationConfig` 日志确认兜底 DDL 已执行。
+   它只建 **public 层**：扩展、`sys_tenant`/`sys_user`/`sys_user_tenant_rel`/`audit_log`、
+   `company_rag_app` 角色、RLS 函数，以及种子数据（租户 `default`、账号 `admin`/`admin123`）。
+   租户业务表**不在** `init.sql` 里（第 83~263 行是注释块），由第 3 步应用代码创建。
+2. 按 `sql/migrations/README.md` 顺序以 superuser 执行 `V1` ~ `V7`，**必须在应用首次启动之前**。
+   - 平台级超级管理员账号：`admin`（密码：`admin123`，**首次登录后立即修改**）——`init.sql` 已建，V3 幂等跳过
+   - 默认租户：`init.sql` 建的是 `tenant_code='default'`（schema `tenant_default`）；
+     V3 建的是 `tenant_code='tenant_default'`（schema `tenant_tenant_default`），**两者会并存**
+   - 因此全新环境**建议整体跳过 V3**；若已执行，需手工 `ALTER SCHEMA tenant_tenant_default OWNER TO company_rag_app`
+     并清理重复租户，详见 `sql/migrations/README.md` 的「已知缺口」
+3. 启动应用：`tenantSchemaInitializer` 对 `schema_name` 为空的租户执行 `createTenantSchema`
+   （建 schema + 业务表 + RLS + GRANT + 全文检索），随后 `SchemaMigrationConfig` 幂等兜底。
+4. `sql/_archive/` 下 4 个历史脚本**不要执行**，`sql/seed-it.sql` 仅 IT 回归用。
 
 **验证初始化完成：**
 ```bash
 # 验证 admin 账号创建成功
 psql -h localhost -U postgres -d company_rag -c "SELECT username, role FROM sys_user WHERE username='admin';"
 
-# 验证默认租户创建成功
-psql -h localhost -U postgres -d company_rag -c "SELECT tenant_code, tenant_name FROM sys_tenant WHERE tenant_code='tenant_default';"
+# 验证默认租户创建成功（init.sql 建的是 'default'）
+psql -h localhost -U postgres -d company_rag -c "SELECT tenant_code, tenant_name, schema_name FROM sys_tenant;"
 
 # 验证租户 schema 与向量表就位
-psql -h localhost -U postgres -d company_rag -c "\dt tenant_tenant_default.*"
+psql -h localhost -U postgres -d company_rag -c "\dt tenant_default.*"
 ```
 
 > ⚠️ 库里**不存在** `flyway_schema_history` 表（Flyway 从未执行过），不能用它判断初始化是否完成，请用上表的业务对象直接验证。

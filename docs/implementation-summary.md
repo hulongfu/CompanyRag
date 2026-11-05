@@ -131,7 +131,11 @@ WHERE trigger_schema = 'tenant_new_tenant'
 
 ### 现有迁移脚本
 
-`sql/hybrid-search-schema-migration.sql` 仍然有效，用于为**现有租户**手动添加全文检索支持。
+历史脚本 `sql/_archive/hybrid-search-schema-migration.sql` 已归档至 `sql/_archive/`，**禁止执行**
+（无 schema 限定，会落到 `public`；且未用 `IF NOT EXISTS`，重复执行报错）。
+
+现有租户的全文检索结构由启动兜底补齐：`SchemaMigrationConfig` 的全文检索 runner
+对所有 `tenant_%` schema 幂等补建 `content_tsv` / GIN / 触发器 / trgm 索引。
 
 ### 新建租户
 

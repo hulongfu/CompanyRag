@@ -64,7 +64,10 @@ mvn test -Dtest=TenantServiceIntegrationTest -pl company-rag-tenant
 
 - 详细说明：`docs/tenant-fulltext-search.md`
 - 实现总结：`docs/implementation-summary.md`
-- 迁移脚本：`sql/hybrid-search-schema-migration.sql`
+- 迁移脚本：无独立脚本。全文检索结构由 `TenantServiceImpl.createTenantSchema()` 第 4 步
+  幂等创建（`content_tsv` 列 + GIN 索引 + `tsvector_update_trigger` + `pg_trgm` trgm 索引），
+  全新环境无需手工执行任何 SQL。历史脚本 `sql/_archive/hybrid-search-schema-migration.sql`
+  已归档至 `sql/_archive/`（无 schema 限定，误跑会落到 `public`），**禁止执行**。
 
 ## 注意事项
 
@@ -75,7 +78,9 @@ mvn test -Dtest=TenantServiceIntegrationTest -pl company-rag-tenant
 ## 常见问题
 
 **Q: 现有租户怎么办？**
-A: 手动执行 `sql/hybrid-search-schema-migration.sql` 脚本
+A: 无需手工迁移。应用启动时 `SchemaMigrationConfig` 的全文检索 runner 会对所有
+   `tenant_%` schema 幂等补建 `content_tsv` / GIN / 触发器 / trgm 索引；
+   也可重启应用触发 `createTenantSchema` 兜底。
 
 **Q: 如何禁用全文检索初始化？**
 A: 修改 `TenantServiceImpl.java` 第 114-141 行，注释掉即可

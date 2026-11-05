@@ -113,9 +113,12 @@ INFO  为租户 [test_fulltext] 创建独立 Schema 完成：tenant_test_fulltex
 
 ## 与迁移脚本的关系
 
-项目中的 `sql/hybrid-search-schema-migration.sql` 脚本用于为**现有租户**手动添加全文检索支持。
+历史脚本 `sql/_archive/hybrid-search-schema-migration.sql` 已归档，**禁止执行**
+（无 schema 限定，单独执行会落到 `public`，与多租户 schema 隔离模型冲突）。
 
-本功能实现后，**新建租户**会自动执行类似的 SQL，无需手动运行迁移脚本。
+**新建租户**由 `TenantServiceImpl.createTenantSchema()` 自动建全文检索结构；
+**现有租户**由 `SchemaMigrationConfig` 的全文检索 runner 在启动时幂等补建。
+两种场景都无需手工执行 SQL。
 
 ## 注意事项
 
@@ -129,5 +132,7 @@ INFO  为租户 [test_fulltext] 创建独立 Schema 完成：tenant_test_fulltex
 ## 相关文件
 
 - 实现代码：`company-rag-tenant/src/main/java/com/company/rag/tenant/service/impl/TenantServiceImpl.java`
-- 迁移脚本：`sql/hybrid-search-schema-migration.sql`
+- 迁移脚本：无独立脚本。全文检索结构由 `TenantServiceImpl.createTenantSchema()` 第 4 步
+  幂等创建。历史脚本 [hybrid-search-schema-migration.sql](../../../sql/_archive/hybrid-search-schema-migration.sql)
+  已归档（无 schema 限定，误跑会落到 `public`），**禁止执行**。
 - 全文检索器：`company-rag-rag/src/main/java/com/company/rag/rag/retriever/impl/FullTextRetriever.java`

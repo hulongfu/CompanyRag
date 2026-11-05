@@ -16,6 +16,13 @@
 | `SchemaMigrationConfig`（8 个 `ApplicationRunner`） | 应用每次启动 | 存量环境幂等补建表/列/索引/RLS，属**兜底** |
 | 本目录 `V*.sql` | DBA 手工 | 兜底覆盖不到的部分：权限、属主相关 DDL、数据回填 |
 
+> **`sql/` 根目录只有 `init.sql`、`initdb/`、`migrations/`、`seed-it.sql` 是生效脚本。**
+> 历史上散落在 `sql/` 根下的 4 个脚本（`fix_set_tenant_id_function.sql`、
+> `migrate_vector_store_to_uuid.sql`、`session-history-tables.sql`、
+> `hybrid-search-schema-migration.sql`）已全部移入 `sql/_archive/`，**任何环境都不要执行**，
+> 原因见 `sql/_archive/README.md`。其中 `migrate_vector_store_to_uuid.sql` 含
+> `DROP TABLE vector_store CASCADE`，误跑会清空全部向量数据。
+
 > 为什么两条自动路径不够：production 以非表属主的 `company_rag_app` 连接，DDL 会因 `must be owner` 被降级为 warn 而不落地。所以**生产环境的 V4~V7 必须由 DBA 以 superuser 手动执行**。
 
 ## 脚本列表
@@ -81,9 +88,80 @@
 
 **结构单一来源是 `company-rag-common` 的 `WorkflowDdl`**，本文件与它逐字段一致；改结构必须两边同步，否则启动兜底与手工通道会产生漂移。
 
-## 执行顺序
+## 全新环境部署顺序（推荐路径）
 
-按版本号严格递增，且只在确认未执行过时执行：
+全新库必须严格按 1 → 2 → 3 走，**V1~V7 必须在应用首次启动之前跑完**（V3 例外，见第 2 步）。
+
+### 第 1 步：public 层初始化（自动）
+
+postgres 容器首启时自动执行，不需要手工介入：
+
+```
+docker-entrypoint-initdb.d/00-init.sh
+  └─ 渲染 ${RAG_DB_PASSWORD} → 执行 /opt/rag/init.sql
+```
+
+`sql/init.sql` 只建 **public 层**，产出：
+
+- 扩展：`vector`、`pg_trgm`
+- 系统表：`sys_tenant`、`sys_user`、`sys_user_tenant_rel`、`audit_log` + 索引 + `GRANT`
+- 函数：`set_tenant_id()`、`current_tenant_id()`
+- 种子：租户 `default`（**故意不预设 `schema_name`**）、`admin` / `admin123`
+- 角色：`company_rag_app`（口令由 `00-init.sh` 从环境变量渲染）
+
+> ⚠️ `sql/init.sql:83~263` 整段是 `/* 业务表模板开始 ... 结束 */` **注释块，不会执行**。
+> 租户业务表（`rag_document` / `doc_chunk` / `vector_store` / `rag_session` / `workflow_*`）
+> 及其 RLS 策略全部由第 3 步的应用代码落地，不要试图在 init.sql 里找它们。
+>
+> 手工部署时等价于：`psql -U postgres -d company_rag -f sql/init.sql`
+
+### 第 2 步：V1~V7（DBA 手工，superuser）
+
+必须用 **superuser**（`postgres`）连接，逐条执行，不要用通配符：
+
+```bash
+cd sql/migrations
+psql -h localhost -U postgres -d company_rag -f V1__fix_tenant_isolation_security.sql
+psql -h localhost -U postgres -d company_rag -f V2__fix_database_query_tool_cross_tenant_access.sql
+# V3 见下方说明，全新环境建议跳过
+psql -h localhost -U postgres -d company_rag -f V4__rag_etl_pipeline.sql
+psql -h localhost -U postgres -d company_rag -f V5__document_publish_approval.sql
+psql -h localhost -U postgres -d company_rag -f V6__document_approval_readability.sql
+psql -h localhost -U postgres -d company_rag -f V7__workflow_definition.sql
+```
+
+顺序不能调换，尤其注意：
+
+- **V2 必须在应用首次启动之前**。它的 DO 循环遍历 `tenant_%` schema，收回 `company_rag_app` 的
+  表级权限、只重授 `USAGE`。全新库此时还没有任何租户 schema，所以是 no-op；
+  一旦应用建完 schema 再跑 V2，会直接剥掉所有表权限（RLS 无法单独生效），全站 `permission denied`。
+- **V1 的占位口令** `company_rag_app_password_change_me` 必须改成与 `.env` 中
+  `POSTGRES_PASSWORD` 一致的值，否则应用连不上。
+- **V3 在全新环境建议跳过**。它创建的 `tenant_code='tenant_default'` 与 `sql/init.sql` 已建的
+  `tenant_code='default'` 是**两个不同租户**，且 V3 预设了 `schema_name`，会让
+  `tenantSchemaInitializer` 判定"已初始化"而跳过建表。详见下方「已知缺口」第 2 点。
+  V3 的 admin 账号与关联关系 `init.sql` 已建，跳过不影响登录。
+  V4~V7 不依赖 V3，可正常执行。
+
+### 第 3 步：启动应用（自动建租户 schema）
+
+应用启动后按顺序发生：
+
+1. `CompanyRagApplication#tenantSchemaInitializer` 遍历 `sys_tenant`，对 **`schema_name` 为空**的租户
+   调用 `TenantServiceImpl.createTenantSchema()`：建 schema → 业务表 → 索引 → RLS 策略 → `GRANT`
+   → 全文检索（`content_tsv` + GIN + 触发器 + trgm）→ 回写 `schema_name`。
+2. `SchemaMigrationConfig` 的 8 个 `ApplicationRunner` 幂等兜底，补建 V4~V7 覆盖的表/列/索引。
+
+验证：日志出现 `租户 [default] Schema 初始化成功`，且 `sys_tenant.schema_name` 已回写为 `tenant_default`。
+
+### 第 4 步：跳过 `sql/_archive/`
+
+`sql/_archive/` 下 4 个脚本全部废弃，新环境**不要执行**，说明见 `sql/_archive/README.md`。
+`sql/seed-it.sql` 只供 `scripts/run-it.sh --seed` 的 IT 回归使用，生产环境不执行。
+
+## 执行顺序（存量环境增量迁移）
+
+已部署环境新增迁移时，按版本号严格递增，且只在确认未执行过时执行：
 
 ```bash
 # 逐条执行，不要用通配符一次性跑完
@@ -127,6 +205,44 @@ WHERE n.nspname LIKE 'tenant_%'
   AND c.relname IN ('workflow_definition','workflow_instance','workflow_approval_task')
 ORDER BY 1, 2;
 ```
+
+## 已知缺口（全新环境会踩，尚未修复）
+
+以下三点在按上述顺序部署时已确认存在，暂未改动代码/脚本，部署时需人工留意：
+
+### 1. 没有任何脚本授予 `CREATE ON SCHEMA`
+
+`sql/init.sql` 只给了库级 `GRANT CREATE, CONNECT ON DATABASE company_rag TO company_rag_app`。
+应用自己 `CREATE SCHEMA` 的租户 schema 属主就是 `company_rag_app`，无影响；
+但 **V3 手工建的 `tenant_tenant_default` 属主是 `postgres`**，应用后续对该 schema 的
+`ALTER TABLE` 会被降级为 warn（`must be owner of table`），`SchemaMigrationConfig` 的 DDL 不落地。
+
+规避：V3 之后补一句属主转移
+
+```sql
+ALTER SCHEMA tenant_tenant_default OWNER TO company_rag_app;
+```
+
+### 2. V3 与 `sql/init.sql` 造出两个不同的默认租户
+
+| 来源 | `tenant_code` | 推导出的 schema |
+|------|--------------|----------------|
+| `sql/init.sql:277` | `default` | `tenant_default` |
+| `V3:28` | `tenant_default` | `tenant_tenant_default` |
+
+两者并存，admin 被关联两次，`AuthController` 取 `tenantIds.get(0)` 落到 `default`。
+同时 V3 的 `INSERT INTO sys_tenant` 显式写了 `schema_name='tenant_tenant_default'`，
+会让 `tenantSchemaInitializer` 判定"已初始化"而跳过建表，该租户 schema 下业务表全部缺失。
+
+规避：全新环境**不执行 V3 的第 2、3 节**（`init.sql` 已建 `default` 租户并完成 admin 关联），
+只执行 V3 的第 1 节创建 admin（`init.sql` 也已建，实际可整体跳过 V3）。
+
+### 3. `sys_user.tenant_id` 与 V3 的 INSERT 不兼容
+
+`sql/init.sql:45` 定义 `tenant_id BIGINT NOT NULL REFERENCES sys_tenant(id)`，
+而 `V3:13` 的 `INSERT INTO sys_user` 不含该列。当前不报错纯粹因为 `init.sql` 已先插入 `admin`，
+V3 的 `WHERE NOT EXISTS` 命中跳过 —— 靠巧合而非设计。若单独跑 V3（例如跳过 init.sql 的库），
+会直接 `null value in column "tenant_id" violates not-null constraint`。
 
 ## 新增迁移的规矩
 

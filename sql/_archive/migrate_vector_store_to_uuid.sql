@@ -1,6 +1,13 @@
 -- ================================================
+-- ⚠️ 已归档，禁止执行 —— 见 sql/_archive/README.md
+-- ================================================
 -- 修复 vector_store 表 ID 类型
 -- 将 id 从 BIGSERIAL 改为 UUID 类型
+--
+-- 归档原因（危险）：
+--   1. 第 10 行 DROP TABLE IF EXISTS vector_store CASCADE —— 执行即清空全部向量数据；
+--   2. 前提已不成立：sql/init.sql 建 vector_store 时 id 已是 UUID，
+--      TenantServiceImpl.createTenantSchema 建租户表同样是 UUID，无需迁移。
 -- ================================================
 
 -- 注意：执行此脚本前请备份数据！
