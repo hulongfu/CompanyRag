@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.stream.Collectors;
 
@@ -77,6 +78,18 @@ public class GlobalExceptionHandler {
     public R<Void> handleMissingRequestHeader(MissingRequestHeaderException e, HttpServletRequest request) {
         log.warn("缺少必需请求头：path={} | header={}", request.getRequestURI(), e.getHeaderName());
         return R.fail(400, "缺少必需请求头：" + e.getHeaderName());
+    }
+
+    /**
+     * 路径不存在（404）。
+     * 未匹配到任何 Controller 的请求会抛 NoResourceFoundException，
+     * 若不单独处理会被兜底分支转成 500，掩盖真实的“路径写错”。
+     */
+    @ExceptionHandler(NoResourceFoundException.class)
+    @ResponseStatus(HttpStatus.NOT_FOUND)
+    public R<Void> handleNoResourceFound(NoResourceFoundException e, HttpServletRequest request) {
+        log.warn("路径不存在：path={}", request.getRequestURI());
+        return R.fail(404, "请求的路径不存在：" + request.getRequestURI());
     }
 
     /**

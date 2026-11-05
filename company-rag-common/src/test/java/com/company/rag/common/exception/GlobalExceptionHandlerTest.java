@@ -3,9 +3,11 @@ package com.company.rag.common.exception;
 import com.company.rag.common.model.R;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.MethodParameter;
+import org.springframework.http.HttpMethod;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.util.ReflectionUtils;
 import org.springframework.web.bind.MissingRequestHeaderException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -39,6 +41,18 @@ class GlobalExceptionHandlerTest {
 
         assertThat(r.getCode()).isEqualTo(400);
         assertThat(r.getMsg()).contains("租户 ID 不能为空");
+    }
+
+    @Test
+    void unknownPathShouldReturn404Not500() {
+        // 未匹配到 Controller 的请求会抛 NoResourceFoundException，
+        // 若落到兜底分支会变成 500，掩盖“路径写错”这类客户端问题
+        MockHttpServletRequest unknown = new MockHttpServletRequest("GET", "/api/rag/sessions");
+        R<Void> r = handler.handleNoResourceFound(
+                new NoResourceFoundException(HttpMethod.GET, "api/rag/sessions"), unknown);
+
+        assertThat(r.getCode()).isEqualTo(404);
+        assertThat(r.getMsg()).contains("/api/rag/sessions");
     }
 
     @Test
