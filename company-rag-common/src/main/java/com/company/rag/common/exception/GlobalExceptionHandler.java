@@ -8,6 +8,7 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -64,6 +65,18 @@ public class GlobalExceptionHandler {
     public R<Void> handleIllegalArgumentException(IllegalArgumentException e, HttpServletRequest request) {
         log.warn("非法参数：path={} | msg={}", request.getRequestURI(), e.getMessage());
         return R.fail(400, e.getMessage());
+    }
+
+    /**
+     * 缺少必需请求头（400）。
+     * 缺 X-Tenant-Id 属客户端请求问题，不能落到兜底分支变成 500，
+     * 否则租户 fail-closed 在不同入口表现为 400/500 不一致。
+     */
+    @ExceptionHandler(MissingRequestHeaderException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public R<Void> handleMissingRequestHeader(MissingRequestHeaderException e, HttpServletRequest request) {
+        log.warn("缺少必需请求头：path={} | header={}", request.getRequestURI(), e.getHeaderName());
+        return R.fail(400, "缺少必需请求头：" + e.getHeaderName());
     }
 
     /**

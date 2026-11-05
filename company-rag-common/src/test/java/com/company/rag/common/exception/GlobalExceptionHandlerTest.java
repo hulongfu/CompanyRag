@@ -1,0 +1,56 @@
+package com.company.rag.common.exception;
+
+import com.company.rag.common.model.R;
+import org.junit.jupiter.api.Test;
+import org.springframework.core.MethodParameter;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.util.ReflectionUtils;
+import org.springframework.web.bind.MissingRequestHeaderException;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * 租户 fail-closed 契约的错误码归一化：缺必需请求头必须是 400，不能落到兜底分支变成 500。
+ */
+class GlobalExceptionHandlerTest {
+
+    private final GlobalExceptionHandler handler = new GlobalExceptionHandler();
+    private final MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/session/list");
+
+    private MissingRequestHeaderException missingTenantHeader() {
+        MethodParameter parameter = new MethodParameter(
+                ReflectionUtils.findMethod(SampleController.class, "list", Long.class), 0);
+        return new MissingRequestHeaderException("X-Tenant-Id", parameter);
+    }
+
+    @Test
+    void missingTenantHeaderShouldReturn400WithHeaderName() {
+        R<Void> r = handler.handleMissingRequestHeader(missingTenantHeader(), request);
+
+        assertThat(r.getCode()).isEqualTo(400);
+        assertThat(r.getMsg()).contains("X-Tenant-Id");
+    }
+
+    @Test
+    void illegalArgumentShouldStay400() {
+        // 与 requireTenantId() 抛出的分支保持同一错误码，避免不同入口 400/500 不一致
+        R<Void> r = handler.handleIllegalArgumentException(
+                new IllegalArgumentException("租户 ID 不能为空，请确认请求头 X-Tenant-Id 已设置"), request);
+
+        assertThat(r.getCode()).isEqualTo(400);
+        assertThat(r.getMsg()).contains("租户 ID 不能为空");
+    }
+
+    @Test
+    void unexpectedExceptionShouldStay500() {
+        // 边界：非请求参数类异常仍必须走兜底 500，不能被新分支吞掉
+        R<Void> r = handler.handleException(new IllegalStateException("boom"), request);
+
+        assertThat(r.getCode()).isEqualTo(500);
+    }
+
+    static class SampleController {
+        public void list(Long tenantId) {
+        }
+    }
+}
