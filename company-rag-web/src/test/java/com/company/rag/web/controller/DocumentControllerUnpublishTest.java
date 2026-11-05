@@ -21,7 +21,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
- * 下架端点单元测试：租户上下文透传、缺省租户兜底、Service 异常透传。
+ * 下架端点单元测试：租户上下文透传、租户缺失 fail-closed 拒绝、Service 异常透传。
  * 权限边界（hasRole('ADMIN')）由 @PreAuthorize 声明式保证，不在直调单测覆盖范围内。
  */
 @ExtendWith(MockitoExtension.class)
@@ -51,16 +51,17 @@ class DocumentControllerUnpublishTest {
     }
 
     @Test
-    void unpublishShouldFallbackToDefaultTenantWhenContextMissing() {
-        // 与既有 delete 端点同款兜底约定（开发环境无拦截器上下文）
-        R<Void> r = controller.unpublish(100L, "误上架");
-
-        assertThat(r.getCode()).isEqualTo(200);
-        verify(documentParseService).unpublishDocument(100L, 1L, "误上架");
+    void unpublishShouldRejectWhenTenantContextMissing() {
+        // fail-closed：租户上下文缺失不得回落到 1 号租户，否则漏传 X-Tenant-Id 会静默下架他人文档
+        assertThatThrownBy(() -> controller.unpublish(100L, "误上架"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("租户 ID 不能为空");
+        verify(documentParseService, never()).unpublishDocument(anyLong(), anyLong(), anyString());
     }
 
     @Test
     void unpublishShouldPropagateServiceBizException() {
+        TenantContext.setTenantId(7L);
         doThrow(new BizException(400, "下架理由不能为空"))
                 .when(documentParseService).unpublishDocument(anyLong(), anyLong(), anyString());
 
@@ -72,6 +73,7 @@ class DocumentControllerUnpublishTest {
     @Test
     void unpublishShouldNotTouchDeletePath() {
         // 下架与删除是两条独立链路：下架绝不允许顺带删除文档记录
+        TenantContext.setTenantId(7L);
         controller.unpublish(100L, "临时撤下");
 
         verify(documentParseService, never()).deleteDocument(anyLong(), anyLong());
