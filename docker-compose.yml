@@ -110,6 +110,8 @@ services:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
       - ./prometheus-rules.yml:/etc/prometheus/rules.yml
       - promdata:/prometheus
+    # 与 app 保持一致：Docker Desktop 重启后自动拉起
+    restart: unless-stopped
 
   alertmanager:
     image: prom/alertmanager:v0.27.0
@@ -131,6 +133,8 @@ services:
     entrypoint: ["/bin/sh", "/usr/local/bin/render-and-start.sh"]
     depends_on:
       - prometheus
+    # 与 app 保持一致：Docker Desktop 重启后自动拉起
+    restart: unless-stopped
 
   grafana:
     image: grafana/grafana:11.1.0
