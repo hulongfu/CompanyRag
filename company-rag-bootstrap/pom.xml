@@ -33,15 +33,8 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
-        <!-- Flyway 数据库迁移工具 -->
-        <dependency>
-            <groupId>org.flywaydb</groupId>
-            <artifactId>flyway-core</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.flywaydb</groupId>
-            <artifactId>flyway-database-postgresql</artifactId>
-        </dependency>
+        <!-- 表结构变更不使用 Flyway：生效路径为 SchemaMigrationConfig（启动兜底）+ sql/migrations（DBA 手工）。
+             此前虽引入 flyway-core 但启动类 exclude 了 FlywayAutoConfiguration，依赖从未被消费，故移除。 -->
         <!-- dotenv-java: 加载 .env 文件到系统环境变量 -->
         <dependency>
             <groupId>io.github.cdimascio</groupId>

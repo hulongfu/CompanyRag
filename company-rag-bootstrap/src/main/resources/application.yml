@@ -77,29 +77,10 @@ spring:
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
       database: 0
-  # Flyway 数据库迁移配置
-  flyway:
-    # 启用开关（自动配置在当前启动类中被 exclude 排除，故实际不执行；启用时需移除该排除）
-    enabled: true
-    # 迁移脚本位置
-    locations: classpath:db/migration
-    # 编码
-    encoding: UTF-8
-    # 是否允许无序迁移（开发环境允许，生产环境建议禁止）
-    out-of-order: false
-    # 迁移脚本前缀
-    prefix: V
-    # 迁移脚本后缀
-    suffix: .sql
-    # 迁移脚本分隔符
-    separator: ;
-    # 校验迁移脚本
-    validate-on-migrate: true
-    # 清洁模式（生产环境应禁用）
-    clean-disabled: true
-    # 基础线版本（如果已有数据库）
-    baseline-on-migrate: true
-    baseline-version: 0
+  # 说明：本项目不使用 Flyway 管理表结构，故此处不存在 spring.flyway.* 配置。
+  # 结构变更只有两条生效路径（详见 sql/migrations/README.md）：
+  #   1. 启动兜底：SchemaMigrationConfig（幂等，遍历 tenant_% schema 补建/回填）
+  #   2. DBA 手工：sql/migrations/V*.sql（新库初始化走 sql/init.sql）
 
 # JWT 配置
 jwt:
@@ -197,8 +178,6 @@ mybatis-plus:
       logic-delete-field: deleted
       logic-delete-value: 1
       logic-not-delete-value: 0
-  # 与 Flyway 集成：Flyway 先执行迁移，MyBatis-Plus 后初始化
-  dependency: org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration
 
 # Resilience4j
 resilience4j:

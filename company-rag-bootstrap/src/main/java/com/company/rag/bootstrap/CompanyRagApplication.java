@@ -23,12 +23,14 @@ import java.util.List;
  * <p>
  * 排除 ContextFunctionCatalogAutoConfiguration 以解决 Spring Cloud Function
  * 与 Spring Boot 3.4.4 的兼容性问题
+ * <p>
+ * 表结构变更不经 Flyway：由 SchemaMigrationConfig（启动兜底）与 sql/migrations（DBA 手工）承担，
+ * 故 flyway 依赖已移除，此处也不再需要 exclude FlywayAutoConfiguration。
  */
 @Slf4j
 @SpringBootApplication(exclude = {
         ContextFunctionCatalogAutoConfiguration.class,
-        org.springframework.boot.autoconfigure.security.servlet.SecurityAutoConfiguration.class,
-        org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration.class
+        org.springframework.boot.autoconfigure.security.servlet.SecurityAutoConfiguration.class
 })
 @ComponentScan(basePackages = "com.company.rag")
 @MapperScan({"com.company.rag.tenant.mapper", "com.company.rag.document.mapper", "com.company.rag.rag.mapper", "com.company.rag.rag.eval.answer", "com.company.rag.agent.approve", "com.company.rag.workflow.domain.repository"})

@@ -15,7 +15,7 @@ import java.util.List;
  * 数据库 Schema 迁移配置
  * 
  * 用于在应用启动时自动执行必要的表结构变更（如添加新列）
- * 解决 Flyway 被 exclude 后无法执行迁移脚本的问题
+ * 本项目未启用 Flyway，本类是存量环境表结构变更的启动兜底通道
  */
 @Slf4j
 @Configuration

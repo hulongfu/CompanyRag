@@ -482,7 +482,7 @@ java -jar company-rag-bootstrap/target/company-rag-bootstrap-1.0.0-SNAPSHOT.jar
 
 #### 5.0 首次部署说明
 
-> ⚠️ **`db/migration/V*.sql` 全部不会被执行**。`application.yml` 里的 `spring.flyway.enabled: true` 也不代表 Flyway 在跑——`CompanyRagApplication` 显式 `exclude = {FlywayAutoConfiguration.class}`，自动配置被排除后该键无效。这些 V0~V4 脚本**仅作存档/DBA 手动通道**，`flyway_schema_history` 在存量环境可能根本不存在，不能用它判断初始化是否完成。
+> ⚠️ **`company-rag-bootstrap/src/main/resources/db/migration/V*.sql` 全部不会被执行**。本项目**已彻底移除 Flyway**：`flyway-core` / `flyway-database-postgresql` 依赖、`spring.flyway.*` 配置、启动类的 `exclude = FlywayAutoConfiguration.class` 三者一并清理，`application.yml` 里也不再有任何 flyway 键。这些 V0~V4 脚本**仅作历史存档**，`flyway_schema_history` 在存量环境根本不存在（Flyway 从未执行过），不能用它判断初始化是否完成。
 
 **真实的初始化分两条路径：**
 
@@ -514,24 +514,24 @@ psql -U postgres -d company_rag -c "SELECT id, tenant_code, schema_name FROM sys
 - ⚠️ 首次登录后请立即修改 admin 密码
 - 📋 默认租户供 admin 首次登录使用，后续可通过租户管理创建其他租户
 - 🔒 admin 账号是平台级超级管理员，关联所有创建的租户
-- 🚫 不要指望改 `application.yml` 里的 `flyway.*` 来触发迁移：Flyway 自动配置已被 exclude，这些键当前无任何效果
+- 🚫 不要指望通过 `application.yml` 触发任何自动迁移：Flyway 依赖与配置已移除，结构变更只有 `SchemaMigrationConfig`（启动兜底）与 `sql/migrations/V*.sql`（DBA 手工）两条路径
 
 ---
 
-#### 5.0.1 手动执行 V4 迁移（RAG 文档 ETL 健壮性改造）
+#### 5.0.1 手动执行迁移脚本（`sql/migrations/V*.sql`）
 
-> **注意：V4 之后的迁移 Flyway 已被禁用，需手动执行。** V1/V2/V3 由 Flyway 自动执行；**V4 不在 Flyway 管理范围内**，首次启动前或数据模型升级时需手动执行。
+> **所有 V1~V7 迁移都需要人工执行**，没有任何机制会自动跑它们。清单、执行顺序、前置条件与回滚见 `sql/migrations/README.md`。
 
-**为何不使用 Flyway 管理 V4 之后的迁移？**
+**为何本项目不使用 Flyway？**
 
-Flyway 是成熟可靠的数据库迁移工具，以上禁用属于**针对本项目多租户架构的工程取舍**，主要原因如下：
+Flyway 是成熟可靠的数据库迁移工具，本项目弃用属于**针对多租户架构的工程取舍**，主要原因如下：
 
 1. **多租户场景 Flyway 覆盖不到**：每个租户一个 schema（`tenant_*`），迁移须用 `DO $$ ... plpgsql` 循环动态 `EXECUTE format(...)` 遍历所有 schema。Flyway 的迁移模型是"对整个数据库跑一次固定脚本"，对"动态遍历 N 个 schema"这类操作是弱项——它只记录一次成功，无法细粒度感知每个 schema 的执行状态。
 2. **幂等 vs 版本绑定冲突**：本项目迁移脚本（如 V4）用 `CREATE TABLE IF NOT EXISTS / DROP IF EXISTS / ADD COLUMN IF NOT EXISTS` 实现幂等、可重复执行；而 Flyway 的版本机制是"已记录即跳过、改动须新增版本"，与"脚本可安全重跑"的思路不匹配。
 3. **运维侧可控性**：手动执行便于 DBA 在 psql/DBeaver 中先备份、再审查、再执行，尤其对 V4 这类含存量去重/回填（有破坏性操作）的脚本，可显著降低误操作风险。
-4. **兼容性排除**：启动类在 `CompanyRagApplication` 中通过 `@SpringBootApplication(exclude = FlywayAutoConfiguration.class)` 主动排除（详见 `application.yml` 注），规避了 Spring Cloud Function 与 Spring Boot 3.4.4 集成时的兼容性问题。
+4. **历史包袱**：存档目录 `db/migration/` 与 `sql/migrations/` 曾同时存在**同版本号不同内容**的 V4 脚本，一旦启用 Flyway 会立刻报 `more than one migration with version 4`；而 `flyway_schema_history` 从未生成，说明该通道在本项目从未真正生效。
 
-> 若日后需要纳管迁移，恢复方式：从 `CompanyRagApplication` 的 exclude 中移除 `FlywayAutoConfiguration.class`，并确保迁移版本序号连续。
+> 若日后确实需要纳管迁移，前置条件是：先清理 `db/migration/` 存档目录消除版本冲突，再以 superuser 建立 `flyway_schema_history` 基线，并确认租户 schema 的动态遍历逻辑仍留在 `SchemaMigrationConfig` 而非交给 Flyway。
 
 **V4 脚本作用**（作用于每个租户 schema，脚本内已做幂等，可重复执行）：
 - 1️⃣ 新建 `document_pipeline_state` 任务状态表（支撑异步分步 ETL 管线）+ RLS 策略
@@ -579,7 +579,7 @@ docker exec docker-pgvector-1 psql -U postgres -d company_rag -c \
 
 #### 5.0.2 手动执行 V5 / V6 迁移（文档发布审批接入工作流）
 
-> 与 V4 相同，V5/V6 之后 Flyway 均已禁用，需手动执行（或用数据库迁移 runner）。
+> 与 V4 相同，V5/V6/V7 也需人工执行（或纳入 `SchemaMigrationConfig` 兜底），详见 `sql/migrations/README.md`。
 
 - **V5 `document_publish_approval.sql`**：为每个租户 schema 的 `rag_document` 增加 `publish_status` 列（六态：NONE / PENDING_APPROVAL / PUBLISHING / PUBLISHED / REJECTED / EXPIRED，默认 NONE），承载文档发布审批状态机；与既有 `status`（ETL 进度）语义解耦，用 `ADD COLUMN IF NOT EXISTS` 保持幂等。
 - **V6 `document_approval_readability.sql`**：为每个租户 schema 兜底创建工作流两表 `workflow_instance` / `workflow_approval_task`（含 checkpoint 相关表），为审批单补 `decision_reason` / `document_id` 列，创建「同一文档只允许一张待审批单」的部分唯一索引，配置 RLS 与授权，并把「已向量化但仍 NONE」的历史数据回填为 PUBLISHED。
@@ -644,6 +644,11 @@ X-Tenant-Id: 1
 **说明：**
 - `Authorization`：JWT Token，前端从 `localStorage` 自动读取并添加
 - `X-Tenant-Id`：当前租户 ID，后端会验证是否在 Token 的 `tenantIds` 列表中
+- ⚠️ **租户头缺失一律 fail-closed，不会回落成默认租户**：
+  - 业务接口（`/api/document/**`、`/api/rag/**`、`/api/eval/**` 等）拿不到租户上下文时返回 **400**（`租户 ID 不能为空，请确认请求头 X-Tenant-Id 已设置`）
+  - MCP 通道（`/mcp/**`）缺头返回 **400**，头里的租户不属于该用户返回 **403**
+  - 平台级接口（`/api/tenant/list`、`/api/user/list`、`/api/admin/audit-logs` 等）不需要该头
+  - 传入的租户**不在** Token 的 `tenantIds` 内时，请求按**未认证**处理（避免越权），需要重新登录或切换租户
 
 #### 5.4 租户切换
 
@@ -1557,80 +1562,48 @@ company-rag/
 
 ### 数据库初始化
 
-**重要说明**：Flyway 数据库版本管理工具**已启用**，应用启动时会自动执行迁移脚本。
+**重要说明**：本项目**不使用 Flyway**。依赖（`flyway-core` / `flyway-database-postgresql`）与 `spring.flyway.*` 配置均已移除，结构变更只有两条生效路径：
 
-#### 首次部署（推荐）
+1. **启动兜底**：`SchemaMigrationConfig`（`company-rag-bootstrap`）在每次启动时幂等遍历 `tenant_%` schema 补列/补表/补索引/补 RLS，覆盖存量环境的绝大多数漂移。
+2. **DBA 手工通道**：`sql/migrations/V*.sql`，按 `sql/migrations/README.md` 的顺序与前置条件人工执行。
 
-**首次启动应用时，Flyway 会自动执行以下迁移脚本：**
+#### 首次部署
 
-1. `V1__fix_tenant_isolation_security.sql` - 多租户隔离安全修复
-2. `V2__fix_database_query_tool_cross_tenant_access.sql` - DatabaseQueryTool 跨租户访问修复
-3. `V3__init_platform_admin.sql` - 系统初始化（创建 admin 账号和默认租户）
-
-**无需手动执行 SQL 脚本！** 应用启动后会自动完成初始化。
+1. 用 `sql/init.sql` 建库建表（docker compose 的 postgres 首次启动会自动执行；K8s 用 `k8s/initdb-configmap.yaml`）。
+2. 按 `sql/migrations/README.md` 顺序以 superuser 执行 `V1` ~ `V7`。其中 V3 创建平台级管理员与默认租户：
+   - 平台级超级管理员账号：`admin`（密码：`admin123`，**首次登录后立即修改**）
+   - 默认租户：`tenant_default`，关联关系写入 `sys_user_tenant_rel`，schema 为 `tenant_tenant_default`
+3. 启动应用，观察 `SchemaMigrationConfig` 日志确认兜底 DDL 已执行。
 
 **验证初始化完成：**
 ```bash
-# 检查 Flyway 迁移历史
-psql -h localhost -U postgres -d company_rag -c "SELECT version, description, state FROM flyway_schema_history ORDER BY installed_rank;"
-
 # 验证 admin 账号创建成功
 psql -h localhost -U postgres -d company_rag -c "SELECT username, role FROM sys_user WHERE username='admin';"
 
 # 验证默认租户创建成功
 psql -h localhost -U postgres -d company_rag -c "SELECT tenant_code, tenant_name FROM sys_tenant WHERE tenant_code='tenant_default';"
+
+# 验证租户 schema 与向量表就位
+psql -h localhost -U postgres -d company_rag -c "\dt tenant_tenant_default.*"
 ```
 
-**初始化脚本会创建：**
-- ✅ 平台级超级管理员账号：`admin`（密码：`admin123`）
-- ✅ 默认租户：`tenant_default`（租户名称：默认租户）
-- ✅ admin 与默认租户的关联关系（`sys_user_tenant_rel`）
-- ✅ 默认租户的 schema：`tenant_tenant_default`
-- ✅ 5 个业务表：`vector_store`、`doc_chunk`、`rag_document`、`rag_session`、`rag_session_meta`
-- ✅ 索引（包括 HNSW 向量索引）
-- ✅ RLS（行级安全）策略
-- ✅ 数据库用户 `company_rag_app` 权限
-
-**重要提示：**
-- ⚠️ 首次登录后请立即修改 admin 密码
-- 📋 默认租户供 admin 首次登录使用
-- 🔒 admin 账号是平台级超级管理员，创建新租户时会自动关联
-- 🔄 Flyway 配置见 `application.yml` 中的 `flyway.*` 配置项
+> ⚠️ 库里**不存在** `flyway_schema_history` 表（Flyway 从未执行过），不能用它判断初始化是否完成，请用上表的业务对象直接验证。
 
 #### 已部署系统升级
 
-**如果系统已有数据库，Flyway 会自动检测并执行基线标记（baseline-on-migrate），不会重新执行已存在的脚本。**
+新增结构变更的正确做法：
 
-**新增迁移脚本步骤：**
-1. 在 `company-rag-bootstrap/src/main/resources/db/migration/` 目录创建新文件
-2. 命名格式：`V<版本>__<描述>.sql`（版本号严格递增：V4 → V5 → V6）
-3. 脚本必须幂等（使用 `IF EXISTS`、`IF NOT EXISTS`）
-4. 重启应用，Flyway 会自动执行新脚本
+1. 在 `sql/migrations/` 下新增 `V<版本>__<描述>.sql`，版本号严格递增，脚本必须幂等（`IF EXISTS` / `IF NOT EXISTS`）。
+2. 在 `sql/migrations/README.md` 的清单里登记版本、日期、作用 schema 与是否幂等。
+3. 由 DBA 以 superuser 手工执行；若属于"存量环境通用兜底"，同时补进 `SchemaMigrationConfig`。
 
-**示例：**
-```sql
--- V4__add_user_avatar_column.sql
-ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(512);
-```
+> `company-rag-bootstrap/src/main/resources/db/migration/` 下的 V0~V4 是历史存档，**不会被任何机制执行**，仅作 SQL 参考，已计划删除。
 
 #### 方式二：使用 DBeaver 等 GUI 工具
 
-打开 DBeaver → 连接数据库 → 右键 SQL 文件 → 执行脚本（仅用于手动测试，生产环境建议使用 Flyway 自动管理）
+打开 DBeaver → 连接数据库 → 右键 SQL 文件 → 执行脚本。生产环境请走受控的 DBA 流程，不要手工改结构后不留脚本。
 
-**Flyway 配置详情：**
-
-```yaml
-flyway:
-  enabled: true                    # 已启用
-  locations: classpath:db/migration
-  baseline-on-migrate: true        # 已有数据库自动基线标记
-  baseline-version: 0
-  validate-on-migrate: true        # 校验迁移脚本
-  clean-disabled: true             # 禁用 clean 操作（生产安全）
-  migrate-at-startup: true         # 启动时自动执行迁移
-```
-
-详见：`company-rag-bootstrap/src/main/resources/db/migration/README.md`
+详见：`sql/migrations/README.md`
 
 ### 表结构概览
 
