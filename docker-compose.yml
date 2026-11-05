@@ -11,10 +11,14 @@ services:
     environment:
       POSTGRES_DB: company_rag
       # 超管语义（设计 §1.3）：仅 postgres 容器初始化消费，应用不读
+      # 用 :- 而非 :? —— Compose 对 profiles 未启用的服务同样做变量插值，
+      # 写 :? 会让「只起 app、不起内置库」的默认路径直接无法 up（app 复用 dify 的库，
+      # 本机根本没有这两个变量）。缺值时 postgres 官方镜像会因空密码自行拒绝初始化，
+      # 属 fail-fast；真正的部署必填校验由 scripts/preflight.sh 承担。
       POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is required}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:-}
       # 应用用户口令中转名（脱离 POSTGRES_* 命名空间，供 00-init.sh 读取；取值链见设计 §4.6）
-      RAG_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      RAG_DB_PASSWORD: ${POSTGRES_PASSWORD:-}
     ports:
       - "5432:5432"
     volumes:
