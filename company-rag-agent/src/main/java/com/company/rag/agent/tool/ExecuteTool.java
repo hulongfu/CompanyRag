@@ -9,6 +9,7 @@ import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import jakarta.annotation.PostConstruct;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -59,7 +60,12 @@ public class ExecuteTool implements AgentTool {
     /** 强杀进程后等待读线程退出的上限（毫秒）。 */
     private static final long DRAIN_JOIN_AFTER_KILL_MS = 1000;
 
-    @Value("${agent.python-exec-path:D:/uv_project/mcp-server-docker/.venv/Scripts/python.exe}")
+    /**
+     * Python 解释器路径。未配置即为空：此时 Python 技能执行整体禁用（fail-closed），
+     * 不再回落到任何开发机默认路径 —— 那会让生产镜像在解释器缺失/错位时静默执行错误的解释器。
+     * 本地开发需显式注入 PYTHON_EXEC_PATH。
+     */
+    @Value("${agent.python-exec-path:#{null}}")
     private String pythonExecPath;
 
     // 技能根目录。由 app.skill-base 配置（yml 默认 ${AGENT_SKILL_BASE:./agent_skills}），
@@ -77,6 +83,18 @@ public class ExecuteTool implements AgentTool {
 
     @Autowired
     private AuditLogService auditLogService;
+
+    /**
+     * 启动期显式暴露配置缺失：Python 执行被禁用而非静默失败，但不阻断启动
+     * （测试上下文与临时实例不应因缺少解释器而起不来）。
+     */
+    @PostConstruct
+    void warnIfPythonExecutionDisabled() {
+        if (pythonExecPath == null || pythonExecPath.isBlank()) {
+            log.error("未配置 agent.python-exec-path，Python 技能执行已禁用；"
+                    + "只读诊断命令（ls/dir/pwd/type/cat/echo）仍可用。需要启用时请注入 PYTHON_EXEC_PATH。");
+        }
+    }
 
     @Override
     public String getName() {
@@ -164,6 +182,16 @@ public class ExecuteTool implements AgentTool {
             return "错误：" + rejectedReason;
         }
 
+        // Python 未配置时拒绝 Python 命令（工具级 fail-closed，不影响只读诊断命令）。
+        // 必须排在 rejectUnsafePath 之后：那条链路内部已调用 classify，判空 fix 是前置条件。
+        // 已知边界：形如 "env python x.py" 的首 token 不是 python，会绕过本预检，
+        // 但最终仍在 rejectUnsafePath 的 UNKNOWN 分支被拒，fail-closed 语义不变，仅文案不指向配置缺失。
+        if ((pythonExecPath == null || pythonExecPath.isBlank()) && looksLikePythonCommand(command)) {
+            log.warn("未配置 agent.python-exec-path，拒绝执行 Python 命令：{}", command);
+            recordExecuteAudit(command, "拒绝：Python 执行未启用");
+            return "错误：Python 技能执行未启用（未配置 agent.python-exec-path）";
+        }
+
         // 路径归一化：将所有 python 命令替换为配置的 python 路径
         String normalizedCommand = normalizePythonPath(command);
         String[] tokens = parseCommand(normalizedCommand);
@@ -211,6 +239,21 @@ public class ExecuteTool implements AgentTool {
         } catch (Exception e) {
             log.warn("命令审计记录失败，不影响命令执行：{}", command, e);
         }
+    }
+
+    /**
+     * 命令首 token 是否形如 Python 解释器。判定只看 token 本身，<strong>不依赖 pythonExecPath</strong>，
+     * 否则在未配置（本方法正是要处理该场景）时会自我短路。
+     */
+    private boolean looksLikePythonCommand(String command) {
+        String[] tokens = parseCommand(command);
+        if (tokens.length == 0) {
+            return false;
+        }
+        String first = unquote(tokens[0]).toLowerCase();
+        return first.equals("python") || first.equals("python3")
+                || first.contains("python.exe") || first.contains("pythonw.exe")
+                || first.matches(".*[/\\\\]python3?[w]?$");
     }
 
     /**
@@ -733,7 +776,9 @@ public class ExecuteTool implements AgentTool {
         if (lower.matches(".*[/\\\\]python3?[w]?$")) {
             return true;
         }
-        return lower.equals(pythonExecPath.toLowerCase());
+        // 判空是承重逻辑：所有命令的首 token 都会经 classify 走到这里，
+        // 未配置解释器时缺判空会让 ls/pwd 这类诊断命令一起 NPE。
+        return pythonExecPath != null && lower.equals(pythonExecPath.toLowerCase());
     }
 
     /**
@@ -743,6 +788,11 @@ public class ExecuteTool implements AgentTool {
      */
     String normalizePythonPath(String command) {
         if (command == null || command.isEmpty()) {
+            return command;
+        }
+        // 未配置解释器时不做归一化：否则会把命令拼成字面量 "null x.py"，
+        // 让真实原因（配置缺失）被扭曲成"命令找不到"。
+        if (pythonExecPath == null || pythonExecPath.isBlank()) {
             return command;
         }
         String normalized = command;

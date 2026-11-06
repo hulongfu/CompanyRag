@@ -405,6 +405,75 @@ class ExecuteToolTest {
         return (String) ReflectionTestUtils.invokeMethod(executeTool, "runWithTimeout", pb, String.join(" ", cmd));
     }
 
+    // ---------- Python 解释器未配置时的 fail-closed ----------
+
+    /**
+     * 未配置 agent.python-exec-path 时，Python 命令必须被明确拒绝而不是抛 NPE 或拼成
+     * "null scripts/x.py" 去执行。工具级 fail-closed：只禁用 Python，不影响启动与其他命令。
+     */
+    @Test
+    void pythonExecPathBlank_rejectsPythonCommand() throws IOException {
+        Path root = Files.createTempDirectory("skill-root");
+        // 技能根配好、脚本真实存在，确保拦住它的只能是"解释器未配置"这一条
+        newSkillScript(root, "calculator", "calculator.py");
+        ExecuteTool tool = skillTool(root);
+        ReflectionTestUtils.setField(tool, "pythonExecPath", null);
+        ReflectionTestUtils.setField(tool, "defaultWorkDir", root.resolve("calculator").toString());
+        try {
+        String result = assertDoesNotThrow(() -> tool.executeCommand("python scripts/calculator.py 50 + 50"));
+
+        assertTrue(result.contains("未启用"), "应给出配置缺失提示，实际：" + result);
+        assertFalse(result.contains("Traceback"), "不应走到子进程：" + result);
+        assertFalse(result.contains("null "), "不应把 null 拼进命令：" + result);
+        } finally {
+            deleteRecursively(root.toFile());
+        }
+    }
+
+    /**
+     * 只读诊断命令与 Python 无关，绝不能因为 Python 未配置就整体不可用。
+     * 这条同时锁死 isPythonExecutable 的判空：ls 会经 rejectUnsafePath → classify →
+     * isPythonExecutable 走到与 pythonExecPath 比较的那一行，缺判空即 NPE。
+     */
+    @Test
+    void pythonExecPathBlank_stillAllowsDiagnosticCommand() throws IOException {
+        ExecuteTool tool = new ExecuteTool();
+        ReflectionTestUtils.setField(tool, "pythonExecPath", null);
+        ReflectionTestUtils.setField(tool, "defaultWorkDir", tempCwd().getAbsolutePath());
+
+        String result = assertDoesNotThrow(() -> tool.executeCommand("ls"));
+
+        assertNotNull(result);
+        assertFalse(result.contains("未启用"), "ls 与 Python 无关，不该被配置缺失拦住：" + result);
+    }
+
+    /** 空串与 null 同等对待（yml 写成 ${PYTHON_EXEC_PATH:} 时注入的就是空串）。 */
+    @Test
+    void pythonExecPathEmpty_rejectsPythonCommand() throws IOException {
+        Path root = Files.createTempDirectory("skill-root");
+        newSkillScript(root, "calculator", "calculator.py");
+        ExecuteTool tool = skillTool(root);
+        ReflectionTestUtils.setField(tool, "pythonExecPath", "   ");
+        ReflectionTestUtils.setField(tool, "defaultWorkDir", root.resolve("calculator").toString());
+        try {
+            String result = assertDoesNotThrow(() -> tool.executeCommand("python3 scripts/calculator.py"));
+
+            assertTrue(result.contains("未启用"), "实际：" + result);
+        } finally {
+            deleteRecursively(root.toFile());
+        }
+    }
+
+    /** 归一化不得把未配置的解释器拼成字面量 "null ..."，否则报错原因会被扭曲成"命令找不到"。 */
+    @Test
+    void normalizePythonPath_whenPathNull_doesNotPrefixLiteralNull() {
+        ExecuteTool tool = new ExecuteTool();
+        ReflectionTestUtils.setField(tool, "pythonExecPath", null);
+
+        assertEquals("python scripts/calculator.py 50 + 50",
+                tool.normalizePythonPath("python scripts/calculator.py 50 + 50"));
+    }
+
     private static String head(String s) {
         if (s == null) {
             return "null";

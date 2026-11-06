@@ -235,10 +235,12 @@ management:
 agent:
   # ReAct 循环最大图步数（一个「模型→工具」回合约 2 步；框架默认不限步数，必须显式收紧）
   max-steps: ${AGENT_MAX_STEPS:15}
-  # Python 可执行文件路径（支持多环境配置）
-  # 开发环境：D:/uv_project/mcp-server-docker/.venv/Scripts/python.exe
-  # 生产环境：/usr/bin/python3 或 /opt/venv/bin/python
-  python-exec-path: ${PYTHON_EXEC_PATH:D:/uv_project/mcp-server-docker/.venv/Scripts/python.exe}
+  # Python 可执行文件路径（支持多环境配置）。
+  # 刻意不给默认值：未注入 PYTHON_EXEC_PATH 时 ExecuteTool 会禁用 Python 技能执行（fail-closed），
+  # 避免生产镜像静默回落到某台开发机上的绝对路径。
+  # 开发环境示例：PYTHON_EXEC_PATH=D:/programFile/Python/python.exe
+  # 生产环境示例：/usr/bin/python3 或 /opt/venv/bin/python
+  python-exec-path: ${PYTHON_EXEC_PATH:}
 
   # nl2sql 表/列名自校验配置
   nl2sql:
