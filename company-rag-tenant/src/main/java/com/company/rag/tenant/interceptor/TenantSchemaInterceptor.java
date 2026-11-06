@@ -12,6 +12,7 @@ import org.apache.ibatis.session.RowBounds;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Set;
 
 /**
  * MyBatis-Plus 内拦截器 - 在每条 SQL 执行前设置租户上下文。
@@ -53,23 +54,43 @@ import java.sql.Statement;
 @Slf4j
 public class TenantSchemaInterceptor implements InnerInterceptor {
 
+    /**
+     * 系统模式 Mapper 白名单：只有这几个 Mapper 允许在<strong>租户上下文缺失</strong>时走 {@code public} schema。
+     * <p>
+     * 删掉任一项都会打死对应链路，三者都真实依赖"无上下文"运行：
+     * <ul>
+     *   <li>{@code UserMapper} / {@code TenantMapper} / {@code UserTenantRelMapper}：登录与 JWT 解析阶段
+     *       还没有租户上下文（{@code JwtAuthenticationFilter} 需要用 sys_tenant 反查 schema 才能建立上下文）</li>
+     *   <li>{@code AuditLogMapper}：审计由后台线程异步写入（{@code AuditLogAsyncWriter}），该线程不继承请求线程的上下文</li>
+     * </ul>
+     * 匹配方式：取 {@code MappedStatement#getId()} 最后一个 {@code '.'} 之前的部分。这等于 Mapper 接口 FQN
+     * <strong>仅在 namespace 就是接口 FQN 时成立</strong>；若将来有人把 XML namespace 写成别的名字，
+     * 失配方向是白名单不命中 → 抛异常（fail-closed 侧），不会误放行。
+     */
+    private static final Set<String> SYSTEM_MODE_MAPPERS = Set.of(
+            "com.company.rag.tenant.mapper.UserMapper",
+            "com.company.rag.tenant.mapper.TenantMapper",
+            "com.company.rag.tenant.mapper.UserTenantRelMapper",
+            "com.company.rag.tenant.mapper.AuditLogMapper");
+
     @Override
     public void beforeQuery(Executor executor, MappedStatement ms, Object parameter,
                             RowBounds rowBounds, ResultHandler resultHandler, BoundSql boundSql) {
-        applyTenantContext(executor);
+        applyTenantContext(executor, ms);
     }
 
     @Override
     public void beforeUpdate(Executor executor, MappedStatement ms, Object parameter) {
-        applyTenantContext(executor);
+        applyTenantContext(executor, ms);
     }
 
     /**
      * 在执行连接上设置租户上下文。
      *
      * @param executor MyBatis 执行器
+     * @param ms       当前语句，用于在租户上下文缺失时判定是否为系统模式 Mapper
      */
-    private void applyTenantContext(Executor executor) {
+    private void applyTenantContext(Executor executor, MappedStatement ms) {
         String schema = TenantContext.getSchema();
         Long tenantId = TenantContext.getTenantId();
         
@@ -98,17 +119,34 @@ public class TenantSchemaInterceptor implements InnerInterceptor {
                 stmt.execute("SET app.tenant_id = " + tenantId);
                 log.trace("设置租户上下文：schema={}, tenantId={}", schema, tenantId);
                 
-            } else {
-                // 场景 2：租户上下文未设置（如登录认证）→ 设置 search_path TO public
-                // 这样只能访问 public schema 下的系统表（如 sys_user），无法访问租户专属表
-                // 这是安全的 fail-closed 设计
+            } else if (isSystemModeMapper(ms)) {
+                // 场景 2：租户上下文未设置，且是系统模式 Mapper（登录认证、后台审计写入等）
+                // → 只放开 public schema，无法访问任何租户专属表。
+                // app.tenant_id = 0 的既有约束：public.audit_log 只有 GRANT（sql/init.sql），
+                // 全仓没有为 public 表建 CREATE POLICY，因此不会被 RLS 按 tenant_id=0 过滤掉；
+                // 若将来给 public 表加 RLS，必须复查这个 0 常量是否仍能命中策略。
                 stmt.execute("SET search_path TO public");
                 stmt.execute("SET app.tenant_id = 0");
-                log.trace("未设置租户上下文，使用 public schema（登录场景）");
+                log.trace("未设置租户上下文，系统模式 Mapper 使用 public schema：{}", ms.getId());
+            } else {
+                // 场景 3：租户上下文缺失 + 非系统模式 Mapper → 拒绝执行。
+                // 原先这里静默落到 public，等于用"表不存在"这种含糊的 SQL 错误掩盖上下文丢失，
+                // 一旦租户表恰好在 public 也有同名片段就会读错数据；直接抛异常把问题暴露在调用栈上。
+                throw new IllegalStateException("租户上下文缺失且非系统模式 Mapper，拒绝执行 SQL：" + ms.getId());
             }
         } catch (SQLException e) {
             // 【安全关键】设置失败必须抛异常，不能在不安全的连接上执行 SQL
             throw new IllegalStateException("设置租户上下文失败：" + e.getMessage(), e);
         }
+    }
+
+    /** 判断语句是否属于系统模式 Mapper（允许在无租户上下文时访问 public schema）。 */
+    private boolean isSystemModeMapper(MappedStatement ms) {
+        String id = ms.getId();
+        int lastDot = id.lastIndexOf('.');
+        if (lastDot <= 0) {
+            return false;
+        }
+        return SYSTEM_MODE_MAPPERS.contains(id.substring(0, lastDot));
     }
 }

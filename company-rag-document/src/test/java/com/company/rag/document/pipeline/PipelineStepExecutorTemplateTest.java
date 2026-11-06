@@ -2,6 +2,7 @@ package com.company.rag.document.pipeline;
 
 import com.company.rag.common.event.DocumentChunkReadyEvent;
 import com.company.rag.document.service.DocumentPublishService;
+import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -151,6 +152,32 @@ class PipelineStepExecutorTemplateTest {
         verify(eventPublisher, never()).publishEvent(any());
         verify(publishService, never()).markPendingApproval(any(), any());
         verify(publishService, never()).markPublished(any(), any());
+    }
+
+    /**
+     * 不变式：所有 Step 内的 Mapper 调用都必须发生在 {@code snapshot.apply()} 之后，
+     * 否则文档表会因租户上下文缺失被 TenantSchemaInterceptor 拒绝（或更糟：静默落到 public）。
+     * 用真实 Step 之外的探针把这条时序钉住 —— 一旦有人把 Mapper 调用提到 apply() 之前，本条即失败。
+     */
+    @Test
+    void everyStepExecutesWithTenantContextApplied() {
+        template.setApprovalEnabled(false);
+        java.util.concurrent.atomic.AtomicInteger probed = new java.util.concurrent.atomic.AtomicInteger();
+        org.mockito.Mockito.doAnswer(inv -> {
+            assertThat(TenantContext.getSchema()).isEqualTo(SCHEMA);
+            assertThat(TenantContext.getTenantId()).isEqualTo(TENANT_ID);
+            probed.incrementAndGet();
+            return null;
+        }).when(chunkStep).execute(any(PipelineTask.class));
+        org.mockito.Mockito.doAnswer(inv -> {
+            assertThat(TenantContext.getSchema()).isEqualTo(SCHEMA);
+            probed.incrementAndGet();
+            return null;
+        }).when(vectorizeStep).execute(any(PipelineTask.class));
+
+        template.processTask(task());
+
+        assertThat(probed.get()).isEqualTo(2);
     }
 
     @Test
