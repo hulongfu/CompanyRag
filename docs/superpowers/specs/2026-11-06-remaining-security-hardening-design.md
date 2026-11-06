@@ -45,7 +45,9 @@
 | #4 审批等待形态 | **方案 A：DB 仍是唯一真相源，把 sleep 换成 `CountDownLatch` 可唤醒等待**，同步返回契约不变 | 真异步挂起（方案 B）要重做 `invokeTool` 的同步返回契约与工作流挂起-恢复语义，属独立子项目；审批门默认仍 false、并发未知，B 属过度设计。A 解决真实痛点（DB 轮询压力 + 唤醒延迟）且调用点零改动 |
 | #4 与既有"开启前置条件"的关系 | **明确：方案 A 不解除该前置条件**，`AGENT_APPROVAL_ENABLED` 仍不具备开启条件 | `application.yml:263-265` 要求"先完成异步化再开启"，针对的是**线程占用**（有效并发 4，4 个待审批即阻塞后续请求）。A 只降低 DB 轮询压力与唤醒延迟，`await` 仍占住 Agent 线程，该阻塞特性未变。故 A 是"减少审批期间的 DB 负载"，不是"让审批门可安全开启"；后者仍需方案 B，另案 |
 | #4 是否引入 Redis Pub/Sub | **不引入**，保留兜底轮询（间隔放宽至 2s）覆盖跨实例 | `company-rag-agent` 模块 pom 无 Redisson 依赖，为单实例部署引入跨实例广播属过度设计；兜底轮询保证跨实例正确性，代价仅是异实例审批延迟最多 2s |
+| #4 唤醒空安全 | `approve/deny` 内 `waiters.get(id)` 后判空再 `countDown()`，latch 移除统一由 `await` 的 `finally` 负责 | `waiters` 是单 JVM 内存结构，跨实例审批落到无该 latch 的实例时 `get` 返回 null；裸 `countDown()` 会让审批接口 500（DB 已更新成功）。只唤醒不移除：避免 approve 抢先 remove 导致尚未进入 `latch.await` 的线程退化到 sleep 兜底 |
 | #6 限流实现 | **Caffeine 按分桶计数的 Filter**（无新依赖） | resilience4j 全局桶（方案 B）会让一个脚本刷下载挤掉所有人，对匿名接口是反向 DoS；Redisson 令牌桶（方案 C）为动态 key 每请求多一次 Redis 往返 |
+| #6 窗口形态 | **60s 固定窗口 + key 内嵌 epochMinute**，不用 2min 过期窗口 | 额度声明是"每分钟 N 次"，`expireAfterWrite` 不随 `incrementAndGet` 重置，2min 窗口会把实际语义变成"2 分钟 N 次"（均值减半）。固定窗口的跨边界 2× 突发对本限流定位（提高爆破成本、非硬边界）可接受 |
 | #6 分桶键 | 已登录 `auth:userId`、匿名 `anon:clientIp`，额度分离 | 分开防止攻击者借已登录 IP 的额度；匿名 10/min、已登录 60/min（能力 URL 场景正常会话仅下载数个文件，10/min 足够，爆破者正是匿名态） |
 | #6 超限响应 | 429 + WARN 日志（带分桶标识，**不记文件全路径**） | 避免日志本身泄露租户文件路径 |
 | #6 限流可信度 | 明确标注为"提高爆破成本 + 留痕"，**非硬边界** | `X-Forwarded-For` 可伪造，项目当前无独立反代，该头不可信；若接 Nginx 需在 Nginx 层做权威限流。写进注释防止后来人误当可靠防线 |
@@ -74,11 +76,22 @@ await(id):
     else:             Thread.sleep(pollIntervalMs)  // 兜底（异实例场景无本地 latch）
   超时 → deny(id, 超时); return deny
   finally: waiters.remove(id)               // 退出即清理，防泄漏
-approve()/deny() 成功更新后 → waiters.get(id).countDown()
+approve()/deny() rows>0 后 → 唤醒本地 waiter（必须 null 安全，见下）
 ```
 
 - `waiters` 用 `ConcurrentHashMap<Long, CountDownLatch>`，与现有 `mapper` 字段并列，无需新 bean。
-- 兜底轮询间隔配置项从 500ms 调整为默认 2000ms（**`ApprovalProperties.pollIntervalMs` 默认值与 `application.yml:269` 的 `${AGENT_APPROVAL_POLL_INTERVAL:500}` 占位默认值需同步修改**，否则 yml 会把新默认值覆盖回 500），覆盖"审批请求打到另一实例、本实例无 latch"的情形。
+- **唤醒必须 null 安全**（`waiters.get(id).countDown()` 是错误写法）：
+
+```java
+CountDownLatch latch = waiters.get(id);
+if (latch != null) {
+    latch.countDown();
+}
+```
+
+  两处必需性：① **跨实例**——本设计明确用兜底轮询覆盖多实例，人工审批经 LB 落到实例 B，而 `waiters` 是单 JVM 内存结构，B 上无该 id ⇒ `get` 返回 null ⇒ 裸 `countDown()` 抛 NPE，DB 已置 EXECUTED 但审批接口返回 500；② **超时后的迟到审批**——`await` 超时后 `finally` 已 remove，此时任何 `get` 均可能为 null。
+  这里**只 countDown 不 remove**：latch 的移除统一由 `await` 的 `finally` 负责（唯一持有者负责清理），否则 approve 先 remove 会让尚未进入 `latch.await` 的等待线程落入 sleep 兜底分支，白白丢掉同实例的即时唤醒。重复 countDown 幂等，无副作用。
+- 兜底轮询间隔配置项从 500ms 调整为默认 2000ms。**三处需同步修改，漏一处即回退到 500**：`ApprovalProperties.pollIntervalMs` 默认值、`application.yml:270` 的 `${AGENT_APPROVAL_POLL_INTERVAL:500}`、`application-dev.yml:127` 的同名占位符（profile / 主 yml 都会覆盖 Java 默认值，只改 Java 字段无效）。
 - 同实例 approve 因 countDown 即时唤醒，延迟从"最多一个轮询间隔"降为近零。
 - **同步更新 `application.yml:263-265` 的"启用前必读"注释**：本次改造降低了审批期间的 DB 轮询负载，但 `await` 仍占用 Agent 线程、"有效并发 4"的阻塞特性未变，该开启前置条件依然成立（解除需方案 B）。注释与实际语义必须一致，否则后来人会把 A 当成 B 直接开开关。
 - 超时收敛逻辑（`deny(requestId, msg)`）与幂等/并发（原子条件更新）完全不动。
@@ -87,8 +100,10 @@ approve()/deny() 成功更新后 → waiters.get(id).countDown()
 
 新增 `company-rag-web`（或 bootstrap）下 `DownloadRateLimitFilter extends OncePerRequestFilter`，`SecurityConfig` 中 `addFilterAfter(..., JwtAuthenticationFilter.class)`——**必须在 JWT 过滤器之后**才能读到认证状态区分匿名/登录。
 
-- 计数容器：`Cache<String, AtomicInteger>`，`expireAfterWrite(2min)` + `maximumSize(10_000)` 防膨胀。
-- key：已登录 `auth:{userId}`、匿名 `anon:{clientIp}`。
+- 计数容器：`Cache<String, AtomicInteger>`，`maximumSize(10_000)` 防膨胀。
+- **窗口必须与声明口径一致（原稿不自洽）**：额度声明为"每分钟 10 次"，故窗口取 `expireAfterWrite(60s)`，且 key 内嵌分钟桶：`{auth|anon}:{id}:{epochMinute}`。原因：Caffeine 的 `expireAfterWrite` 不会因 `incrementAndGet` 重置，若窗口取 2min 则实际语义变成"2 分钟内 10 次"（均值 5/min），与声明不符；内嵌分钟桶让窗口边界确定、不依赖过期时序，过期条目仅作内存回收。
+- **该实现的已知边界**：以分钟为界的固定窗口，最坏情况可在跨分钟边界短暂放行 2×额度（第 59 秒 10 次 + 第 61 秒 10 次）。对本限流的定位（提高爆破成本、非硬边界）可接受，不做滑动窗口/令牌桶。
+- key 前缀：已登录 `auth:{userId}`、匿名 `anon:{clientIp}`。
 - clientIp 取法沿用 `AuditLogAspect:82-91`：`X-Forwarded-For` 首段 → `X-Real-IP` → `getRemoteAddr`。
 - 额度配置项：`app.download-rate-limit.anonymous-per-minute`（默认 10）、`authenticated-per-minute`（默认 60）。
 - 超限：`response.setStatus(429)` + `log.warn` 带分桶标识（不含文件路径），**不放行到 controller**。
@@ -98,6 +113,8 @@ approve()/deny() 成功更新后 → waiters.get(id).countDown()
 
 `applyTenantContext()` 的"场景 2（上下文缺失）"分支改为：
 
+**前置改动（必须，否则拿不到类名）**：当前 `beforeQuery:57-59` 与 `beforeUpdate:63-64` 虽已收到 `MappedStatement ms`，但调用的是 `applyTenantContext(executor)`——签名不含 `ms`。必须把签名改为 `applyTenantContext(executor, ms)`（或 `applyTenantContext(executor, ms.getId())`）并同步改两处调用点，否则白名单逻辑无处取 `ms.getId()`。
+
 ```
 if (schema 缺失 || tenantId 缺失):
     mapperClass = ms.getId() 去掉末尾方法名后的全限定类名
@@ -106,6 +123,8 @@ if (schema 缺失 || tenantId 缺失):
     else:
         throw IllegalStateException(租户上下文缺失且非系统模式 Mapper，拒绝执行)
 ```
+
+**`ms.getId()` 解析的适用前提（需写进代码注释）**："`id` 去掉末尾方法名 = 接口全限定名"仅在 namespace 为 Mapper 接口 FQN 时成立——MyBatis-Plus 标准生成即如此，本仓库现存 Mapper 全部满足。若将来出现手写 XML 自定义 namespace 或 provider 生成的非常规 id，该推导会失配（失配方向是白名单不命中 → fail-closed 抛异常，不是误放行，故落在安全侧）。补一条回归测试锁定"现存 4 个 Mapper 推导出的类名恰为白名单 4 项"，让 namespace 约定被测试钉住。
 
 `SYSTEM_MODE_MAPPERS`（不可变 Set，精确全限定类名）：
 
@@ -117,7 +136,12 @@ com.company.rag.tenant.mapper.AuditLogMapper
 ```
 
 - 场景 1（上下文齐全→租户 schema）逻辑不变。
-- 已核对不受影响：`WorkflowReconcileJob:64-95` 显式 set/clear（走场景 1）；`McpHealthScheduler` 不碰 DB；`SchemaMigrationConfig` 用原生 JDBC 不经 MyBatis。
+- **已核对不受影响的完整清单**：
+  - `WorkflowReconcileJob:64-95`：显式 set/clear 上下文，走场景 1。
+  - `McpHealthScheduler`：不碰 DB。
+  - `SchemaMigrationConfig`：原生 JDBC，不经 MyBatis 拦截器。
+  - `ToolApprovalConverger:86-88`：调度线程上**故意在无上下文（public）状态下**调 `tenantMapper.selectOne` 反查 schema→tenant，依赖的正是"上下文缺失→public"通路；`TenantMapper` 在白名单内，行为保持。这是白名单必须含 TenantMapper 的第三个消费方，改前未列入核对。
+  - `DocumentPipelineCompensation` / `DocumentPublishingSelfHealer` / `PipelineStepExecutorTemplate` / `VectorizeStep` / `DocumentParseServiceImpl`：全部经 `JdbcTemplate` 直连（设计上绕过 MyBatis 拦截器），不产生 `MappedStatement`，本改造对它们零影响。
 
 ### 3.4 #11 Python 路径 fail-closed + 技能目录只读
 
@@ -125,10 +149,17 @@ com.company.rag.tenant.mapper.AuditLogMapper
 - `ExecuteTool.java:62` → `@Value("${agent.python-exec-path:#{null}}")`
 - `application.yml:241` → `python-exec-path: ${PYTHON_EXEC_PATH:}`
 
-**两处必须同时判空，否则去掉默认值会引入 NPE 与误导性报错（核对到的真实故障点）**：
+**两处必须同时判空（承重项，非可选加固）**：
 
-1. `isPythonExecutable():736` — `return lower.equals(pythonExecPath.toLowerCase());`，`pythonExecPath` 为 null 时**直接 NPE**。该方法被 `classify():225` 调用，而 `classify` 在 `executeCommand` 主链路上 ⇒ 未配置时任何命令都会抛 NPE，连 `ls` 也一起挂。修法：`pythonExecPath != null && lower.equals(...)`。
-2. `normalizePythonPath():751` — `pythonExecPath + " " + scriptAndArgs`，null 会被拼成字面量 `"null ..."`，再经 classify 落到 UNKNOWN 分支，返回"命令不在白名单"——**fail-closed 生效但原因完全误导**，运维无法定位是配置缺失。
+1. `isPythonExecutable():736` — `return lower.equals(pythonExecPath.toLowerCase());`，`pythonExecPath` 为 null 时**抛 NPE**。修法是判空的第一现场：`pythonExecPath != null && lower.equals(...)`。
+2. `normalizePythonPath():751`（另有 :758/:766 两处同型拼接）— `pythonExecPath + " " + scriptAndArgs`，null 被拼成字面量 `"null ..."`，命令变成 `"null script.py"`。
+
+**NPE 的真实触发路径（比"所有命令直接 NPE"更精确，且决定了下面修复的顺序依赖）**：`isPythonExecutable` 对 `python`/`python3`/`*python.exe` token 会在 :727-734 **提前 return true**，走不到 :736；真正命中 :736 的是**非 python token**（`ls`/`cat`/`echo`/`pwd`，以及被 normalizePythonPath 拼成 `"null ..."` 后的首 token `null`）。所以未配置时的实际后果是：
+
+- `ls` 等诊断命令：`rejectUnsafePath:260 → classify:225 → isPythonExecutable:736` ⇒ **NPE**。
+- `python x.py`：先被 normalizePythonPath 拼成 `"null x.py"`，再由 `classify("null")` 命中 :736 ⇒ **同样 NPE**（而非"落到 UNKNOWN 返回白名单提示"）。
+
+结论：**未配置时所有命令都会 NPE，但两条路径都经过 :736 ⇒ 判空 fix 1 是唯一承重修复**。这也决定了一个顺序依赖：下文预检插在 `rejectUnsafePath` **之后**，而 `rejectUnsafePath` 内部已调用 `classify` ⇒ 若没有 fix 1，`ls` 在到达预检前就 NPE 了。**预检的职责只是"清晰报错"，NPE 安全完全由 fix 1 覆盖 `rejectUnsafePath` 与 `classify` 两条路径提供**。
 
 因此在 `executeCommand()` 中 `normalizePythonPath(command)`（:166）**之前**插入显式前置检查，位置在白名单校验 `rejectUnsafePath`（:161-166）之后：
 
@@ -141,6 +172,8 @@ if ((pythonExecPath == null || pythonExecPath.isBlank()) && looksLikePythonComma
 ```
 
 `looksLikePythonCommand(command)` 取首 token（经 `unquote`）后判断是否为 `python`/`python3`/含 `python.exe`/以 `python3?w?` 结尾——即 `isPythonExecutable` 的语义，但不依赖 `pythonExecPath`。放这个位置是为了让拒绝路径仍走既有审计（`recordExecuteAudit`），与其他拒绝分支一致。只读诊断命令（`ls`/`cat`/`pwd`/`echo`）不经过此检查，不受影响。
+
+**已知文案边界（可接受）**：`env python x.py` 这类首 token 非 python 的形态会绕过预检，最终在 `rejectUnsafePath` 的 UNKNOWN 分支以"命令不在白名单"被拒——fail-closed 仍成立（`env` 本就不在白名单），仅诊断文案不指向"配置缺失"。不为它扩启发式：`env` 被拒与配置缺失无关，属白名单语义本身。
 
 `@PostConstruct`：`pythonExecPath` 为空 → 打一条 ERROR「未配置 agent.python-exec-path，Python 技能执行已禁用」，让配置缺失在启动期就可见，而非等到首次调用。
 
@@ -167,20 +200,22 @@ root 属主 + 去写位后，以 appuser（UID 1000）运行的应用即使被�
 1. approve 后 `await` 在远小于一个轮询间隔内返回 proceed（证明走唤醒而非 sleep）。
 2. 无本地 waiter（模拟异实例）时，兜底轮询仍能读到 EXECUTED 收敛。
 3. 超时仍收敛为 DENIED，`waiters` 无残留（`await` 返回后 map 不含该 id）。
+4. **无 waiter 时 `approve`/`deny` 不抛异常**（直接调用 `approve(id)`，map 中无该 id）——锁死跨实例 NPE。
 
 **#6（新增 `DownloadRateLimitFilterTest`）**
-4. 匿名同一 IP 第 11 次请求返回 429，前 10 次放行。
-5. 已登录用户不受匿名额度约束（`auth:userId` 独立计数）。
-6. 计数窗口过期后恢复放行（用 Caffeine `expireAfterWrite` + 可控时钟或直接断言 key 结构）。
+5. 匿名同一 IP 同一分钟桶内第 11 次请求返回 429，前 10 次放行。
+6. 已登录用户不受匿名额度约束（`auth:userId` 独立计数）。
+7. 跨入下一分钟桶后恢复放行（key 含 epochMinute，用可注入的分钟提供者或直接断言 key 结构）。
 
 **#9（`TenantSchemaInterceptorTest`）**
-7. 白名单 Mapper（`AuditLogMapper`）无上下文 → 放行 public（审计写入不被破坏，回归保护）。
-8. 非白名单 Mapper（如 `DocumentMapper`）无上下文 → 抛 `IllegalStateException`。
-9. 上下文齐全时仍走租户 schema（回归）。
+8. 白名单 Mapper（`AuditLogMapper`）无上下文 → 放行 public（审计写入不被破坏，回归保护）。
+9. 非白名单 Mapper（如 `DocumentMapper`）无上下文 → 抛 `IllegalStateException`。
+10. 上下文齐全时仍走租户 schema（回归）。
+11. namespace 推导回归：断言现存 4 个系统 Mapper 的 `ms.getId()` 去方法名后恰等于白名单 4 项（钉住"namespace = 接口 FQN"约定）。
 
 **#11（`ExecuteToolTest` + 镜像验证）**
-10. `pythonExecPath` 为空时，Python 命令返回禁用提示且不执行；`ls` 等诊断命令仍放行。
-11. `docker build` 后 `docker exec company-rag-app ls -la /app/agent_skills` 属主为 root、appuser 无写位；`docker exec ... touch /app/agent_skills/x` 失败。
+12. `pythonExecPath` 为空时，Python 命令返回禁用提示且不执行；`ls` 等诊断命令仍放行（**此条同时锁死 :736 判空——若无 fix 1，本条以 NPE 失败**）。
+13. `docker build` 后 `docker exec company-rag-app ls -la /app/agent_skills` 属主为 root、appuser 无写位；`docker exec ... touch /app/agent_skills/x` 失败。
 
 **范围声明**：仅跑上述受影响的测试类（`mvn -pl <module> -Dtest=<类> test`），不跑全仓套件。
 
