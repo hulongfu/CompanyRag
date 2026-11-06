@@ -95,6 +95,7 @@ if (latch != null) {
 - 同实例 approve 因 countDown 即时唤醒，延迟从"最多一个轮询间隔"降为近零。
 - **同步更新 `application.yml:263-265` 的"启用前必读"注释**：本次改造降低了审批期间的 DB 轮询负载，但 `await` 仍占用 Agent 线程、"有效并发 4"的阻塞特性未变，该开启前置条件依然成立（解除需方案 B）。注释与实际语义必须一致，否则后来人会把 A 当成 B 直接开开关。
 - 超时收敛逻辑（`deny(requestId, msg)`）与幂等/并发（原子条件更新）完全不动。
+- **latch 生命周期绑定 `await`（需写进 `waiters` 字段注释）**：latch 由 `createRequest` 创建、仅由 `await` 的 `finally` 移除。现存两处调用点（`AggregatedToolCallbackProvider`、`AgentToolRegistry`）严格 `createRequest → await` 配对，故无泄漏；但若将来出现"只 createRequest 不 await"的路径（例如火箭式/发后即忘式审批），该 id 的 latch 将永不移除。注释需明确该不变式，让后来者在打破配对时被迫处理清理。
 
 ### 3.2 #6 下载限流（DownloadRateLimitFilter）
 
@@ -102,6 +103,13 @@ if (latch != null) {
 
 - 计数容器：`Cache<String, AtomicInteger>`，`maximumSize(10_000)` 防膨胀。
 - **窗口必须与声明口径一致（原稿不自洽）**：额度声明为"每分钟 10 次"，故窗口取 `expireAfterWrite(60s)`，且 key 内嵌分钟桶：`{auth|anon}:{id}:{epochMinute}`。原因：Caffeine 的 `expireAfterWrite` 不会因 `incrementAndGet` 重置，若窗口取 2min 则实际语义变成"2 分钟内 10 次"（均值 5/min），与声明不符；内嵌分钟桶让窗口边界确定、不依赖过期时序，过期条目仅作内存回收。
+- **`epochMinute` 必须是自纪元起的分钟数，不是"小时内的第几分钟"**：
+
+```java
+long epochMinute = System.currentTimeMillis() / 60_000L;   // 或 Instant.now().getEpochSecond() / 60
+```
+
+  若误用 `LocalDateTime.now().getMinute()`（值域 0–59 的小时内序号），`10:00` 与 `11:00` 会算出**同一个 key**，桶跨小时碰撞 ⇒ 额度被永久占满或跨小时串档，限流直接失效。实现上建议注入 `LongSupplier` 形式的分钟提供者，便于单测推进时钟。
 - **该实现的已知边界**：以分钟为界的固定窗口，最坏情况可在跨分钟边界短暂放行 2×额度（第 59 秒 10 次 + 第 61 秒 10 次）。对本限流的定位（提高爆破成本、非硬边界）可接受，不做滑动窗口/令牌桶。
 - key 前缀：已登录 `auth:{userId}`、匿名 `anon:{clientIp}`。
 - clientIp 取法沿用 `AuditLogAspect:82-91`：`X-Forwarded-For` 首段 → `X-Real-IP` → `getRemoteAddr`。
@@ -141,7 +149,13 @@ com.company.rag.tenant.mapper.AuditLogMapper
   - `McpHealthScheduler`：不碰 DB。
   - `SchemaMigrationConfig`：原生 JDBC，不经 MyBatis 拦截器。
   - `ToolApprovalConverger:86-88`：调度线程上**故意在无上下文（public）状态下**调 `tenantMapper.selectOne` 反查 schema→tenant，依赖的正是"上下文缺失→public"通路；`TenantMapper` 在白名单内，行为保持。这是白名单必须含 TenantMapper 的第三个消费方，改前未列入核对。
-  - `DocumentPipelineCompensation` / `DocumentPublishingSelfHealer` / `PipelineStepExecutorTemplate` / `VectorizeStep` / `DocumentParseServiceImpl`：全部经 `JdbcTemplate` 直连（设计上绕过 MyBatis 拦截器），不产生 `MappedStatement`，本改造对它们零影响。
+  - `DocumentPipelineCompensation` / `DocumentPublishingSelfHealer`：实测**类内无 Mapper 字段**，仅 `JdbcTemplate` + `RowMapper` 直连（`DocumentPipelineCompensation:105` 注释即"补偿走 JdbcTemplate 直连、不经过 MyBatis 的 TenantSchemaInterceptor"），不产生 `MappedStatement`，本改造零影响。两者在需要走 Mapper 的分支上均先 `TenantContextSnapshot.of(...).apply()`（`:271`、`:332`、`SelfHealer:200`）再执行、`finally` clear。
+  - `PipelineStepExecutorTemplate` / `VectorizeStep` / `DocumentParseServiceImpl`：**这三个确实混用 MyBatis Mapper，原稿"全部经 JdbcTemplate 直连"的归因错误，已更正**。零影响的真实原因是**它们的 Mapper 调用全部发生在上下文已恢复之后（场景 1）**，而 #9 只改场景 2：
+    - `PipelineStepExecutorTemplate`（持 `DocumentPipelineStateMapper:34`）：`processTask:107-110` 先 `snapshot.apply()` 再 `assertFailClosed(task)`，之后才 `ensureState`/`runSteps`；`snapshot == null` 直接抛异常。`assertFailClosed:214-226` 进一步双校 ThreadLocal schema 与 DB `current_schema()` 都等于任务期望 schema。
+    - `VectorizeStep`（持 `DocumentMapper`/`DocumentChunkMapper:41-42`）：由上述模板在 apply 之后调用，且 `:61` 主动 `TenantSqlHelper.requireSchema()`——无上下文当场抛，说明该链路本就把"上下文必在"当前置条件。
+    - `DocumentParseServiceImpl`（持 `DocumentMapper`/`DocumentChunkMapper:51-52`）：其**被实际调用的方法**（`extractText`、`listDocuments`、`getDocumentDetail`、`deleteDocument`、`unpublishDocument`，见 `ChunkStep:52` 与 `DocumentController:69-105`）都跑在 HTTP 请求线程上，`JwtAuthenticationFilter` 已建好上下文 ⇒ 场景 1。
+    - **结论不变但依据必须更正**：不得写成"绕过拦截器"，否则维护者会误判文档链路无需针对新 fail-closed 拦截器验证。
+    - 附带事实：`uploadAndParse`（:60）实测全仓无调用方（`ChunkStep` 只用 `extractText`，controller 只调查询/删除/下架），属未接进管线的遗留入口，其 Mapper 调用不参与运行时。
 
 ### 3.4 #11 Python 路径 fail-closed + 技能目录只读
 
@@ -149,10 +163,10 @@ com.company.rag.tenant.mapper.AuditLogMapper
 - `ExecuteTool.java:62` → `@Value("${agent.python-exec-path:#{null}}")`
 - `application.yml:241` → `python-exec-path: ${PYTHON_EXEC_PATH:}`
 
-**两处必须同时判空（承重项，非可选加固）**：
+**两处判空，其中 fix 1 是承重项、fix 2 是整洁性改进（等级不同，勿混）**：
 
-1. `isPythonExecutable():736` — `return lower.equals(pythonExecPath.toLowerCase());`，`pythonExecPath` 为 null 时**抛 NPE**。修法是判空的第一现场：`pythonExecPath != null && lower.equals(...)`。
-2. `normalizePythonPath():751`（另有 :758/:766 两处同型拼接）— `pythonExecPath + " " + scriptAndArgs`，null 被拼成字面量 `"null ..."`，命令变成 `"null script.py"`。
+1. **fix 1（承重，防 NPE）**：`isPythonExecutable():736` — `return lower.equals(pythonExecPath.toLowerCase());`，`pythonExecPath` 为 null 时**抛 NPE**。修法：`pythonExecPath != null && lower.equals(...)`。
+2. **fix 2（非承重，防误导性文案）**：`normalizePythonPath():751`（另有 :758/:766 两处同型拼接）— `pythonExecPath + " " + scriptAndArgs` 是**字符串拼接，null 不会 NPE**，只会拼出字面量 `"null ..."`。危害是报错原因被扭曲（见下），不是崩溃；修法是判空后原样返回命令或走预检拒绝。
 
 **NPE 的真实触发路径（比"所有命令直接 NPE"更精确，且决定了下面修复的顺序依赖）**：`isPythonExecutable` 对 `python`/`python3`/`*python.exe` token 会在 :727-734 **提前 return true**，走不到 :736；真正命中 :736 的是**非 python token**（`ls`/`cat`/`echo`/`pwd`，以及被 normalizePythonPath 拼成 `"null ..."` 后的首 token `null`）。所以未配置时的实际后果是：
 
@@ -212,10 +226,11 @@ root 属主 + 去写位后，以 appuser（UID 1000）运行的应用即使被�
 9. 非白名单 Mapper（如 `DocumentMapper`）无上下文 → 抛 `IllegalStateException`。
 10. 上下文齐全时仍走租户 schema（回归）。
 11. namespace 推导回归：断言现存 4 个系统 Mapper 的 `ms.getId()` 去方法名后恰等于白名单 4 项（钉住"namespace = 接口 FQN"约定）。
+12. 文档管线上下文不变式回归：断言管线内 Mapper 调用（`DocumentMapper`/`DocumentChunkMapper`/`DocumentPipelineStateMapper`）发生时 `TenantContext.getSchema()` 非 null（把 §3.3 的"场景 1 依赖"钉死）。这条是 §3.3 归因更正后的必要保护：将来若有人在 `snapshot.apply()` 之外新增文档 Mapper 调用，会因白名单不含这些 Mapper 而被新 fail-closed 分支拒绝，本测试让该违规在 CI 暴露而非线上炸。
 
 **#11（`ExecuteToolTest` + 镜像验证）**
-12. `pythonExecPath` 为空时，Python 命令返回禁用提示且不执行；`ls` 等诊断命令仍放行（**此条同时锁死 :736 判空——若无 fix 1，本条以 NPE 失败**）。
-13. `docker build` 后 `docker exec company-rag-app ls -la /app/agent_skills` 属主为 root、appuser 无写位；`docker exec ... touch /app/agent_skills/x` 失败。
+13. `pythonExecPath` 为空时，Python 命令返回禁用提示且不执行；`ls` 等诊断命令仍放行（**此条同时锁死 :736 判空——若无 fix 1，本条以 NPE 失败**）。
+14. `docker build` 后 `docker exec company-rag-app ls -la /app/agent_skills` 属主为 root、appuser 无写位；`docker exec ... touch /app/agent_skills/x` 失败。
 
 **范围声明**：仅跑上述受影响的测试类（`mvn -pl <module> -Dtest=<类> test`），不跑全仓套件。
 
