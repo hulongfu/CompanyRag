@@ -94,8 +94,10 @@ public class ToolApprovalService {
     }
 
     /**
-     * 同步等待人工结果（在调用线程内轮询 DB）。返回是否放行执行。
-     * 超时在等待线程内直接收敛为 DENIED（与会话外收敛器双保险）。
+     * 同步等待人工结果：仍在调用线程内阻塞，同实例靠 latch 唤醒、跨实例靠兜底轮询收敛。
+     * 返回是否放行执行。超时在等待线程内直接收敛为 DENIED（与会话外收敛器双保险）。
+     * <p><b>注意：本方法未异步化</b>，阻塞的是 Agent 线程（有效并发 4）。latch 只降低 DB 负载
+     * 与唤醒延迟，不改变"待审批会占住线程"这一事实，因此不构成开启审批开关的条件。
      */
     public ApprovalVerdict await(Long requestId, String toolName) {
         long deadline = System.currentTimeMillis() + props.getTimeoutSeconds() * 1000L;
