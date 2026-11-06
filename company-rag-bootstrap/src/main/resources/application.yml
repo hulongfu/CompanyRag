@@ -266,8 +266,8 @@ agent:
     enabled: ${AGENT_APPROVAL_ENABLED:false}
     # 同步等待人工审批的上限（秒），超时自动转 DENIED
     timeout-seconds: ${AGENT_APPROVAL_TIMEOUT:300}
-    # 等待期间轮询 DB 状态间隔（毫秒）
-    poll-interval-ms: ${AGENT_APPROVAL_POLL_INTERVAL:500}
+    # 兜底轮询间隔（毫秒）：同实例由 latch 唤醒，本间隔只在跨实例审批时生效
+    poll-interval-ms: ${AGENT_APPROVAL_POLL_INTERVAL:2000}
     # 高危工具兜底集（逗号分隔工具名）：即便未声明 requiresApproval 也强制审批
     high-risk-tools: ${AGENT_APPROVAL_HIGH_RISK_TOOLS:execute}
 

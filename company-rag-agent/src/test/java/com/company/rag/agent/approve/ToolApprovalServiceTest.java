@@ -7,6 +7,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Map;
 
@@ -255,6 +256,100 @@ class ToolApprovalServiceTest {
 
         ToolApprovalService.ApprovalVerdict verdict = service.await(1L, "execute");
         assertFalse(verdict.shouldProceed());
+    }
+
+    // ---------- await：latch 唤醒（去轮询，契约不变） ----------
+
+    /** 让 createRequest 走通并把自增 id 回填为 1L，同时向 waiters 注册 latch。 */
+    private void createRequestWithIdOne() {
+        when(mapper.insert(any(ToolApprovalRequest.class))).thenAnswer(inv -> {
+            ToolApprovalRequest arg = inv.getArgument(0);
+            arg.setId(1L);
+            return 1;
+        });
+        service.createRequest("execute", Map.of("command", "ls"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<Long, ?> waitersMap() {
+        return (Map<Long, ?>) ReflectionTestUtils.getField(service, "waiters");
+    }
+
+    @Test
+    void await_whenApproved_wakesUpFarFasterThanPollInterval() throws Exception {
+        props.setTimeoutSeconds(30);
+        props.setPollIntervalMs(5000); // 兜底轮询间隔远大于唤醒耗时；若仍走 sleep 分支，最快也要 5s
+        createRequestWithIdOne();
+
+        ToolApprovalRequest row = pendingRow();
+        when(mapper.selectById(1L)).thenAnswer(inv -> row);
+        // 模拟 approve 的条件更新真的改写了 DB 状态，供唤醒后重查命中 EXECUTED
+        when(mapper.update(any(ToolApprovalRequest.class), any())).thenAnswer(inv -> {
+            row.setStatus(ToolApprovalStatus.EXECUTED);
+            return 1;
+        });
+
+        Thread approver = new Thread(() -> {
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            service.approve(1L);
+        });
+        long start = System.currentTimeMillis();
+        approver.start();
+        ToolApprovalService.ApprovalVerdict verdict = service.await(1L, "execute");
+        long elapsed = System.currentTimeMillis() - start;
+        approver.join();
+
+        assertTrue(verdict.shouldProceed(), "approve 后应放行");
+        assertTrue(elapsed < 1000, "应由 latch 唤醒而非等满一个轮询间隔，实际耗时=" + elapsed + "ms");
+    }
+
+    @Test
+    void await_noLocalWaiter_fallsBackToPolling() {
+        // 不 createRequest ⇒ waiters 无该 id ⇒ 走 Thread.sleep 兜底（覆盖跨实例审批场景）
+        props.setTimeoutSeconds(30);
+        props.setPollIntervalMs(10);
+        ToolApprovalRequest pending = pendingRow();
+        ToolApprovalRequest executed = pendingRow();
+        executed.setStatus(ToolApprovalStatus.EXECUTED);
+        when(mapper.selectById(1L)).thenReturn(pending, executed);
+
+        ToolApprovalService.ApprovalVerdict verdict = service.await(1L, "execute");
+
+        assertTrue(verdict.shouldProceed(), "无本地 latch 时应靠兜底轮询读到 EXECUTED 并放行");
+    }
+
+    @Test
+    void await_timeout_deniesAndRemovesWaiter() {
+        createRequestWithIdOne();
+        assertTrue(waitersMap().containsKey(1L), "createRequest 后应已注册 latch");
+        props.setTimeoutSeconds(0); // 立即超时
+
+        ToolApprovalService.ApprovalVerdict verdict = service.await(1L, "execute");
+
+        assertFalse(verdict.shouldProceed());
+        assertNotNull(verdict.getDenyMessage());
+        assertTrue(verdict.getDenyMessage().startsWith("审批超时"));
+        verify(mapper).update(any(ToolApprovalRequest.class), any()); // 超时收敛为 DENIED
+        assertFalse(waitersMap().containsKey(1L), "await 的 finally 必须移除 latch，否则永久残留");
+    }
+
+    @Test
+    void approve_whenNoWaiter_doesNotThrow() {
+        // 跨实例场景：审批请求打到 B 实例，B 的 waiters 里没有该 id ⇒ 判空后 countDown，不得 NPE
+        when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(1);
+
+        assertTrue(service.approve(1L));
+    }
+
+    @Test
+    void deny_whenNoWaiter_doesNotThrow() {
+        when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(1);
+
+        assertTrue(service.deny(1L, "业务原因"));
     }
 
     private ToolApprovalRequest pendingRow() {
