@@ -39,7 +39,7 @@ Spec: `docs/superpowers/specs/2026-11-06-remaining-security-hardening-design.md`
 
 ### Task 1 — 红：`ToolApprovalServiceTest` 追加 5 条
 
-沿用现有测试风格（Mockito mock Mapper，`props.setPollIntervalMs(10)`，不依赖 DB）：
+沿用现有测试风格（Mockito mock Mapper，不依赖 DB）。`props.setPollIntervalMs(...)` 由各用例按需自设：常规用例沿用 `setUp` 的 10ms 短间隔，只有下面第 1 条为验证唤醒而专门调大。
 
 1. `await_whenApproved_wakesUpFarFasterThanPollInterval`：设 `pollIntervalMs=5000`，另一线程 200ms 后 `approve(id)`；断言 `await` 在 **1s 内**返回 proceed。若仍走 sleep 分支，最快也要 5s ⇒ 该断言是"唤醒生效"的主证据。
 2. `await_noLocalWaiter_fallsBackToPolling`：不进 `createRequest`（map 无 latch），mock `selectById` 首次返回 PENDING、第二次返回 EXECUTED；断言仍能收敛 proceed（证明兜底轮询路径未被删）。
@@ -54,7 +54,7 @@ Spec: `docs/superpowers/specs/2026-11-06-remaining-security-hardening-design.md`
 - 字段：`private final ConcurrentHashMap<Long, CountDownLatch> waiters = new ConcurrentHashMap<>();`
   **注释必须写明不变式**："latch 由 `createRequest` 创建、仅由 `await` 的 `finally` 移除；调用方必须 `createRequest → await` 配对，否则该 id 的 latch 永不移除。"
 - `createRequest`：`mapper.insert(req)` 之后 `waiters.put(req.getId(), new CountDownLatch(1));`
-- `await`：把 `Thread.sleep(props.getPollIntervalMs())` 换成
+- `await`：**只替换循环体内的等待语句，其余骨架一律保留**——`while (System.currentTimeMillis() < deadline)`、循环开头的 `selectById`、`EXECUTED → return proceed`、`DENIED → return deny`、单不存在 deny、循环结束后 `timeoutSeconds` 到期的 `deny` 收敛（`:106-109`），全部不动。只把 `Thread.sleep(props.getPollIntervalMs())` 换成下面这段：
 
 ```java
 CountDownLatch latch = waiters.get(requestId);
@@ -70,7 +70,7 @@ try {
 }
 ```
 
-  整体包 `try { ... } finally { waiters.remove(requestId); }`。注意 `latch.await(timeout)` **必须带超时**，否则同实例误唤醒/无审批时永久挂死。
+  `try/finally` 的 `try` 必须**包住整个 `while` 循环**（不是只包住这段等待语句），否则超时 `deny` 收敛路径与中断提前 return 都会漏掉 `remove`，在 map 里留下永久残留的 latch。另注意 `latch.await(timeout)` **必须带超时**，否则同实例误唤醒/无审批时会永久挂死。
 - `approve` / `deny` 的 `if (rows > 0)` 块内：
 
 ```java
@@ -102,6 +102,8 @@ if (latch != null) {
 ### Task 4 — 绿：`DownloadRateLimitFilter` + 注册
 
 - 位置 `com.company.rag.web.filter.DownloadRateLimitFilter`（与 controller 同模块，bootstrap 依赖 web 故可注入）。
+- **必须标 `@Component`**（`@Slf4j @Component @RequiredArgsConstructor extends OncePerRequestFilter`，与 `JwtAuthenticationFilter:23-26` 完全同型），否则 `SecurityConfig` 构造注入拿不到 bean、启动即失败。
+  标了 `@Component` 会被 Spring Boot 额外自动注册成 servlet 级 filter，形成"安全链内 + servlet 级"两条路径，但**不会重复计数**：普通 Filter bean 的自动注册顺序是最低优先级，排在 `springSecurityFilterChain` 之后，而 `OncePerRequestFilter` 用请求属性去重，第二条路径直接跳过 ⇒ 实际只在安全链内（JWT 之后）执行一次。全仓无 `FilterRegistrationBean`（已核实），`JwtAuthenticationFilter` 长期就是这套写法，**不需要** `setEnabled(false)` 之类的额外注册类。此结论仍需在 Task 10 用一次真实下载实测确认。
 - `Cache<String, AtomicInteger> hits = Caffeine.newBuilder().expireAfterWrite(Duration.ofSeconds(60)).maximumSize(10_000).build();`
 - **key = `{auth|anon}:{userId|clientIp}:{epochMinute}`**，其中
 
@@ -110,9 +112,10 @@ long epochMinute = minuteProvider.getAsLong();   // 默认实现：System.curren
 ```
 
   **绝不可用 `LocalDateTime.now().getMinute()`**（值域 0–59 是"小时内序号"，10:00 与 11:00 同 key ⇒ 额度跨小时碰撞失效）。类注释写明这一点。
+  `minuteProvider` 是**为可测性而注入的接缝**：生产默认值直接写成字段初始值 `private LongSupplier minuteProvider = () -> System.currentTimeMillis() / 60_000L;`（配一个包级 setter 或构造重载供测试推进时钟），**不要**额外造一个 `@Bean LongSupplier`——全仓无同类裸 `LongSupplier` bean，凭空引入反而增加理解成本。
 - 身份判定：`SecurityContextHolder` 取 `SecurityUser`，有则 `auth:userId`（额度 60），无则 `anon:clientIp`（额度 10）。clientIp 取法照抄 `AuditLogAspect:82-91`（XFF 首段 → X-Real-IP → getRemoteAddr）。
 - 超限：`response.setStatus(429)` + `log.warn` 带分桶标识（**不含文件路径**，防日志泄露租户文件位置），**不放行 chain**。
-- `DownloadRateLimitProperties`（放 `com.company.rag.web.config`）：**必须 `@Data @Component @ConfigurationProperties(prefix = "app.download-rate-limit")` 三件套**，与 `ApprovalProperties:12-14`、`KeywordSearchProperties:14-15` 同范式——本仓库无 `@EnableConfigurationProperties`，只写 `@ConfigurationProperties` 不会注册成 bean。启动类 `@ComponentScan(basePackages = "com.company.rag")` 覆盖 `web.filter` / `web.config`，无需额外扫描配置。字段 `anonymousPerMinute=10`、`authenticatedPerMinute=60`；`application.yml` 的 `app:` 段（`:275` 起）加对应两项，风格对齐既有 `app.code-search.src-base`。
+- `DownloadRateLimitProperties`（放 `com.company.rag.web.config`）：**必须 `@Data @Component @ConfigurationProperties(prefix = "app.download-rate-limit")` 三件套**，与 `ApprovalProperties:12-14`、`KeywordSearchProperties:13-15` 同范式——本仓库无 `@EnableConfigurationProperties`，只写 `@ConfigurationProperties` 不会注册成 bean。启动类 `@ComponentScan(basePackages = "com.company.rag")` 覆盖 `web.filter` / `web.config`，无需额外扫描配置。字段 `anonymousPerMinute=10`、`authenticatedPerMinute=60`；`application.yml` 的 `app:` 段（`:275` 起）加对应两项，风格对齐既有 `app.code-search.src-base`。
 - `SecurityConfig`：`.addFilterAfter(downloadRateLimitFilter, JwtAuthenticationFilter.class)`——**必须在 JWT 之后**才能读到认证状态。
 - `company-rag-web/pom.xml` 加 caffeine（无 version，BOM 管），与 `company-rag-rag/pom.xml:59-62` 同型。属编译期显式化，非新增第三方库。
 
@@ -205,8 +208,10 @@ RUN chown -R root:root /app/agent_skills && chmod -R a-w /app/agent_skills
 
 - `grep -rn "poll-interval-ms" company-rag-bootstrap/src/main/resources` → 确认两处 yml 均已是 2000。
 - `grep -rn "D:/uv_project" --include=*.java --include=*.yml .` → 确认代码与主 yml 无残留（`.env` 属本地开发配置，保留）。
-- 逐个窄跑：`ToolApprovalServiceTest` / `DownloadRateLimitFilterTest` / `TenantSchemaInterceptorTest` / `ExecuteToolTest`。
-- 回归：`TenantInterceptorTest`、`AgentToolRegistryTest`、`ToolAuditTest` 保持全绿（审批门调用点零改动，应无需修改即通过）。
+- 逐个窄跑（本次新增/改动的类）：`ToolApprovalServiceTest` / `DownloadRateLimitFilterTest` / `TenantSchemaInterceptorTest` / `ExecuteToolTest` / `DocumentMapperFailClosedTest` / `PipelineStepExecutorTemplateTest`。
+- **§3.3（租户白名单）的回归守卫只有两个，且都是本次新建的**：`TenantSchemaInterceptorTest`（tenant）+ `DocumentMapperFailClosedTest`（document）。既有 `TenantInterceptorTest` 测的是 Spring MVC 的 `TenantInterceptor`（按 JWT/请求头建立 `TenantContext`），与本次改的 MyBatis `TenantSchemaInterceptor` 是**两个不同的类**，本次未改动它，跑绿只是不引入连带破坏，**不可当作 §3.3 已被覆盖**。
+- 审批门回归：`AgentToolRegistryTest`、`ToolAuditTest` 保持全绿（两处调用点零改动，应无需修改即通过）。
+- **限流手动验证（`@Component` 自动注册带来的双路径只能靠实测确认，见 Task 4）**：`docker compose up` 后分别用匿名与带 JWT 两种方式对同一目标连续下载 11 次，观察第 11 次是否 429、前 10 次是否正常，并确认 `hits` 计数每请求只 +1（看日志或临时打印）。
 
 ## 窄验证命令清单
 
