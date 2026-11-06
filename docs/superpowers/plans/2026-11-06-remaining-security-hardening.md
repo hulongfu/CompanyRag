@@ -71,6 +71,46 @@ try {
 ```
 
   `try/finally` 的 `try` 必须**包住整个 `while` 循环**（不是只包住这段等待语句），否则超时 `deny` 收敛路径与中断提前 return 都会漏掉 `remove`，在 map 里留下永久残留的 latch。另注意 `latch.await(timeout)` **必须带超时**，否则同实例误唤醒/无审批时会永久挂死。
+
+  > **完整 `await` 重构骨架（实现以此为准）**：切勿只把上面片段塞进原 `while` 内部的 `try`（那样 `finally` 在第一次 `latch.await` 返回后就 `remove`，后续迭代拿到 null 退回 sleep，丢失中途即时唤醒）。正确做法是把 `try` 上移到包住整个 `while`，`finally` 放在 `while` 之外、`超时 `deny` 之前：
+
+```java
+public ApprovalVerdict await(Long requestId, String toolName) {
+    long deadline = System.currentTimeMillis() + props.getTimeoutSeconds() * 1000L;
+    try {
+        while (System.currentTimeMillis() < deadline) {
+            ToolApprovalRequest row = mapper.selectById(requestId);
+            if (row == null) {
+                log.warn("[APPROVAL] 审批单不存在 id={}", requestId);
+                return ApprovalVerdict.deny("审批单不存在");
+            }
+            if (ToolApprovalStatus.EXECUTED.equals(row.getStatus())) {
+                return ApprovalVerdict.proceed();
+            }
+            if (ToolApprovalStatus.DENIED.equals(row.getStatus())) {
+                return ApprovalVerdict.deny(row.getResult());
+            }
+            CountDownLatch latch = waiters.get(requestId);   // 循环体内取，允许 createRequest 晚于 await 启动
+            if (latch != null) {
+                latch.await(props.getPollIntervalMs(), TimeUnit.MILLISECONDS);
+            } else {
+                Thread.sleep(props.getPollIntervalMs());     // 兜底：跨实例审批由本实例轮询发现
+            }
+        }
+    } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return ApprovalVerdict.deny("等待被中断");
+    } finally {
+        waiters.remove(requestId);                           // 移除由 await 独家负责，approve/deny 不 remove
+    }
+    // 超时：直接收敛为 DENIED（沿用 :106-109 原逻辑，位于 finally 之后）
+    String msg = timeoutMessage(props.getTimeoutSeconds());
+    deny(requestId, msg);
+    return ApprovalVerdict.deny(msg);
+}
+```
+
+  骨架与 `:85-109` 逐行对齐（`ToolApprovalStatus.` 全限定、日志文案、`timeoutMessage` 均保持原样），仅新增 `try/finally` 与 latch 分支，可直接照抄后编译。超时 `deny` 落在 `finally` **之后**，此时本线程的 latch 已被移除，`deny` 内的 `waiters.get` 拿到 null 直接跳过 countDown —— 正确，等待方就是本线程且已放弃。
 - `approve` / `deny` 的 `if (rows > 0)` 块内：
 
 ```java
@@ -124,6 +164,9 @@ long epochMinute = minuteProvider.getAsLong();   // 默认实现：System.curren
 ### Task 5 — 红：`TenantSchemaInterceptorTest`（新增）
 
 `InnerInterceptor` 的 `beforeQuery` 需 mock `Executor` + `MappedStatement`。用 `ArgumentCaptor<String>` 捕获 `Statement.execute(...)` 的 SQL 文本来断言走向。
+
+> **切入点（已读实现后确定，`TenantSchemaInterceptor:72-113`）**：SET 语句走的是 `executor.getTransaction().getConnection()` → `connection.createStatement()` → `stmt.execute(String)` 三级链，故必须 mock `Executor` / `SpringManagedTransaction`（或 `Transaction`）/ `Connection` / `Statement` 四层，`ArgumentCaptor` 挂在 `Statement.execute` 上。
+> **两个会让测试假绿的坑**：① `:84-86` 在 `connection == null` 时**直接 return**，mock 若漏桩 `getConnection()` 返回 null，所有 SQL 断言都会因"从未调用"而静默通过 ⇒ 每条用例必须额外 `verify(stmt, atLeastOnce()).execute(captor.capture())`；② `:109-112` 只捕 `SQLException` 并重包成 `IllegalStateException`，白名单分支新抛的 `IllegalStateException` 不被它吞掉、可正常向上传播，所以 `assertThrows` 断言的是**自己抛的那个**（用 message 含 `ms.getId()` 区分），别只断言异常类型。
 
 1. `whitelistMapper_withoutContext_usesPublic`：`ms.getId()` = `com.company.rag.tenant.mapper.AuditLogMapper.insert`，`TenantContext` 清空 → 捕获到 `SET search_path TO public`，不抛。**这条保护后台审计写入不被打死**。
 2. `nonWhitelistMapper_withoutContext_throws`：`ms.getId()` = `com.company.rag.document.mapper.DocumentMapper.selectById` → 抛 `IllegalStateException`。
