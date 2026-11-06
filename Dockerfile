@@ -79,6 +79,12 @@ RUN if [ -s /app/agent_skills/requirements.txt ]; then \
 RUN mkdir -p /app/logs /app/data/uploads /app/downloads /app/uploads && \
     chown -R appuser:appgroup /app
 
+# 技能目录收口为只读：技能脚本随镜像发版、运行期只读执行，进程不应有改写能力。
+# 必须放在上面的 chown -R /app 之后，否则会被重新 chown 回 appuser 而失去保护。
+# 属主 root + 0755 让以 appuser(1000) 运行的进程只能读与执行，无法植入或篡改脚本。
+RUN chown -R root:root /app/agent_skills && \
+    chmod -R a-w /app/agent_skills
+
 # 环境变量（凭据全部由 compose env_file / k8s Secret 注入，不在镜像内写死）
 ENV PYTHON_EXEC_PATH=/usr/bin/python
 ENV SKILLS_PATH=/app/agent_skills
