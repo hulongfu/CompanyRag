@@ -273,6 +273,10 @@ agent:
 
 # 代码搜索工具配置
 app:
+  # 下载接口限流（/api/download/** 是 permitAll，需按身份分桶限速，防外部脚本高频枚举试探）
+  download-rate-limit:
+    anonymous-per-minute: ${DOWNLOAD_RATE_LIMIT_ANON:10}
+    authenticated-per-minute: ${DOWNLOAD_RATE_LIMIT_AUTH:60}
   code-search:
     # 代码搜索根目录（必填才启用；未配置时 code_search 工具拒绝执行，防止扫到部署目录敏感文件）
     # 适用场景：

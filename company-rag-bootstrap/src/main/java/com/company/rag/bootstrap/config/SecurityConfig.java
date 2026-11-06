@@ -3,6 +3,7 @@ package com.company.rag.bootstrap.config;
 import com.company.rag.common.security.JwtTokenProvider;
 import com.company.rag.mcp.filter.McpSecurityFilter;
 import com.company.rag.tenant.service.TenantService;
+import com.company.rag.web.filter.DownloadRateLimitFilter;
 import jakarta.servlet.DispatcherType;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -44,6 +45,7 @@ import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
 public class SecurityConfig {
 
     private final JwtAuthenticationFilter jwtAuthenticationFilter;
+    private final DownloadRateLimitFilter downloadRateLimitFilter;
     private final McpSecurityFilter mcpSecurityFilter;
     private final PasswordEncoder passwordEncoder;
     private final UserDetailsService userDetailsService;
@@ -177,7 +179,10 @@ public class SecurityConfig {
             .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
             
             // 添加 MCP 安全过滤器（在 JWT 认证过滤器之前执行，用于 MCP 端点的特殊处理）
-            .addFilterBefore(mcpSecurityFilter, JwtAuthenticationFilter.class);
+            .addFilterBefore(mcpSecurityFilter, JwtAuthenticationFilter.class)
+
+            // 下载限流必须在 JWT 之后：额度区分匿名/已登录，认证信息由 JWT 过滤器写入
+            .addFilterAfter(downloadRateLimitFilter, JwtAuthenticationFilter.class);
         
         return http.build();
     }

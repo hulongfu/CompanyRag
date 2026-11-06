@@ -53,6 +53,11 @@
             <groupId>org.springdoc</groupId>
             <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
         </dependency>
+        <!-- 下载限流桶（版本由 spring-boot-dependencies BOM 管理，与 company-rag-rag 同型） -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
         <!-- StepVerifier：/api/chat/stream 流式端点的语义化断言（版本由 spring-boot-starter-parent 管理） -->
         <dependency>
             <groupId>io.projectreactor</groupId>
