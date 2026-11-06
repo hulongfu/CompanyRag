@@ -144,8 +144,9 @@ com.company.rag.tenant.mapper.AuditLogMapper
 ```
 
 - 场景 1（上下文齐全→租户 schema）逻辑不变。
+- **`SET app.tenant_id = 0` 的隐性约束已核实（非遗留风险）**：白名单分支保留 `SET app.tenant_id = 0`（现状 `:106` 即如此，本设计不改变）。实测 `public.audit_log` 仅有 `GRANT`（`sql/init.sql:76`），**全仓 `CREATE POLICY` 清单中不存在 audit_log**——RLS 策略只挂在 `tenant_*` schema 的业务表（document/chunk/session/pipeline/wf_* 等）上，public 跨租户系统表无策略。故 `app.tenant_id = 0` 不会把后台审计写入过滤掉。实现时若新增 public 表 RLS，需同步复查该常量。
 - **已核对不受影响的完整清单**：
-  - `WorkflowReconcileJob:64-95`：显式 set/clear 上下文，走场景 1。
+  - `WorkflowReconcileJob`：`reconcile():57-91` 每个租户循环内 `TenantContext.setTenantId/setSchema`（:63-64）→ `finally TenantContext.clear()`（:88），走场景 1；`expireTask:93-101` 在 try 内被调用，同样在上下文内。
   - `McpHealthScheduler`：不碰 DB。
   - `SchemaMigrationConfig`：原生 JDBC，不经 MyBatis 拦截器。
   - `ToolApprovalConverger:86-88`：调度线程上**故意在无上下文（public）状态下**调 `tenantMapper.selectOne` 反查 schema→tenant，依赖的正是"上下文缺失→public"通路；`TenantMapper` 在白名单内，行为保持。这是白名单必须含 TenantMapper 的第三个消费方，改前未列入核对。
@@ -153,7 +154,8 @@ com.company.rag.tenant.mapper.AuditLogMapper
   - `PipelineStepExecutorTemplate` / `VectorizeStep` / `DocumentParseServiceImpl`：**这三个确实混用 MyBatis Mapper，原稿"全部经 JdbcTemplate 直连"的归因错误，已更正**。零影响的真实原因是**它们的 Mapper 调用全部发生在上下文已恢复之后（场景 1）**，而 #9 只改场景 2：
     - `PipelineStepExecutorTemplate`（持 `DocumentPipelineStateMapper:34`）：`processTask:107-110` 先 `snapshot.apply()` 再 `assertFailClosed(task)`，之后才 `ensureState`/`runSteps`；`snapshot == null` 直接抛异常。`assertFailClosed:214-226` 进一步双校 ThreadLocal schema 与 DB `current_schema()` 都等于任务期望 schema。
     - `VectorizeStep`（持 `DocumentMapper`/`DocumentChunkMapper:41-42`）：由上述模板在 apply 之后调用，且 `:61` 主动 `TenantSqlHelper.requireSchema()`——无上下文当场抛，说明该链路本就把"上下文必在"当前置条件。
-    - `DocumentParseServiceImpl`（持 `DocumentMapper`/`DocumentChunkMapper:51-52`）：其**被实际调用的方法**（`extractText`、`listDocuments`、`getDocumentDetail`、`deleteDocument`、`unpublishDocument`，见 `ChunkStep:52` 与 `DocumentController:69-105`）都跑在 HTTP 请求线程上，`JwtAuthenticationFilter` 已建好上下文 ⇒ 场景 1。
+    - `DocumentParseServiceImpl`（持 `DocumentMapper`/`DocumentChunkMapper:51-52`）：按调用线程分两类，均落场景 1——① `extractText` 由 `ChunkStep.execute:52` 在**管道 worker 线程**调用，处于 `PipelineStepExecutorTemplate.snapshot.apply()` 作用域内；② `listDocuments`/`getDocumentDetail`/`deleteDocument`/`unpublishDocument` 由 `DocumentController:69-105` 在 **HTTP 请求线程**调用，`JwtAuthenticationFilter` 已建好上下文。（原稿笼统写成"都跑在 HTTP 请求线程上"不准确，结论不变。）
+    - 同类 Mapper 持有者一并列入：`ChunkStep:35-36`（DocumentMapper/DocumentChunkMapper）、`IngestStep:21`（DocumentChunkMapper），同样由 `processTask` 在 `apply()` 之后经 `runSteps` 调用 ⇒ 场景 1。
     - **结论不变但依据必须更正**：不得写成"绕过拦截器"，否则维护者会误判文档链路无需针对新 fail-closed 拦截器验证。
     - 附带事实：`uploadAndParse`（:60）实测全仓无调用方（`ChunkStep` 只用 `extractText`，controller 只调查询/删除/下架），属未接进管线的遗留入口，其 Mapper 调用不参与运行时。
 
@@ -175,7 +177,7 @@ com.company.rag.tenant.mapper.AuditLogMapper
 
 结论：**未配置时所有命令都会 NPE，但两条路径都经过 :736 ⇒ 判空 fix 1 是唯一承重修复**。这也决定了一个顺序依赖：下文预检插在 `rejectUnsafePath` **之后**，而 `rejectUnsafePath` 内部已调用 `classify` ⇒ 若没有 fix 1，`ls` 在到达预检前就 NPE 了。**预检的职责只是"清晰报错"，NPE 安全完全由 fix 1 覆盖 `rejectUnsafePath` 与 `classify` 两条路径提供**。
 
-因此在 `executeCommand()` 中 `normalizePythonPath(command)`（:166）**之前**插入显式前置检查，位置在白名单校验 `rejectUnsafePath`（:161-166）之后：
+因此在 `executeCommand()` 中 `normalizePythonPath(command)`（:168）**之前**插入显式前置检查，位置在白名单校验 `rejectUnsafePath`（调用点 :160，定义 :252）之后：
 
 ```java
 if ((pythonExecPath == null || pythonExecPath.isBlank()) && looksLikePythonCommand(command)) {
