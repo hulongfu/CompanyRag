@@ -3,6 +3,8 @@ package com.company.rag.bootstrap.config;
 import com.company.rag.common.security.JwtTokenProvider;
 import com.company.rag.mcp.filter.McpSecurityFilter;
 import com.company.rag.tenant.service.TenantService;
+import com.company.rag.web.config.DownloadRateLimitProperties;
+import com.company.rag.web.filter.DownloadRateLimitFilter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationContext;
@@ -72,6 +74,7 @@ class SecurityConfigAsyncDispatchTest {
 
         SecurityConfig securityConfig = new SecurityConfig(
                 new JwtAuthenticationFilter(jwtTokenProvider, tenantService),
+                new DownloadRateLimitFilter(new DownloadRateLimitProperties()),
                 new McpSecurityFilter(jwtTokenProvider, tenantService),
                 passwordEncoder,
                 username -> {
