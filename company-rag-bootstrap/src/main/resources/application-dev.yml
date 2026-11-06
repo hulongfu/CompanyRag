@@ -124,5 +124,5 @@ agent:
   approval:
     enabled: ${AGENT_APPROVAL_ENABLED:false}
     timeout-seconds: ${AGENT_APPROVAL_TIMEOUT:300}
-    poll-interval-ms: ${AGENT_APPROVAL_POLL_INTERVAL:500}
+    poll-interval-ms: ${AGENT_APPROVAL_POLL_INTERVAL:2000}
     high-risk-tools: ${AGENT_APPROVAL_HIGH_RISK_TOOLS:execute}
