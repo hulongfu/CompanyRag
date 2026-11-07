@@ -1,7 +1,7 @@
 # 遗留安全收口（审批去轮询 / 下载限流 / 租户白名单 / Python 执行）— 设计文档
 
 - 日期：2026-11-06
-- 状态：已实施（`614fa42`…`a68e700`；14 条验收中第 ⑤⑥⑦ 条的限流真实下载实测待补，其余均已验证）
+- 状态：已实施（`614fa42`…`c0fc591`；14 条验收全部验证通过，含 ⑤⑥⑦ 的容器内真实下载实测）
 - 范围：4 项"急需优化清单"中经代码核对后**尚未收口**的条目（#4 审批等待、#6 下载限流、#9 租户缺省策略、#11 Python 执行路径与技能只读）
 - 不在本文范围：清单中已修复的 7 项（JWT 用途隔离、RagController 删除、prod SQL 日志、向量通道 fail-closed、CodeSearch fail-closed、SpEL 沙箱、Flyway 双轨合一）；技能执行沙箱化（模式 3，见 §6 演进章节，单独立项）
 
@@ -235,6 +235,29 @@ root 属主 + 去写位后，以 appuser（UID 1000）运行的应用即使被�
 14. `docker build` 后 `docker exec company-rag-app ls -la /app/agent_skills` 属主为 root、appuser 无写位；`docker exec ... touch /app/agent_skills/x` 失败。
 
 **范围声明**：仅跑上述受影响的测试类（`mvn -pl <module> -Dtest=<类> test`），不跑全仓套件。
+
+### 4.1 容器内实测记录（2026-11-07，镜像 `company-rag:latest`，业务端口 8081）
+
+**#6 限流（验收 ⑤⑥⑦）** — 对 `/api/download/probe-file` 打真实 HTTP 请求，404 表示已穿过限流器到达业务层（探针 fileId 不存在），429 表示被限流拦截：
+
+| 场景 | 结果 |
+|---|---|
+| 匿名同一 IP，单分钟桶内 12 连击 | `[404×10, 429, 429]` — 第 11 次起 429，**证明 `OncePerRequestFilter` 未重复计数（每请求恰好 +1）** |
+| 已登录同一 userId，单分钟桶内 62 连击 | 首次 429 出现在**第 61 次**，前 60 次全放行 — 60/分钟阈值精确生效 |
+| 匿名打满后紧接已登录 12 连击 | 全放行 — `auth:userId` 与 `anon:ip` 桶完全隔离 |
+| 跨入下一分钟桶后再请求 | 恢复放行 — key 内 `epochMinute` 生效，无需重启 |
+| 非下载路径（`/api/auth/login`）15 连击 | 无 429 — 前缀匹配未误伤其他接口 |
+
+**#11 技能目录只读（验收 ⑭）** — 在真实 `Dockerfile` 产出的镜像内、以最终运行身份 `uid=999(appuser)` 断言：
+
+```
+残留写位数量(必须为0): 0
+OK: 无法新建文件   OK: 无法篡改   OK: 无法删除
+runtime_dirs_writable=0   (/app/logs /app/downloads /app/data/uploads /app/uploads 均可写)
+Python 3.14.4 可读取技能目录（FileSystemSkillRegistry 启动扫描不受影响）
+```
+
+**构建性能（附带修复 `c0fc591`）**：同一 `Dockerfile` 端到端构建，修复前 `dependency:go-offline` 层 **3 小时未完成**（Docker VM IO 仅 ~600 B/s），修复后 **10 分 18 秒 `EXIT=0`**。根因与 `maven-settings.xml` 的 `mirrorOf` 覆盖范围有关，详见该文件注释。
 
 ## 5. 附带发现
 
