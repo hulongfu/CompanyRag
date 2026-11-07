@@ -1,7 +1,8 @@
 # 遗留安全收口（审批去轮询 / 下载限流 / 租户白名单 / Python 执行）— 设计文档
 
 - 日期：2026-11-06
-- 状态：已实施（`614fa42`…`c0fc591`；14 条验收全部验证通过，含 ⑤⑥⑦ 的容器内真实下载实测）
+- 状态：已实施（`614fa42`…`65a0855`；14 条验收全部验证通过，含 ⑤⑥⑦ 的容器内真实下载实测）
+- 范围外附带修复：构建性能（`c0fc591`）、MCP 启动阻塞与状态谎报（`65a0855`），见 §4.1 与 §5
 - 范围：4 项"急需优化清单"中经代码核对后**尚未收口**的条目（#4 审批等待、#6 下载限流、#9 租户缺省策略、#11 Python 执行路径与技能只读）
 - 不在本文范围：清单中已修复的 7 项（JWT 用途隔离、RagController 删除、prod SQL 日志、向量通道 fail-closed、CodeSearch fail-closed、SpEL 沙箱、Flyway 双轨合一）；技能执行沙箱化（模式 3，见 §6 演进章节，单独立项）
 
@@ -57,6 +58,7 @@
 | #11 技能只读形态 | **`Dockerfile` 内置只读**（`chown root:root` + `chmod a-w`），不用 bind mount | 保持模式 1（技能随镜像发布）；Windows 宿主 bind mount 权限语义不可靠，且 `chown -R appuser /app` 会把技能目录改回可写，只读设置必须后置。挂载卷路线见 §6 |
 | 技能架构（本轮） | 维持模式 1（COPY 进镜像） | 当前 9 技能 506K、页面导入未进需求池；模式 1 安全边界最完整（可溯源、可回滚、依赖锁定），改挂载卷是为未发生的需求提前牺牲可溯源性 |
 | 依赖瘦身 / 分层 | **本轮不做**（用户明确不动 Dockerfile 依赖相关） | 镜像 1.94GB 的大头是 `requirements.txt` 90+ 包（多数技能未用），非技能脚本；作为独立优化另案 |
+| MCP 启动阻塞形态（范围外） | **三处一起修**：`timeout` 接入 netty、`connect()` 握手失败上抛、初始化移出 `main` 线程 | 只把初始化丢到后台线程能治好启动耗时，但 `timeout` 仍是死代码、`connected` 仍会谎报——失败清单与 `statusSnapshots()` 会继续失真。异步化本身安全：MCP 工具本就支持运行期由 `McpHealthScheduler` 重连并经 `McpToolRegistryChangedEvent` 补偿刷新到 Agent，无需在启动期同步等待 |
 
 ## 3. 设计
 
@@ -259,8 +261,26 @@ Python 3.14.4 可读取技能目录（FileSystemSkillRegistry 启动扫描不受
 
 **构建性能（附带修复 `c0fc591`）**：同一 `Dockerfile` 端到端构建，修复前 `dependency:go-offline` 层 **3 小时未完成**（Docker VM IO 仅 ~600 B/s），修复后 **10 分 18 秒 `EXIT=0`**。根因与 `maven-settings.xml` 的 `mirrorOf` 覆盖范围有关，详见该文件注释。
 
+**MCP 启动阻塞（附带修复 `65a0855`）** — 容器内两次真实重启计时，业务端口 8081：
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| `Started CompanyRagApplication` | **151.06 秒** | **26.2 秒 / 40.5 秒**（两次重启） |
+| MCP 初始化耗时 | 127 秒（占启动 84%），阻塞 `main` | 移出启动路径，在 `mcp-client-init` 线程完成 |
+| 不可达端点单次握手 | 42 秒（操作系统 TCP 超时，应用层不可控） | 受 `timeout` 配置约束 |
+
+修复后日志不再自相矛盾（原先同一毫秒先打"初始化失败"再打"初始化成功"）：
+
+```
+ERROR MCP Client [custom] 初始化失败，已加入失败清单
+WARN  MCP Client [custom] 初始化未成功，待调度器重连，URL: http://localhost:9001/mcp
+```
+
+回归护栏：`HttpMcpClientIntegrationTest#testTimeoutIsEnforced`（对端 5s 响应 + `timeout=1000`，断言 3s 内中断，实测抛 `ReadTimeoutException`）、`#testConnectFailsOnUnreachableEndpoint`（握手失败必须上抛且保持未连接态）。
+
 ## 5. 附带发现
 
+- **`HttpMcpClient.timeout` 曾是彻底的死代码**（修复前 `HttpMcpClient.java:29/36/39`：字段被构造函数赋值后，全类再无第二处引用）。这有两层代价：一是 yml 里的 `timeout: 30000/60000` 及其"网络请求建议设置较长超时"注释完全无效，真实耗时由操作系统 TCP 栈决定（实测 42 秒/请求）；二是它掩盖了第二个缺陷——`connect()` 开头无条件 `connected.compareAndSet(false, true)`，`sendInitializeRequest` 失败只 `return false`、`sendInitializedNotification` 直接 catch 吞异常，端点完全不可达时也向注册中心谎报连接成功，使 `statusSnapshots()` 的 `connected` 字段与失败清单双双失真。叠加 `McpClientAutoConfig` 在 `registerClient` 之后无条件打"初始化成功"（`registerClient` 内部吞异常，外层无从判断），形成三处互相掩护的假象。**教训**：配置项绑定字段后要有测试证明其生效，否则"配了"与"生效"的差距只能靠真实网络环境才暴露。
 - **`FileSystemSkillRegistry` 启动期一次性扫描**（`AgentFactory.java:94-97`）：技能目录在构造时扫一次，无运行期刷新入口。这直接决定了"改挂载卷"当前只能让启动时读到新技能，运行中丢技能进卷不生效——是 §6 模式 2/3 的前置依赖。
 - **镜像 1.94GB 的体积大头是 Python 依赖而非技能脚本**：技能脚本仅 506K，`requirements.txt` 90+ 包（含 pymupdf/pandas/numpy/pillow 等大编译产物，且多数技能未 import）。"技能变多→镜像变大"的直觉方向对、对象错。作为独立优化项，本轮不动。
 
