@@ -1,7 +1,10 @@
 # 多阶段构建（设计 D7 / §4.3）：
 #   阶段 1 builder：mvn package（复用 maven-settings.xml 阿里云镜像 + dependency:go-offline 依赖层缓存）
 #   阶段 2 runtime：只留 JRE + jar + agent_skills，最终镜像不含任何 .env 密钥文件
-# 已知代价：首次构建需在容器内下载全部依赖，明显变慢（用户已接受）
+# 已知代价：首次构建需在容器内下载全部依赖（约 10 分钟）。
+# 注意 maven-settings.xml 的 mirrorOf 必须覆盖 spring-milestones/spring-snapshots，
+# 否则 Maven 会为每个依赖直连 repo.spring.io 查元数据，容器内该域名超时 63s，
+# go-offline 层会拖到数小时（实测 3 小时未完成 vs 修复后 10 分钟完成）。
 
 # ============================================
 # 阶段 1：构建
