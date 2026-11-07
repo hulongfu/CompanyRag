@@ -6,11 +6,15 @@ import com.company.rag.mcp.model.McpToolDefinition;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
+import io.netty.channel.ChannelOption;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
+import reactor.netty.http.client.HttpClient;
 
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -38,9 +42,20 @@ public class HttpMcpClient implements McpClient {
         this.serverUrl = serverUrl;
         this.timeout = timeout;
         this.headers = headers != null ? headers : Collections.emptyMap();
-        
+
+        // timeout 此前只被赋值、从未生效，导致不可达端点只能等操作系统 TCP 超时
+        // （实测单个请求 42 秒），三个握手请求叠加把应用启动拖长约 2 分钟。
+        // 这里把它真正接到 netty：连接超时 + 响应超时；timeout<=0 表示不限制，保持旧行为。
+        HttpClient httpClient = HttpClient.create();
+        if (timeout > 0) {
+            httpClient = httpClient
+                    .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, timeout)
+                    .responseTimeout(Duration.ofMillis(timeout));
+        }
+
         this.webClient = WebClient.builder()
                 .baseUrl(serverUrl)
+                .clientConnector(new ReactorClientHttpConnector(httpClient))
                 .codecs(configurer -> configurer.defaultCodecs().maxInMemorySize(1024 * 1024)) // 1MB
                 .build();
         
@@ -54,14 +69,21 @@ public class HttpMcpClient implements McpClient {
     
     @Override
     public void connect() {
-        if (connected.compareAndSet(false, true)) {
-            log.info("MCP Client [{}] 正在连接到服务器：{}", clientId, serverUrl);
-            // 发送 initialize 请求
-            sendInitializeRequest();
-            // 发送 notifications/initialized 通知
-            sendInitializedNotification();
-            log.info("MCP Client [{}] 连接成功", clientId);
+        if (connected.get()) {
+            return;
         }
+        log.info("MCP Client [{}] 正在连接到服务器：{}", clientId, serverUrl);
+        // 握手任一步失败都必须抛出并留在未连接态：此前无论成败都先把 connected 置为 true，
+        // 导致端点完全不可达时也向上层谎报"连接成功"，注册中心的失败清单与状态快照双双失真。
+        boolean initialized = sendInitializeRequest();
+        if (!initialized) {
+            connected.set(false);
+            throw new IllegalStateException("MCP Client [" + clientId + "] initialize 握手失败：" + serverUrl);
+        }
+        // 发送 notifications/initialized 通知
+        sendInitializedNotification();
+        connected.set(true);
+        log.info("MCP Client [{}] 连接成功", clientId);
     }
     
     @Override
@@ -164,8 +186,10 @@ public class HttpMcpClient implements McpClient {
     
     /**
      * 发送 initialize 请求
+     *
+     * @return true 表示拿到了对端的 JSON-RPC 响应（端点可达）；false 表示网络/HTTP 层失败
      */
-    private void sendInitializeRequest() {
+    private boolean sendInitializeRequest() {
         try {
             JsonRpcRequest request = new JsonRpcRequest();
             request.setJsonrpc("2.0");
@@ -185,8 +209,11 @@ public class HttpMcpClient implements McpClient {
                 // MCP HTTP SSE 传输中，session ID 通常在 HTTP 响应头中，但有些服务器会放在 result 中
                 log.debug("MCP Client [{}] initialize 响应：{}", clientId, response.getResult());
             }
+            // 能拿到响应即视为端点可达；JSON-RPC 层面的 error 属协议协商细节，不改判连接结果
+            return true;
         } catch (Exception e) {
             log.warn("MCP Client [{}] initialize 请求失败", clientId, e);
+            return false;
         }
     }
     
