@@ -40,7 +40,20 @@ FROM docker.m.daocloud.io/library/eclipse-temurin:17-jre
 WORKDIR /app
 
 # 安装 Python 和系统依赖
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# 先把 apt 源换到清华镜像：基础镜像（eclipse-temurin:17-jre，Ubuntu resolute）默认源走
+# archive.ubuntu.com 的 80 端口，本机网络对该端口是 connection refused，
+# 导致 apt-get update 索引全部拉取失败、后续包全部 "Unable to locate package"。
+# 基础镜像使用 deb822 格式（sources.list.d/ubuntu.sources），故两个位置都做替换。
+RUN set -eux; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
+        if [ -f "$f" ]; then \
+            sed -i \
+                -e 's|http://archive.ubuntu.com/ubuntu|https://mirrors.tuna.tsinghua.edu.cn/ubuntu|g' \
+                -e 's|http://security.ubuntu.com/ubuntu|https://mirrors.tuna.tsinghua.edu.cn/ubuntu|g' \
+                "$f"; \
+        fi; \
+    done; \
+    apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
     python3-venv \

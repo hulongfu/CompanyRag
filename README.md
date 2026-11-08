@@ -285,7 +285,7 @@
 ```bash
 AGENT_APPROVAL_ENABLED=false            # 总开关（默认关，开启才走审批门）
 AGENT_APPROVAL_TIMEOUT=300              # 同步等待人工审批上限（秒），超时转 DENIED
-AGENT_APPROVAL_POLL_INTERVAL=500        # 等待期间轮询 DB 状态间隔（毫秒）
+AGENT_APPROVAL_POLL_INTERVAL=2000        # 等待期间轮询 DB 状态间隔（毫秒）
 AGENT_APPROVAL_HIGH_RISK_TOOLS=execute  # 高危兜底集（逗号分隔工具名）
 ```
 
@@ -312,7 +312,7 @@ AGENT_APPROVAL_HIGH_RISK_TOOLS=execute  # 高危兜底集（逗号分隔工具�
 
 | 组件 | 技术选型 |
 |------|---------|
-| 框架 | Spring Boot 3.4 + Spring AI 1.0 |
+| 框架 | Spring Boot 3.4 + Spring AI 1.1（OpenAI 兼容 + Spring AI Alibaba Graph） |
 | 数据库 | PostgreSQL 16 + PGVector |
 | 缓存 | Redis (Redisson) |
 | ORM | MyBatis-Plus 3.5 |
@@ -335,8 +335,12 @@ AGENT_APPROVAL_HIGH_RISK_TOOLS=execute  # 高危兜底集（逗号分隔工具�
 
 ```bash
 # 启动 PostgreSQL (PGVector) + Redis
-docker compose up -d postgres redis
+docker compose --profile stack up -d postgres redis
 ```
+
+> 内置 `postgres` / `redis` 挂在 profile `stack` 下、**默认不启动**，它们会占用宿主机 5432 / 6379。
+> 若本机已有 pgvector / redis 在跑（如复用 dify 的容器），**跳过本步骤**，直接按下方
+> 「Docker Compose 完整部署」用外部网络接入现有实例，否则会报 `port is already allocated`。
 
 ### 2. 配置环境变量
 
@@ -523,7 +527,8 @@ psql -U postgres -d company_rag -c "SELECT id, tenant_code, schema_name FROM sys
 
 #### 5.0.1 手动执行迁移脚本（`sql/migrations/V*.sql`）
 
-> **所有 V1~V7 迁移都需要人工执行**，没有任何机制会自动跑它们。清单、执行顺序、前置条件与回滚见 `sql/migrations/README.md`。
+> **所有 V1~V8 迁移都需要人工执行**，没有任何机制会自动跑它们。清单、执行顺序、前置条件与回滚见 `sql/migrations/README.md`。
+> 其中 V1~V7 必须在**应用首次启动之前**执行，V8（转移租户表属主）必须在**应用首启之后**执行一次。
 
 **为何本项目不使用 Flyway？**
 
@@ -694,15 +699,41 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 
 ### 6. Docker Compose 完整部署
 
+凭据统一放在项目根目录 `.env`（从 `.env.example` 复制），随后一条命令即可：
+
 ```bash
-export DASHSCOPE_API_KEY=sk-your-api-key
-export SILICONFLOW_API_KEY=sk-your-siliconflow-key
-docker compose up -d
+docker compose up -d app prometheus alertmanager grafana
 ```
+
+详见下文 [Docker 部署指南 → 一键全量部署与灾备恢复](#一键全量部署与灾备恢复当前实际使用的方式)。
 
 ## Docker 部署指南
 
 > 📌 **需要部署到 Kubernetes？** 参见 [Kubernetes 部署指南](docs/k8s-deployment.md)
+
+### 一键全量部署与灾备恢复（当前实际使用的方式）
+
+```bash
+# 构建镜像 + 建网络 + 起容器，一条命令完成；镜像已存在时自动跳过构建
+docker compose up -d app prometheus alertmanager grafana
+```
+
+即使**容器、镜像、网络被全部删除**，上面这一条命令也能全量恢复，无任何手工前置步骤：
+
+- **镜像**：`docker-compose.yml` 的 `app.build: .` 会在镜像缺失时自动触发多阶段构建（首次约 10 分钟，依赖层有缓存）。需强制重建时先执行 `docker compose build app`。
+- **网络**：本项目网络 `companyrag-net` 由 Compose 自己创建并托管生命周期，无需手工 `docker network create`。
+- **数据库与缓存**：复用外部 `docker_default` 网络中已有的 `pgvector` / `redis` 容器（见 `docker-compose.yml` 的 `dify_default`）。数据落在 pgvector 容器卷与 named volume 中，删容器/镜像/网络都不会丢数据。
+- **端口**：`18080`→业务 8081、`19081`→metrics 9081、`9090` Prometheus、`9093` Alertmanager、`3000` Grafana。
+
+启动后验证：
+
+```bash
+docker ps --format 'table {{.Names}}\t{{.Status}}'   # company-rag-app 应为 (healthy)
+curl http://localhost:19081/actuator/health          # {"status":"UP",...}
+```
+
+> 内置的 `postgres` / `redis` 服务挂在 profile `stack` 下、默认不启动（避免与本机已有的 pgvector/redis 抢 5432/6379 端口）。
+> 需要项目自带的独立数据库栈时才显式启用：`docker compose --profile stack up -d`。
 
 ### 前置条件
 
@@ -722,147 +753,119 @@ cd CompanyRag
 
 #### 2. 配置环境变量
 
-**方式一：使用 .env.docker 文件（推荐）**
+凭据的**唯一契约源**是项目根目录的 `.env`（compose 里写作 `env_file: .env`）：
 
 ```bash
-# 步骤 1：复制 Docker 部署环境变量模板
-copy company-rag-bootstrap\.env.docker.example company-rag-bootstrap\.env.docker  # Windows
-cp company-rag-bootstrap/.env.docker.example company-rag-bootstrap/.env.docker    # Linux/Mac
-
-# 步骤 2：编辑 .env.docker 文件，填写真实配置（见下方变量说明）
-
-# 步骤 3（可选）：如果需要使用 .env 文件，复制一份
-copy company-rag-bootstrap\.env.docker company-rag-bootstrap\.env  # Windows
-cp company-rag-bootstrap/.env.docker company-rag-bootstrap/.env    # Linux/Mac
+copy .env.example .env   # Windows
+cp .env.example .env     # Linux/Mac
 ```
 
-编辑 `company-rag-bootstrap/.env.docker` 文件，配置以下必需变量：
+需要在 `.env` 里填的只有凭据与开关类：
 
 ```bash
 # 【必须配置】API Keys
 DASHSCOPE_API_KEY=sk-your-dashscope-api-key
 SILICONFLOW_API_KEY=sk-your-siliconflow-api-key
 
-# 【必须配置】数据库配置（容器间通信使用容器名称）
-POSTGRES_HOST=docker-pgvector-1
-POSTGRES_PORT=5432
-POSTGRES_DB=company_rag
-POSTGRES_USER=postgres
+# 【必须配置】数据库 / Redis 密码
 POSTGRES_PASSWORD=your_strong_password_here
-
-# 【必须配置】Redis 配置
-REDIS_HOST=docker-redis-1
-REDIS_PORT=6379
 REDIS_PASSWORD=your_strong_password_here
 
 # 【必须配置】JWT 密钥（Base64 编码）
 # 生成方法：openssl rand -base64 32 | tr -d '\n'
-JWT_SECRET=Y29tcGFueS1yYWctZG9ja2VyLWRlcGxveW1lbnQtc2VjcmV0LWtleS1mb3Itand0LXRva2VuLTIwMjY=
+# 使用示例密钥应用会拒绝启动
+JWT_SECRET=生成的 Base64 字符串
 
-# 【可选】服务端口
-SERVER_PORT=8080
-SPRING_PROFILES_ACTIVE=prod
+# 【必须配置】Grafana 管理员密码（compose 用 ${VAR:?} 强制校验，缺失直接报错）
+GRAFANA_ADMIN_PASSWORD=your_grafana_password
+
+# 【必须配置】业务端口，容器内监听端口，需与 compose 端口映射的容器侧一致
+SERVER_PORT=8081
 ```
 
-**方式二：使用 docker-compose.yml 的环境变量**
+> **不要在 `.env` 里配 `POSTGRES_HOST` / `REDIS_HOST` 等拓扑值。**
+> `docker-compose.yml` 的 app 服务用服务级 `environment` 覆盖了 `POSTGRES_HOST=pgvector`、
+> `POSTGRES_PORT=5432`、`REDIS_HOST=redis`、`REDIS_PORT=6379`，以及 `PYTHON_EXEC_PATH`、
+> `SKILLS_PATH`、`AGENT_WORK_DIR` 等容器内路径（服务级 `environment` 优先级高于 `env_file`）。
+> `.env` 里那些 Windows 宿主路径是给 IDE 内直接跑 Java 用的；原样注入 Linux 容器会在
+> `/app` 下建出字面量目录并让技能脚本找不到解释器。
+
+#### 3. 准备 PostgreSQL 与 Redis
+
+默认复用本机已有的 PGVector / Redis 容器（挂在 `docker_default` 网络上，别名 `pgvector` / `redis`），
+**无需为本项目单独起数据库**。确认它们在跑即可：
 
 ```bash
-# 设置环境变量
-export DASHSCOPE_API_KEY=sk-your-api-key
-export SILICONFLOW_API_KEY=sk-your-siliconflow-api-key
-export POSTGRES_PASSWORD=your_strong_password
-export REDIS_PASSWORD=your_strong_password
-export JWT_SECRET=$(openssl rand -base64 32 | tr -d '\n')
-
-# 启动容器
-docker compose up -d
+docker ps --format 'table {{.Names}}\t{{.Status}}' | grep -E 'pgvector|redis'
 ```
 
-#### 3. 启动基础设施容器
+若需要项目自带的独立数据库栈（内置服务挂在 profile `stack` 下，默认不启动，避免抢 5432/6379）：
 
 ```bash
-# 启动 PostgreSQL (PGVector) + Redis
-docker compose up -d postgres redis
-
-# 验证容器状态
-docker ps
-
-# 预期输出：
-# CONTAINER ID   IMAGE                    STATUS         PORTS                    NAMES
-# xxxxxxx        redis:7-alpine           Up 10 seconds  0.0.0.0:6379->6379/tcp   docker-redis-1
-# xxxxxxx        pgvector/pgvector:pg16   Up 10 seconds  0.0.0.0:5433->5432/tcp   docker-pgvector-1
+docker compose --profile stack up -d postgres redis
 ```
 
 #### 4. 构建应用镜像
 
-**方式一：本地 Maven 构建 + Docker 打包（推荐，利用本地缓存）**
+> `docker compose up -d` 在镜像缺失时会自动构建，本步骤单独执行只是为了看清构建日志或强制重建。
+
+**方式一：容器内多阶段构建（默认，无需本地 Maven）**
 
 ```bash
-# 本地 Maven 构建（约 1-2 分钟）
+# 阶段1 maven:3.9-eclipse-temurin-17 编译打包，阶段2 eclipse-temurin:17-jre 运行
+# 首次约 10 分钟（依赖层有缓存，之后重构建很快）
+docker compose build app
+```
+
+**方式二：本地 Maven 构建 + 只替换 jar（最快，适合反复调试）**
+
+```bash
+# 本地打包
 mvn clean package -DskipTests -pl company-rag-bootstrap -am
 
-# 构建 Docker 镜像（约 2-3 分钟）
-docker build -t company-rag:latest .
+# 复用现有镜像的运行层，只替换 /app/app.jar（BASE 指向当前在用的镜像）
+docker build --build-arg BASE=company-rag:latest \
+  -f Dockerfile.local -t company-rag:latest company-rag-bootstrap/target
 ```
 
-**方式二：Docker 多阶段构建（无需本地 Maven）**
+> 方式一必须走 `-Dmaven.test.skip=true`（Dockerfile 已内置）：`.dockerignore` 排除了 `*Test.java`，
+> 只写 `-DskipTests` 会因测试类引用不到而编译失败。
+
+#### 5. 启动
 
 ```bash
-# 直接在 Docker 内完成 Maven 构建和打包（首次约 10-15 分钟）
-docker build -t company-rag:latest --target full-build .
-```
-
-#### 5. 部署应用容器
-
-```bash
-# 创建 Docker 网络（如果不存在）
-docker network create my-ai-network
-
-# 启动应用容器
-docker run -d \
-  --name company-rag-1 \
-  --network my-ai-network \
-  -p 8080:8080 \
-  --env-file company-rag-bootstrap/.env \
-  -e PYTHON_EXEC_PATH=/usr/bin/python \
-  company-rag:latest
-```
-
-**Windows PowerShell 示例：**
-
-```powershell
-docker run -d `
-  --name company-rag-1 `
-  --network my-ai-network `
-  -p 8080:8080 `
-  --env-file company-rag-bootstrap/.env `
-  -e PYTHON_EXEC_PATH=/usr/bin/python `
-  company-rag:latest
+docker compose up -d app prometheus alertmanager grafana
 ```
 
 #### 6. 验证部署
 
 ```bash
-# 查看容器状态
-docker ps | grep company-rag
+# 查看容器状态（company-rag-app 应为 healthy）
+docker ps --format 'table {{.Names}}\t{{.Status}}'
 
 # 查看应用日志
-docker logs -f company-rag-1
+docker logs -f company-rag-app
 
 # 预期看到以下日志表示启动成功：
+# TomcatWebServer - Tomcat started on port 8081 (http) with context path '/'
+# TomcatWebServer - Tomcat started on port 9081 (http) with context path '/'
 # CompanyRagApplication - Started CompanyRagApplication in XX.XXX seconds
-# o.s.b.w.embedded.tomcat.TomcatWebServer - Tomcat started on port(s): 8080 (http)
+
+# 健康检查（management 端口独立于业务端口）
+curl http://localhost:19081/actuator/health
 ```
 
 #### 7. 访问系统
 
 | 服务 | 地址 | 说明 |
 |------|------|------|
-| 应用 | http://localhost:8080 | 知识库首页 |
-| PostgreSQL | localhost:5433 | 数据库（外部访问） |
+| 应用 | http://localhost:18080 | 知识库首页（18080 → 容器内 8081） |
+| 健康检查 / 指标 | http://localhost:19081 | management 端口（→ 容器内 9081） |
+| PostgreSQL | localhost:5433 | 数据库宿主映射；**容器间互访必须用 5432** |
 | Redis | localhost:6379 | 缓存（外部访问） |
 | Prometheus | http://localhost:9090 | 监控指标 |
-| Grafana | http://localhost:3000 | 可视化（admin/admin） |
+| Alertmanager | http://localhost:9093 | 告警 |
+| Grafana | http://localhost:3000 | 可视化（admin / `$GRAFANA_ADMIN_PASSWORD`） |
 
 **首次登录：**
 - 用户名：`admin`
@@ -871,32 +874,33 @@ docker logs -f company-rag-1
 
 ### 容器网络配置
 
-**容器间通信拓扑：**
+**容器间通信拓扑（双网络）：**
 
 ```
-┌─────────────────┐      my-ai-network      ┌─────────────────┐
-│  company-rag-1  │ ◄────────────────────► │  docker-pgvector-1│
-│   (应用容器)     │                         │   (PostgreSQL)    │
-│                 │                         │                   │
-│                 │ ◄────────────────────► │  docker-redis-1   │
-│                 │                         │   (Redis)         │
-└─────────────────┘                         └─────────────────┘
+        companyrag-net（compose 创建并托管）          docker_default（dify 项目，external 接入）
+   ┌──────────────────────────────────────┐      ┌──────────────────────────────────┐
+   │  app ◄── prometheus / alertmanager   │      │                                  │
+   │   │        （按服务名互访）            │      │                                  │
+   │   └──────────────────────────────────┼──────┼─► pgvector:5432 / redis:6379     │
+   │        grafana :3000                 │      │   （docker-pgvector-1 / -redis-1）│
+   └──────────────────────────────────────┘      └──────────────────────────────────┘
 ```
 
 **关键配置说明：**
 
-1. **容器名称**：
-   - PostgreSQL: `docker-pgvector-1`
-   - Redis: `docker-redis-1`
-   - 应用：`company-rag-1`
+1. **两个网络各司其职**：
+   - `companyrag-net`：compose 顶层 `networks.default` 显式指定名字并自建托管，
+     Prometheus / Alertmanager / Grafana 靠服务名解析到 app。
+   - `docker_default`：以 `external` 方式接入 dify 项目网络，直接复用其中 `pgvector` / `redis` 别名。
 
-2. **网络模式**：
-   - 所有容器连接到 `my-ai-network` 专用网络
-   - 容器间通过容器名称直接通信（DNS 解析）
+2. **为什么显式指定 `companyrag-net`**：compose 会按项目名推导出默认网络名 `companyrag_default`。
+   该名一旦被手工 `network create` 过（不带 compose 标签），compose 会拒绝接管并报
+   `has incorrect label com.docker.compose.network`。换一个不冲突的名字后，`up` 不再需要先手工建网。
 
-3. **环境变量传递**：
-   - `.env` 文件中的 `POSTGRES_HOST=docker-pgvector-1` 指向 PostgreSQL 容器
-   - `.env` 文件中的 `REDIS_HOST=docker-redis-1` 指向 Redis 容器
+3. **容器名**：应用 `company-rag-app`，监控 `company-rag-prometheus` / `-alertmanager` / `-grafana`。
+
+4. **环境变量传递**：凭据走根目录 `.env`；拓扑（`POSTGRES_HOST=pgvector`、`REDIS_HOST=redis` 等）
+   由 compose 服务级 `environment` 写死覆盖，见上文第 2 步说明。
 
 ### 常见问题排查
 
@@ -904,18 +908,22 @@ docker logs -f company-rag-1
 
 **问题：** `Error creating bean with name 'redisson'`
 
-**原因：** Redis 容器名称或网络配置不匹配
+**原因：** 应用连不上 Redis——通常是 `docker-redis-1` 没在跑，或它不在 `docker_default` 网络上
 
 **解决：**
 ```bash
-# 检查容器网络
-docker network inspect my-ai-network
+# 确认 Redis 容器在跑
+docker ps --format 'table {{.Names}}\t{{.Status}}' | grep redis
 
-# 确认 Redis 容器名称
-docker ps | grep redis
+# 确认它挂在 docker_default 且别名为 redis
+docker inspect docker-redis-1 --format '{{json .NetworkSettings.Networks}}'
 
-# 修改 .env 中的 REDIS_HOST 与实际容器名称一致
+# 在应用容器内验证 DNS 与连通性
+docker exec company-rag-app getent hosts redis pgvector
 ```
+
+> `REDIS_HOST` 由 compose 服务级 `environment` 固定为 `redis`，**改 `.env` 不会生效**，
+> 要改拓扑得改 `docker-compose.yml` 的 app 服务。
 
 #### 2. JWT_SECRET 格式错误
 
@@ -934,15 +942,20 @@ JWT_SECRET=生成的 Base64 字符串
 
 #### 3. 数据库连接失败
 
-**问题：** `Failed to resolve 'docker-pgvector-1'`
+**问题：** `Failed to resolve 'pgvector'`
 
-**原因：** 容器不在同一网络
+**原因：** 应用容器没挂到 `docker_default`，或 pgvector 容器/别名不在了
 
 **解决：**
 ```bash
-# 将容器连接到同一网络
-docker network connect my-ai-network docker-pgvector-1
-docker network connect my-ai-network company-rag-1
+# 确认应用挂了两个网络（应有 companyrag-net 与 docker_default）
+docker inspect company-rag-app --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+
+# 确认 pgvector 在 docker_default 上且别名为 pgvector
+docker inspect docker-pgvector-1 --format '{{json .NetworkSettings.Networks}}'
+
+# 容器间必须用容器内端口 5432，宿主机看到的 5433 只是 dify 的端口映射
+docker exec company-rag-app getent hosts pgvector
 ```
 
 #### 4. 内存不足
@@ -954,10 +967,9 @@ docker network connect my-ai-network company-rag-1
 # 增加 Docker 内存限制（Windows/Mac）
 # Docker Desktop → Settings → Resources → Memory → 调整为 4GB+
 
-# 或者限制 JVM 堆内存
-docker run -d \
-  -e JAVA_TOOL_OPTIONS="-Xmx2g" \
-  company-rag:latest
+# 或者限制 JVM 堆内存：在 docker-compose.yml 的 app.environment 里加
+#   JAVA_TOOL_OPTIONS: "-Xmx2g"
+# 然后 docker compose up -d app
 ```
 
 #### 5. Python 依赖安装失败
@@ -1010,20 +1022,18 @@ curl -X POST "http://localhost:8081/api/document/{taskId}/retry-step" \
 ### 清理和重置
 
 ```bash
-# 停止所有容器
+# 停止并删除本项目的容器与 compose 托管网络（数据卷保留）
 docker compose down
 
-# 删除应用容器
-docker stop company-rag-1
-docker rm company-rag-1
-
-# 删除所有容器和网络（谨慎操作）
+# 连数据卷一起删除（谨慎：uploads / promdata / grafanadata 会一并清空）
 docker compose down -v
-docker network prune -f
 
 # 删除镜像
 docker rmi company-rag:latest
 ```
+
+> `docker compose down` **不会**碰 dify 项目的 `docker-pgvector-1` / `docker-redis-1` 及其数据卷，
+> 也不会删 `docker_default` 网络（它是 external 接入的）。业务数据在 pgvector 容器卷里，不受影响。
 
 ### 生产环境建议
 
@@ -1038,10 +1048,9 @@ docker rmi company-rag:latest
 ### 性能调优
 
 **JVM 参数优化：**
-```bash
-docker run -d \
-  -e JAVA_TOOL_OPTIONS="-Xms2g -Xmx4g -XX:+UseG1GC" \
-  company-rag:latest
+```yaml
+# docker-compose.yml → app.environment
+JAVA_TOOL_OPTIONS: "-Xms2g -Xmx4g -XX:+UseG1GC"
 ```
 
 **数据库连接池优化：**
@@ -1553,6 +1562,8 @@ company-rag/
 │   ├── approve/               # 工具审批门(审批单/服务/超时收敛器)
 │   └── service/               # Agent编排服务
 ├── company-rag-workflow/      # 通用工作流底座(CompiledGraph引擎/checkpoint/审批)
+├── company-rag-mcp/           # MCP 服务端(工具暴露)
+├── company-rag-mcp-client/    # MCP 客户端(外部 MCP server 接入与探活)
 ├── company-rag-web/           # Web层(Controller + 前端页面)
 ├── company-rag-bootstrap/     # 启动模块(配置/入口)
 ├── sql/                       # 数据库初始化脚本
@@ -1584,7 +1595,10 @@ company-rag/
      并清理重复租户，详见 `sql/migrations/README.md` 的「已知缺口」
 3. 启动应用：`tenantSchemaInitializer` 对 `schema_name` 为空的租户执行 `createTenantSchema`
    （建 schema + 业务表 + RLS + GRANT + 全文检索），随后 `SchemaMigrationConfig` 幂等兜底。
-4. `sql/_archive/` 下 4 个历史脚本**不要执行**，`sql/seed-it.sql` 仅 IT 回归用。
+4. 应用首启建完租户 schema 后，再以 superuser 执行一次 `V8__transfer_tenant_table_ownership.sql`：
+   把租户业务表属主从 `postgres` 转给 `company_rag_app`。**不跑这一步，`SchemaMigrationConfig` 的后续 DDL
+   会因 `must be owner` 被降级为 WARN 而永不生效**（新增列/索引/RLS 策略静默丢失）。存量环境同样只需跑一次。
+5. `sql/_archive/` 下历史脚本**不要执行**，`sql/seed-it.sql` 仅 IT 回归用。
 
 **验证初始化完成：**
 ```bash

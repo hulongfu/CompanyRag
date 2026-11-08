@@ -94,8 +94,9 @@ services:
     # 不声明 depends_on：postgres/redis 默认由 profile stack 关闭，
     # 依赖未启用的服务会让 compose 直接报错。DB/Redis 由 dify 项目独立保障。
     networks:
-      # companyrag_default：让 prometheus / alertmanager 用服务名解析到本容器（别名 app）
-      - companyrag_default
+      # default（companyrag-net）：compose 创建并托管的本项目网络，
+      # 让同网络的 prometheus / alertmanager 用服务名解析到本容器
+      - default
       # docker_default：dify 项目网络，pgvector / redis 的容器名与别名在此网络内可解析
       - dify_default
     volumes:
@@ -147,11 +148,16 @@ services:
     volumes:
       - grafanadata:/var/lib/grafana
 
+# 本项目网络由 compose 创建并托管（打上 com.docker.compose.* 标签），
+# 容器与网络被误删后一条 `docker compose up -d` 即可全量恢复，无需手工 network create。
+# 显式起名而非沿用 compose 按项目名推导出的 companyrag_default：
+# 该推导名曾被手工 network create 过（不带 compose 标签），compose 一旦发现同名但标签不对的网络
+# 就直接报错拒绝接管："network companyrag_default was found but has incorrect label
+# com.docker.compose.network"，导致必须先手工清理网络才能 up。
+# 改用独立名字后，任何人误建同名网络的隐患都被规避，up 不再需要先建网。
 networks:
-  # 本项目网络：prometheus / alertmanager 通过服务名（别名 app）互访
-  companyrag_default:
-    external: true
-    name: companyrag_default
+  default:
+    name: companyrag-net
   # dify 项目网络：以 external 方式接入，直接复用其 pgvector / redis 别名
   dify_default:
     external: true
