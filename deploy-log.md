@@ -1666,4 +1666,50 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 
   本记录仅为 Git Push 证据，不构成发布/部署证据。
 
+### Git Push #30
+
+- record_no:              30
+- push_time:              2026-11-08T21:47:25+08:00
+- commit_type:            Task
+- task_id:                0000
+- task_name:              untitled
+- commit_hash:            9ef5d61ddb0f79278e01276e7311d920f45c850d
+- branch:                 main
+- remote:                 gitee（成功）+ origin/github（失败，网络不可达）
+- staged_files:
+  - docker-compose.yml（修改 +12 -6 - 本项目网络改由 compose 托管，命名 `companyrag-net`）
+  - Dockerfile（修改 +14 -1 - apt 源替换为清华镜像，兼容 deb822 格式）
+  - .env.example（修改 +2 -2 - `AGENT_APPROVAL_POLL_INTERVAL` 500→2000，与 application.yml 默认值对齐）
+  - README.md（修改 +150 -136 - 部署章节按实况重写，清理过时引用）
+- commit_message:         Task:0000_untitled：host compose network as companyrag-net, switch apt to tuna mirror, align poll interval, correct deployment docs
+- commit_command:         git add .env.example Dockerfile README.md docker-compose.yml && git commit -m "Task:0000_untitled：host compose network as companyrag-net, switch apt to tuna mirror, align poll interval, correct deployment docs"
+- commit_exit_code:       0
+- push_command:           git push gitee main; git push origin main
+- push_exit_code:         gitee=0（`a533ec9..9ef5d61  main -> main`，pre-push 门禁 `scripts/verify.sh` 通过）；github(origin) 失败 exit=128：`fatal: unable to access 'https://github.com/hulongfu/CompanyRag.git/': Failed to connect to github.com port 443 after 21203 ms: Couldn't connect to server`
+- remote_head_check_command: git ls-remote gitee refs/heads/main
+- remote_head:            9ef5d61ddb0f79278e01276e7311d920f45c850d（gitee，`ls-remote` 实测与本地 HEAD 完全一致；github 因连接失败未取回远端值）
+- result:                 推送证据完整（gitee 侧）：提交哈希、推送命令 exit=0、分支 main、`ls-remote` 远端 tip 与本地一致、暂存文件清单与本记录一致，pre-push 门禁实跑通过（依赖方向 R1 校验 10 模块通过；本次无 Java 改动，门禁自行跳过编译与测试；部署预检 8 项必需项全通过）。github(origin) 因 443 不可达推送失败，按用户指示不重试，待网络恢复补推 `git push origin main`。
+
+  **本次变更背景与内容**：
+
+  1. **compose 网络改由 compose 托管（`docker-compose.yml`）**：原 `companyrag_default` 声明为 `external: true`，需事先手工 `docker network create`，且该推导名曾被手工建过（不带 `com.docker.compose.*` 标签），compose 发现同名但标签不符会直接拒绝接管并报 `network companyrag_default was found but has incorrect label com.docker.compose.network`，导致每次必须先手工清网才能 `up`。改为 `networks.default.name: companyrag-net` 后由 compose 创建并托管生命周期，容器/镜像/网络被全删也能一条 `docker compose up -d app prometheus alertmanager grafana` 全量恢复；app 的 `networks` 同步由 `companyrag_default` 改为 `default`，`dify_default`（外部 pgvector/redis）保持 `external` 不变。
+  2. **Dockerfile apt 源替换为清华镜像**：基础镜像 `eclipse-temurin:17-jre`（Ubuntu resolute）默认走 `archive.ubuntu.com` 的 80 端口，本机网络对该端口 connection refused，`apt-get update` 索引全失败导致后续 `python3` 等包 `Unable to locate package`、构建中断。改为 `sed` 同时替换 `/etc/apt/sources.list` 与 `/etc/apt/sources.list.d/ubuntu.sources`（基础镜像用 deb822 格式），并包 `set -eux` + `[ -f "$f" ]` 判空。
+  3. **`.env.example` 对齐运行期默认值**：`AGENT_APPROVAL_POLL_INTERVAL` 500→2000，与 `application.yml:272` 的 `agent.approval.poll-interval-ms` 默认值一致，避免模板与实际默认值不一致误导配置。
+  4. **README 部署章节按实况重写**：快速开始补 `--profile stack`（内置 postgres/redis 默认不启动、会占宿主机 5432/6379，本机已有 pgvector/redis 时应跳过并走外部网络接入，否则报 `port is already allocated`）；新增「一键全量部署与灾备恢复」小节；凭据契约源从已废弃的 `company-rag-bootstrap/.env.docker` 统一改为根目录 `.env`（compose 的 `env_file: .env`）；迁移范围 V1~V7 修正为 V1~V8 并注明 V8 须在应用首启后执行；框架版本 Spring AI 1.0→1.1（OpenAI 兼容 + Spring AI Alibaba Graph）。
+
+  **验证（均为实跑，窄范围）**：
+  - `docker compose config --quiet` → exit=0；`docker compose config --format json` 解析出 `networks: ['default','dify_default']`、`app.networks: {default, dify_default}`，确认网络改名后服务接线正确。
+  - `docker exec company-rag-app grep -rho mirrors.tuna.tsinghua.edu.cn /etc/apt/sources.list.d/ubuntu.sources` → 命中，`python3 --version` → `Python 3.14.4`，证明 Dockerfile 改动已在实际构建产物中生效（镜像 `company-rag:latest` 构建于 Dockerfile 修改之后）。
+  - README 过时引用终检：`my-ai-network`、`company-rag-1`、`--target full-build`、`.env.docker`、`docker run -d`、`Spring AI 1.0` 全部 0 命中；`--profile stack` 与 compose 的 `profiles: ["stack"]` 一致。
+  - pre-push 门禁 `scripts/verify.sh` → 「门禁通过」（依赖方向 R1 校验 10 模块无环且落在白名单；本次无 Java 模块改动，门禁自行跳过编译与测试；部署预检 8 项必需项均通过）。
+  - 本次为配置与文档变更，未涉及 Java 源码，未跑 `mvn` 编译与测试。
+
+  **风险点**：
+  - **部署/网络面（需知晓）**：网络名由 `companyrag_default` 变为 `companyrag-net`。任何在本项目网络外按旧网络名硬编码的脚本（如 `docker run --network companyrag_default`、`docker exec` 前的网络判断）需同步更新；prometheus/alertmanager 走服务名解析，不受影响。旧的 `companyrag_default` 网络若仍存在不会被自动删除，可手工 `docker network rm companyrag_default` 清理。
+  - Dockerfile 的 apt 源替换绑定了清华镜像可用性；若该镜像站不可达，构建会失败（原默认真源在本机网络下本就不可用，属净改善）。
+  - `docker-compose.yml` 顶层 `version` 字段已废弃，`compose config` 每次告警 `the attribute version is obsolete`，本次未清理（不影响行为）。
+  - github(origin) 未推送成功，远端仍停留在 `a533ec9` 之前的状态，本地与 gitee 领先；网络恢复后需补推，否则 github 侧克隆出的代码不含本次改动。
+
+  本记录仅为 Git Push 证据，不构成发布/部署证据。
+
 
