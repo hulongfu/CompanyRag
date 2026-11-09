@@ -5,8 +5,14 @@ import com.company.rag.mcp.model.JsonRpcResponse;
 import com.company.rag.mcp.model.McpToolDefinition;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.extern.slf4j.Slf4j;
 import io.netty.channel.ChannelOption;
+import io.netty.resolver.AddressResolver;
+import io.netty.resolver.AddressResolverGroup;
+import io.netty.resolver.DefaultAddressResolverGroup;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.Promise;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -14,8 +20,15 @@ import org.springframework.web.reactive.function.client.WebClientResponseExcepti
 import reactor.core.publisher.Mono;
 import reactor.netty.http.client.HttpClient;
 
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,6 +60,12 @@ public class HttpMcpClient implements McpClient {
         // （实测单个请求 42 秒），三个握手请求叠加把应用启动拖长约 2 分钟。
         // 这里把它真正接到 netty：连接超时 + 响应超时；timeout<=0 表示不限制，保持旧行为。
         HttpClient httpClient = HttpClient.create();
+        // 仅当端点以域名访问时才启用 IPv6 优先解析：实测本机 IPv4 到部分 Cloudflare 端点
+        // （如 search.parallel.ai）被网络黑洞、IPv6 通畅。reactor-netty 会按 resolver 返回的
+        // 地址列表顺序尝试连接，故 IPv6 排前、连不通会自动回退 IPv4。IP 直连则保持系统默认解析。
+        if (isDomainHost(serverUrl)) {
+            httpClient = httpClient.resolver(IPv6PreferredResolverGroup.INSTANCE);
+        }
         if (timeout > 0) {
             httpClient = httpClient
                     .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, timeout)
@@ -405,6 +424,151 @@ public class HttpMcpClient implements McpClient {
         } catch (Exception e) {
             log.error("转换工具定义列表失败", e);
             throw new RuntimeException("转换工具定义列表失败：" + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 判断 serverUrl 的主机部分是否为域名（而非 IP 字面量）。
+     * <p>
+     * 仅当是域名时才值得做 IPv6 优先解析——IP 直连时地址家族由字面量本身决定，
+     * 用 IPv6 优先 resolver 没有意义，反而可能引入解析开销，故保持默认。
+     */
+    static boolean isDomainHost(String serverUrl) {
+        if (serverUrl == null || serverUrl.isEmpty()) {
+            return false;
+        }
+        try {
+            String host = URI.create(serverUrl).getHost();
+            if (host == null || host.isEmpty()) {
+                return false;
+            }
+            // 能解析为 IP 字面量说明是 IP 直连（含 IPv6 [] 形式由 URI 已剥掉括号）
+            return !isIpLiteral(host);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /**
+     * 宽松判断字符串是否为 IPv4/IPv6 字面量（不触发 DNS）。
+     */
+    static boolean isIpLiteral(String host) {
+        // IPv6 地址包含冒号；IPv4 用点分十进制，且不可能是字母域名
+        if (host.indexOf(':') >= 0) {
+            return true;
+        }
+        // 尝试用 InetAddress 的解析能力判定 IPv4：仅当全数字+点才可能是 IPv4
+        String[] parts = host.split("\\.");
+        if (parts.length == 4) {
+            for (String p : parts) {
+                if (p.isEmpty() || p.length() > 3) {
+                    return false;
+                }
+                for (int i = 0; i < p.length(); i++) {
+                    if (!Character.isDigit(p.charAt(i))) {
+                        return false;
+                    }
+                }
+                int v = Integer.parseInt(p);
+                if (v < 0 || v > 255) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 在所有解析出的地址中优先选择 IPv6 地址的 resolver。
+     * <p>
+     * 背景：本机 IPv4 到部分 Cloudflare 端点（如 search.parallel.ai）被网络黑洞，IPv6 通畅。
+     * 默认的 DefaultAddressResolverGroup 通常返回系统顺序（本机为 IPv4 优先），会命中断路的 IPv4。
+     * 本实现把所有 IPv6 地址排到 IPv4 之前，仅影响启用了该 resolver 的 MCP 客户端。
+     */
+    private static final class IPv6PreferredResolverGroup extends AddressResolverGroup<InetSocketAddress> {
+        /** 单例，避免为每个 HttpClient 重复创建 */
+        static final IPv6PreferredResolverGroup INSTANCE = new IPv6PreferredResolverGroup();
+
+        @Override
+        protected AddressResolver<InetSocketAddress> newResolver(EventExecutor executor) {
+            // 复用默认 resolver 的解析能力（走本机 DNS），只替换"地址排序"这一环
+            AddressResolver<InetSocketAddress> delegate = DefaultAddressResolverGroup.INSTANCE.getResolver(executor);
+            return new ForwardingAddressResolver(executor, delegate);
+        }
+    }
+
+    /**
+     * 转发到默认 resolver，但把待连接地址重排为 IPv6 优先。
+     */
+    private static final class ForwardingAddressResolver implements AddressResolver<InetSocketAddress> {
+        private final EventExecutor executor;
+        private final AddressResolver<InetSocketAddress> delegate;
+
+        ForwardingAddressResolver(EventExecutor executor, AddressResolver<InetSocketAddress> delegate) {
+            this.executor = executor;
+            this.delegate = delegate;
+        }
+
+        @Override
+        public boolean isSupported(SocketAddress address) {
+            return delegate.isSupported(address);
+        }
+
+        @Override
+        public boolean isResolved(SocketAddress address) {
+            return delegate.isResolved(address);
+        }
+
+        @Override
+        public Future<InetSocketAddress> resolve(SocketAddress address) {
+            return delegate.resolve(address);
+        }
+
+        @Override
+        public Future<InetSocketAddress> resolve(SocketAddress address, Promise<InetSocketAddress> promise) {
+            return delegate.resolve(address, promise);
+        }
+
+        @Override
+        public Future<List<InetSocketAddress>> resolveAll(SocketAddress address) {
+            Promise<List<InetSocketAddress>> promise = executor.newPromise();
+            resolveAll(address, promise);
+            return promise;
+        }
+
+        @Override
+        public Future<List<InetSocketAddress>> resolveAll(SocketAddress address, Promise<List<InetSocketAddress>> promise) {
+            // delegate 与 promise 都在同一 EventExecutor 上操作，listener 一定在该 executor 执行，
+            // 回填 promise 无需额外线程切换，天然线程安全。
+            delegate.resolveAll(address).addListener(f -> {
+                if (f.isSuccess()) {
+                    // netty listener 泛型丢失（f 为 Future<? super V>），需显式转换
+                    @SuppressWarnings("unchecked")
+                    List<InetSocketAddress> resolved = (List<InetSocketAddress>) f.getNow();
+                    promise.setSuccess(sortIpv6First(resolved));
+                } else {
+                    promise.setFailure(f.cause());
+                }
+            });
+            return promise;
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+
+        /**
+         * 稳定排序：IPv6 地址排前面，IPv4 排后面（保持同族内部原有相对顺序）。
+         */
+        private List<InetSocketAddress> sortIpv6First(List<InetSocketAddress> addresses) {
+            if (addresses == null || addresses.isEmpty()) {
+                return addresses;
+            }
+            List<InetSocketAddress> sorted = new ArrayList<>(addresses);
+            sorted.sort(Comparator.comparing((InetSocketAddress a) -> a.getAddress() instanceof Inet6Address ? 0 : 1));
+            return Collections.unmodifiableList(sorted);
         }
     }
 }
