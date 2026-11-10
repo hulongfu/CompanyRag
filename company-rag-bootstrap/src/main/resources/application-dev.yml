@@ -123,6 +123,7 @@ app:
 agent:
   approval:
     enabled: ${AGENT_APPROVAL_ENABLED:false}
-    timeout-seconds: ${AGENT_APPROVAL_TIMEOUT:300}
+    # 须小于流式 idle-timeout（180）：待审批期间 SSE 无帧，审批等得更久会让流先被判 hang
+    timeout-seconds: ${AGENT_APPROVAL_TIMEOUT:120}
     poll-interval-ms: ${AGENT_APPROVAL_POLL_INTERVAL:2000}
     high-risk-tools: ${AGENT_APPROVAL_HIGH_RISK_TOOLS:execute}

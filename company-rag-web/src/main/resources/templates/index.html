@@ -65,6 +65,10 @@
         /* 流式执行轨迹（工具调用起止）与答案文本分层展示 */
         .message .bubble .tool-trace { margin-bottom: 8px; padding: 6px 10px; background: #f8f9fb; border-left: 3px solid #c6d8f5; border-radius: 4px; font-size: 12px; color: #606266; }
         .message .bubble .tool-trace-item { line-height: 1.8; }
+        .message .bubble .tool-trace-item.awaiting { color: #e6a23c; font-weight: 600; }
+        /* 待审批提示条：Agent 同步阻塞等待人工裁决，不提示则用户只看到「执行中」而误判为卡死 */
+        .approval-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 24px 8px; padding: 10px 14px; background: #fdf6ec; border: 1px solid #faecd8; border-left: 4px solid #e6a23c; border-radius: 6px; font-size: 13px; color: #b88230; }
+        .approval-banner .approval-banner-text { line-height: 1.6; }
         .message .bubble .stream-error { margin-top: 8px; font-size: 13px; color: #c45656; }
         .chat-input-area { padding: 16px 24px; background: white; border-top: 1px solid #e4e7ed; }
         .chat-input-row { display: flex; gap: 12px; align-items: center; }
@@ -464,8 +468,9 @@
                         <div v-else-if="msg.streaming" class="typing-indicator"><span></span><span></span><span></span></div>
                         <!-- 执行轨迹：TOOL_START / TOOL_END 事件逐条展示，与答案文本分层 -->
                         <div v-if="msg.trace && msg.trace.length" class="tool-trace">
-                            <div v-for="(t, ti) in msg.trace" :key="ti" class="tool-trace-item">
-                                🔧 {{ t.name }}{{ t.running ? ' 执行中…' : ' 已完成' }}<span v-if="t.durationMs">（{{ t.durationMs }}ms）</span>
+                            <div v-for="(t, ti) in msg.trace" :key="ti" class="tool-trace-item"
+                                 :class="{ awaiting: t.running && isPendingApproval(t.name) }">
+                                🔧 {{ t.name }}{{ t.running ? (isPendingApproval(t.name) ? ' 等待审批…' : ' 执行中…') : ' 已完成' }}<span v-if="t.durationMs">（{{ t.durationMs }}ms）</span>
                             </div>
                         </div>
                         <div v-if="msg.error" class="stream-error">{{ msg.error }}</div>
@@ -491,6 +496,15 @@
                         <div class="typing-indicator"><span></span><span></span><span></span></div>
                     </div>
                 </div>
+            </div>
+            <!-- 待审批提示条：Agent 命中审批门后同步阻塞，前端必须把「去审批中心放行」显式告知用户。
+                 数据源是 /api/tool-approval/pending（后端按租户 + 当前用户过滤），因此只会提示本人的单。 -->
+            <div v-if="pendingApprovals.length" class="approval-banner">
+                <span class="approval-banner-text">
+                    ⛔ 有 {{ pendingApprovals.length }} 个工具调用正在等待你审批（{{ pendingApprovalToolNames }}），
+                    回答已挂起，未审批不会继续执行。
+                </span>
+                <el-button type="warning" size="small" @click="goApprovalCenter">前往审批中心处理</el-button>
             </div>
             <div class="chat-input-area">
                 <div class="chat-input-row">
@@ -583,7 +597,7 @@
 </script>
 
 <script>
-const { createApp, ref, reactive, computed, nextTick, onMounted } = Vue;
+const { createApp, ref, reactive, computed, nextTick, onMounted, onUnmounted } = Vue;
 
 createApp({
     setup() {
@@ -890,6 +904,46 @@ createApp({
             return d.toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' });
         }
 
+        // ========== 工具审批待办提示 ==========
+        // 审批门是同步阻塞的：工具命中审批后 Agent 线程挂起等待人工裁决，期间 SSE 流只有
+        // TOOL_START、没有 TOOL_END，用户侧只看到「执行中」一直不结束，容易误判为卡死。
+        // 因此对话进行中要轮询本人的 PENDING 审批单，把「去审批中心放行」显式提示出来。
+        // 只在有请求在跑时轮询：空闲时不产生额外 DB 压力，且单的生命周期本就与请求同生共死。
+        const APPROVAL_POLL_INTERVAL_MS = 3000;
+        const pendingApprovals = ref([]);
+        let approvalTimer = null;
+
+        const pendingApprovalToolNames = computed(() =>
+            [...new Set(pendingApprovals.value.map(a => a.toolName).filter(Boolean))].join('、'));
+
+        function isPendingApproval(toolName) {
+            return pendingApprovals.value.some(a => a.toolName === toolName);
+        }
+
+        async function refreshPendingApprovals() {
+            try {
+                const json = await apiRequest('/api/tool-approval/pending');
+                pendingApprovals.value = json && json.code === 200 ? (json.data || []) : [];
+            } catch (e) {
+                // 提示属于辅助信息，拉取失败不能影响正在进行的对话
+                console.error('加载待审批的工具调用失败', e);
+            }
+        }
+
+        function startApprovalPolling() {
+            stopApprovalPolling();
+            refreshPendingApprovals();
+            approvalTimer = setInterval(refreshPendingApprovals, APPROVAL_POLL_INTERVAL_MS);
+        }
+
+        function stopApprovalPolling() {
+            if (approvalTimer) {
+                clearInterval(approvalTimer);
+                approvalTimer = null;
+            }
+            pendingApprovals.value = [];
+        }
+
         // ========== 流式对话（SSE） ==========
         // EventSource 不支持 POST 与自定义请求头（JWT + X-Tenant-Id 是鉴权必需），
         // 故用 fetch + ReadableStream 手动解析 SSE 帧，语义与 EventSource 一致。
@@ -1088,6 +1142,8 @@ createApp({
             userInput.value = '';
             isLoading.value = true;
             scrollToBottom();
+            // 请求期间才需要关注待审批单（审批门会挂起本次回答），结束后立即停止轮询
+            startApprovalPolling();
 
             // 先占位一条流式 assistant 消息，增量事件直接写入该对象实现逐帧渲染
             const msg = reactive({ role: 'assistant', content: '', trace: [], streaming: true, rowId: null, feedback: 0, error: '', sources: [] });
@@ -1113,6 +1169,9 @@ createApp({
             } finally {
                 msg.streaming = false;
                 isLoading.value = false;
+                // 回答已收尾：待审批单随本次请求结束而终结（批准则继续执行、拒绝/超时转 DENIED），
+                // 继续轮询只会留下过期提示，故停止并清空
+                stopApprovalPolling();
                 scrollToBottom();
             }
         }
@@ -1491,6 +1550,10 @@ createApp({
             }
         });
 
+        onUnmounted(() => {
+            stopApprovalPolling();
+        });
+
         return {
             messages, userInput, isLoading, documents, selectedDocId,
             hasStreamingMessage,
@@ -1510,7 +1573,9 @@ createApp({
             // 高级模式
             chatMode, showAdvanced,
             // 认证
-            handleLogout, goAuditLog, goEval, goMcpStatus, goApprovalCenter, goWorkflowDefinitions
+            handleLogout, goAuditLog, goEval, goMcpStatus, goApprovalCenter, goWorkflowDefinitions,
+            // 工具审批待办提示
+            pendingApprovals, pendingApprovalToolNames, isPendingApproval
         };
     }
 }).use(ElementPlus).mount('#app');

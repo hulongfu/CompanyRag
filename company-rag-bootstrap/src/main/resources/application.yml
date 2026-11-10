@@ -264,10 +264,13 @@ agent:
   # ⚠ 启用前必读：await() 为同步轮询阻塞，Agent 线程池有效并发=4，
   #   4 个并发待审批即阻塞后续请求。先完成审批门异步化改造再开启本开关，
   #   见 docs/superpowers/specs/2026-10-24-agent-runtime-robustness-design.md §6。
+  # ⚠ timeout-seconds 必须显著小于 rag.agent.stream.idle-timeout-seconds（当前 180）：
+  #   待审批期间 graph 不产出帧、SSE 流静默，若审批等得更久，流会先被判 hang 降级为 ERROR，
+  #   而审批单仍停在 PENDING —— 此后点批准已无等待线程可续跑，工具结果回不到那次回答。
   approval:
     enabled: ${AGENT_APPROVAL_ENABLED:false}
-    # 同步等待人工审批的上限（秒），超时自动转 DENIED
-    timeout-seconds: ${AGENT_APPROVAL_TIMEOUT:300}
+    # 同步等待人工审批的上限（秒），超时自动转 DENIED；须小于流式 idle-timeout（180）
+    timeout-seconds: ${AGENT_APPROVAL_TIMEOUT:120}
     # 兜底轮询间隔（毫秒）：同实例由 latch 唤醒，本间隔只在跨实例审批时生效
     poll-interval-ms: ${AGENT_APPROVAL_POLL_INTERVAL:2000}
     # 高危工具兜底集（逗号分隔工具名）：即便未声明 requiresApproval 也强制审批

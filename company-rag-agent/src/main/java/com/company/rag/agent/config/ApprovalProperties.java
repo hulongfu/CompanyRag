@@ -17,8 +17,15 @@ public class ApprovalProperties {
     /** 总开关：默认关闭。关闭时全部工具直接执行、不走审批门。 */
     private boolean enabled = false;
 
-    /** 同步等待人工审批的上限（秒）。默认 300，与 Agent 整体 5 分钟超时对齐；超时自动转 DENIED。 */
-    private long timeoutSeconds = 300;
+    /**
+     * 同步等待人工审批的上限（秒）。默认 120；超时自动转 DENIED。
+     * <p><b>必须显著小于 {@code rag.agent.stream.idle-timeout-seconds}（当前 180）</b>：
+     * 待审批期间工具节点不产出任何帧，SSE 流静默。若审批等待比 idle 超时更久，
+     * 流会先被判为 hang 并降级为 ERROR，此时审批单仍停在 PENDING —— 用户随后点批准
+     * 已无等待线程可续跑，工具结果永远回不到那次回答。宁可让审批先超时自动拒绝，
+     * 也不能让流先超时。
+     */
+    private long timeoutSeconds = 120;
 
     /**
      * 等待期间的兜底轮询间隔（毫秒）。同实例由 approve/deny 的 latch 唤醒，本间隔只在

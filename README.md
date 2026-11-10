@@ -237,7 +237,7 @@
 **Tab 1「工具审批」（全部角色可见）**
 1. 前提：`AGENT_APPROVAL_ENABLED=true`，否则不会有单进来（工具直接执行）。
 2. 列表出现 PENDING 单（含工具名与参数快照）→ 点「批准」`POST /api/tool-approval/{id}/approve` 唤醒等待线程继续执行；点「拒绝」`POST .../deny`（可填 reason）则把拒绝文案回给 LLM。
-3. 没人点会怎样：同步等待上限 `AGENT_APPROVAL_TIMEOUT`（默认 300s）后自动转 DENIED；会话已断开残留的 PENDING 由后台 `ToolApprovalConverger` 收敛。
+3. 没人点会怎样：同步等待上限 `AGENT_APPROVAL_TIMEOUT`（默认 120s）后自动转 DENIED；会话已断开残留的 PENDING 由后台 `ToolApprovalConverger` 收敛。该上限必须显著小于流式空闲超时 `rag.agent.stream.idle-timeout-seconds`（默认 180s）：待审批期间 SSE 不产出帧，若审批等得更久，流会先被判 hang 而降级为 ERROR，此后即使点批准也没有等待线程可续跑，工具结果回不到那次回答。
 4. 重复点不会出错：状态更新是 `WHERE id=? AND status=PENDING` 的原子条件更新，天然幂等。
 
 **Tab 2「发布审批」（仅 admin / manager 可见）**
@@ -284,7 +284,7 @@
 
 ```bash
 AGENT_APPROVAL_ENABLED=false            # 总开关（默认关，开启才走审批门）
-AGENT_APPROVAL_TIMEOUT=300              # 同步等待人工审批上限（秒），超时转 DENIED
+AGENT_APPROVAL_TIMEOUT=120              # 同步等待人工审批上限（秒），超时转 DENIED；须小于流式空闲超时 180
 AGENT_APPROVAL_POLL_INTERVAL=2000        # 等待期间轮询 DB 状态间隔（毫秒）
 AGENT_APPROVAL_HIGH_RISK_TOOLS=execute  # 高危兜底集（逗号分隔工具名）
 ```
