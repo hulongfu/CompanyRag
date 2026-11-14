@@ -1713,3 +1713,46 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
   本记录仅为 Git Push 证据，不构成发布/部署证据。
 
 
+### Git Push #41
+
+- record_no:                41
+- push_time:                2026-08-12T16:00:00+08:00
+- commit_type:              BugFix
+- task_id:                  0000
+- task_name:                MCP连接问题调试（IPv4黑洞IPv6优先resolver修复）
+- commit_hash:              e6cddcf255d2d16d1138feb5e8f83e71ec2f33f6
+- branch:                   main
+- remote:                   gitee（成功：f94eea7..e6cddcf）；github(origin)（失败，网络不可达，按用户指示不重试）
+- staged_files:
+  - company-rag-mcp-client/.../HttpMcpClient.java（修改 - 构造 HttpClient 时仅对域名端点注入 IPv6 优先 AddressResolver，IP 直连保持系统默认；新增 IPv6PreferredResolverGroup/ForwardingAddressResolver 内部类，稳定排序解析结果为 IPv6 优先并自动回退 IPv4）
+  - company-rag-mcp-client/src/test/.../HttpMcpUrlTest.java（新增 - 覆盖域名/IPv4/IPv6/localhost/非法URL/null/空串/越界IP等正常、边界、异常判定场景，15 例）
+- commit_message:           BugFix:0000_MCP连接问题调试（IPv4黑洞IPv6优先resolver修复）：add IPv6-preferred resolver for domain MCP endpoints and UrlTest cases
+- commit_exit_code:         0（e6cddcf，2 files changed, 286 insertions(+), 1 deletion(-)，pre-push 门禁 scripts/verify.sh 通过）
+- push_command:             git push gitee main; git push origin main; git ls-remote gitee/origin 校验
+- push_exit_code:           gitee=0（f94eea7..e6cddcf main -> main）；origin=128（Failed to connect to github.com port 443 ... Couldn't connect to server，按用户指示不重试）
+- remote_head_check_command: git rev-parse HEAD && git ls-remote gitee refs/heads/main
+- remote_head:              本地 e6cddcf255d2d16d1138feb5e8f83e71ec2f33f6 / gitee 一致（ls-remote 实测一致）；github 因连接失败未取回远端值
+- result:                   推送证据完整（gitee 侧）：本地提交哈希、push exit=0、分支 main、ls-remote 远端 tip 与本地 e6cddcf 完全一致、暂存文件清单与本记录一致，pre-push 门禁实跑通过。github(origin) 因 443 连接超时推送失败（exit=128），按用户指示不重试，待网络恢复补推 `git push origin main`。变更内容：修复本机 MCP 端点连接失败——根因是本机 IPv4 出网到 Cloudflare（search.parallel.ai:443）被黑洞、IPv6 通畅；为 HttpMcpClient 的 netty HttpClient 注入仅对域名端点生效的 IPv6 优先 AddressResolver，IP 直连保持系统默认，reactor-netty 按 resolver 返回地址顺序逐个尝试故 IPv6 失败自动回退 IPv4（无需额外 fallback 代码）。验证（窄范围）：company-rag-mcp-client 模块全量测试 33 个全绿（含新增 HttpMcpUrlTest 15 例 + 原集成/自愈/失败处理测试）；真实网络连接受上——IPv4 仍不通而 Parallel MCP 连接成功，反向证明 resolver 生效而非网络自愈。本记录仅为 Git Push 证据，不构成发布/部署证据。
+
+
+### Git Push #42
+
+- record_no:                42
+- push_time:                2026-11-14T21:15:13+08:00
+- commit_type:              Task
+- task_id:                  0000
+- task_name:                Agent工具审批异步化（方案C图挂起+框架原生HITL）
+- commit_hash:              ae60b69468bf15f6a147e8a7426bdbb34eb6a56d
+- branch:                   main
+- remote:                   gitee（成功：f7f1496..ae60b69）；github(origin)（失败，Connection was reset，exit=128，按用户指示不重试）
+- staged_files:
+  - docs/superpowers/plans/2026-11-11-agent-tool-approval-async-hip.md（新增 - Agent 工具审批异步化实施计划 v7，经七轮独立复评收口：补 #38 workflow pom AF test 依赖、Task 1 第 0 步命令带 -Dmdep.outputFile + 「恰好 2 行命中 AF+GC」判据、`:18` 改为将来时「补完后将覆盖」、修订链锚点归属校正为按报告文件名记链）
+- commit_message:           Task:0000_Agent工具审批异步化（方案C图挂起+框架原生HITL）：add async approval implementation plan v7
+- commit_exit_code:         0（ae60b69，1 file changed, 188 insertions(+)，仅暂存实施计划文档，与工作区其他未提交改动隔离）
+- push_command:             git push gitee main; git push origin main; git ls-remote gitee/origin 校验
+- push_exit_code:           gitee=0（f7f1496..ae60b69 main -> main，pre-push 门禁 scripts/verify.sh 通过）；origin=128（Recv failure: Connection was reset，github 网络不可达，按用户指示不重试）
+- remote_head_check_command: git rev-parse HEAD && git ls-remote gitee refs/heads/main && git ls-remote origin refs/heads/main
+- remote_head:              本地 ae60b69468bf15f6a147e8a7426bdbb34eb6a56d / gitee 一致（ls-remote 实测一致，tip=ae60b69）；github 远端仍为 f692f8aa（push 因连接重置未生效，未重试）
+- result:                   推送证据完整（gitee 侧）：本地提交哈希 ae60b69、push exit=0、分支 main、gitee ls-remote 远端 tip 与本地 ae60b69 完全一致、暂存文件清单（仅实施计划文档）与本记录一致，pre-push 门禁实跑通过（module-deps + 受影响模块 test + 部署前预检）。github(origin) 因连接重置推送失败（exit=128），网络可达时已确认 ls-remote 返回 f692f8aa（本地包含该提交，为 fast-forward 关系），按用户明确指示不再重试，待网络恢复可补推 `git push origin main`。交付实体：Agent 工具审批异步化「方案 C」实施计划定稿 v7（M1/Q1 等全部评审项收口）。本记录仅为 Git Push 证据，不构成发布/部署证据。
+
+
