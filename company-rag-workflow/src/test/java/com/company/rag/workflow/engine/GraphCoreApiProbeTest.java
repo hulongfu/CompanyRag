@@ -126,8 +126,22 @@ class GraphCoreApiProbeTest {
         // Q5：门节点 id 经继承的 NodeOutput.node() 取回
         Method node = Class.forName("com.alibaba.cloud.ai.graph.NodeOutput").getMethod("node");
         assertTrue(Modifier.isPublic(node.getModifiers()));
-        assertTrue(com.alibaba.cloud.ai.graph.action.InterruptionMetadata.class
-                .isAssignableFrom(com.alibaba.cloud.ai.graph.NodeOutput.class) || true);
+        assertEquals(String.class, node.getReturnType(), "NodeOutput.node() 必须返回 String");
+
+        // 继承方向必须写对：InterruptionMetadata extends NodeOutput，
+        // 故 NodeOutput.isAssignableFrom(InterruptionMetadata) 为 true。
+        // 反向（InterruptionMetadata.isAssignableFrom(NodeOutput)）恒为 false，
+        // 早前版本用 `|| true` 掩盖了这个方向错误，使该断言不构成任何约束。
+        Class<?> interruptionMetadata = com.alibaba.cloud.ai.graph.action.InterruptionMetadata.class;
+        assertTrue(com.alibaba.cloud.ai.graph.NodeOutput.class.isAssignableFrom(interruptionMetadata),
+                "InterruptionMetadata 必须继承 NodeOutput，否则拿不到门节点 id");
+
+        // 门节点 id 依赖「继承而来」，若框架改为在子类里自行声明 node()，
+        // 取值语义可能变化，故显式断言它没有在子类中重复声明。
+        for (Method m : interruptionMetadata.getDeclaredMethods()) {
+            assertFalse(m.getName().equals("node"),
+                    "InterruptionMetadata 不应自行声明 node()，应继承 NodeOutput.node()");
+        }
     }
 
     private void assertRunnableConfigBuilderHasResume() throws Exception {

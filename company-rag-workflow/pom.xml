@@ -64,6 +64,14 @@
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- 探针载体依赖：A 组 8 个运行时探针需直接引用 agent-framework 的
+             HumanInTheLoopHook / SkillsAgentHook（二者仅存在于 AF jar，graph-core 不含），
+             而总计本模块 test classpath 才完整（B 组在 agent 模块，另行覆盖）。版本由 BOM 1.1.2.2 锁定。 -->
+        <dependency>
+            <groupId>com.alibaba.cloud.ai</groupId>
+            <artifactId>spring-ai-alibaba-agent-framework</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-testcontainers</artifactId>
