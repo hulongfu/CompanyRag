@@ -1,0 +1,188 @@
+# Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 实施计划 v7
+
+Spec: `docs/superpowers/specs/2026-11-11-agent-tool-approval-async-hip-design.md`（v3.12，第 11 轮评审复核收口）
+对象：本文件 v1（170 行 / 2026-11-14）经独立评审，按评审 §4 出 v2。v1 骨架已被确认有效，本次修订聚焦评审三 🔴（A1 探针定位、A2 门禁遗漏、A3 清单↔任务漏项）+ B/C 措辞；经独立复评（1 🔴 / 5 🟡 / 3 🟢）后再收敛，出 v3：修正 `GraphCoreApiProbeTest` 载体「已就位」误述（实测仅 1 个反射 `@Test`，8 组 A 组探针<sub>（v3 措辞，v5 起统一为「8 个独立 `@Test` 方法」）</sub>需在 Task 1 新增）、定稿载体、澄清 B 组 P0 处置对 spec §11:1 的偏离、补齐 Task 6 三处 `@Validated` 明细与 Task 3/5 标题同步；经独立复评（首次零 🔴，余 3 🟡 / 2 🟢）再收口，出 v4：统一 B 组 4 项 P0 首绿时点为「Task 5 完成后」、把对 spec §11:1 的偏离补全为「时间顺序 + 失败处置」两项、将探针验收改为可观测的独立 `@Test` 方法数（`Tests run: 9 / 4`）、为 A 组补 Task 8 复跑命令并在映射表登记 `AgentApprovalResumeProbeTest`；经独立复评（发现新 🔴 L1）再收口，出 v5：A 组探针所需 `HumanInTheLoopHook`/`SkillsAgentHook` 仅存于 agent-framework jar、graph-core 不含，故给 `company-rag-workflow/pom.xml` 补 AF **test** 依赖（版本由 BOM 1.1.2.2 锁定）以补齐探针载体 classpath，同时统一「8 个独立 `@Test`」口径并收紧 `:18` 载体分工表述；经独立复评（发现新 🟡 M1 与 3 项 🟢）再收口，出 v6：为 Task 1 明细补「第 0 步：按 #38 补 AF test 依赖并跑 `dependency:build-classpath` 验双 jar」、把 `:15`/`:18` 的「现补/已由…补齐」改为与「#38 所属 Task 1」一致的将来时表述、微调 `:11` 首句偏离声明措辞、将命令清单引用改为「窄验证命令清单」锚点（避免行号漂移）——即将 L1 的四项实证固化为计划内可复现自测；经独立复评（0 🔴 / 1 🟡 Q1 / 3 🟢）再收口，出 v7：按 Q1 把 Task 1 第 0 步命令改为带 `-Dmdep.outputFile=/tmp/wf-cp.txt`（-q 下无 outputFile 会输出 0 字节而不可观测）+ `tr ';' '\n' | grep` 判据「恰好 2 行命中 AF+GC」、把 `:18`「已覆盖」改为将来时的「补完后将覆盖」、校订 `:4` 修订链的锚点归属与版本对——将 L1 实证固化为**可复现且可观测**的自测。
+验证策略：窄范围——只跑改动/新增的测试类与探针（`mvn -o -q -pl <module> test -Dtest=<类>`），不跑全仓套件；**手写窄命令 ≠ 门禁，不能替代 `scripts/verify.sh`**。
+
+> **实现时优先遵守 §5.4.3.1 / §5.4.3.2 / §5.4.4 中逐条写死的契约，本文档不重复展开，只把任务落地顺序与每个 task 的改动点钉清楚。凡正文读到歧义，一律以 spec 那三节的「必须」/「禁止」措辞为准。**
+
+## 探针分流（评审 A1 + 复评 R1，本计划最关键的闸门）
+
+spec §8 的 **12 项探针在 spec 中定义为全部是实施前门槛**（go/no-go）、不是 TDD 红灯——spec 头部 `:6`、§11:1 `:1743`、§8 `:1580/:1621` 三处互相印证「**十二项实施前探针全部通过**、含 P14/P15/P16/P17 四个 P0、任一 P0 不成立即回退方案 A」，但**本计划对 spec §11:1 按下列两项偏离执行**。A/B 两组的差异**只在于「先跑还是随实现转绿」，不影响它们都属于 §11:1 的验收范围**。**本计划对 spec §11:1 的两项偏离**：① **时间顺序**——B 组 4 个 P0（P14/P15/P16/P17）因依赖改造后才存在的类（`AgentApprovalResumeService` + `ResumeCommand`，Task 5 才产出），故随实现转绿、**非实施前先跑**；② **失败处置**——B 组任一 P0 失败按「实现缺陷 → 修复重跑」处置而非回退方案 A（见 B 组行）。验收一律按本计划上述处置执行；若需与 spec 严格逐字对齐，spec 应出 v3.13 同步口径。（`AgentApprovalResumeProbeTest` 载体为计划自定义的新增测试类，spec 全文未登记，已在映射表登记。）
+
+| 组 | 探针 | 载体 | gate |
+|---|---|---|---|
+| **A 组（框架能力，实施前必须全绿）** | P1 / P2a / P2b / P2c / P3′ / P4′ / P5′ / P7′ | **定稿：以 workflow 模块 `GraphCoreApiProbeTest` 作为载体容器（当前仅 1 个 `@Test` 反射式 API 断言，见 Task 1 明细首行），Task 1 需在该文件内新增 P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′ 共 8 个独立 `@Test` 方法（每个对应一个探针）；不得只跑既有 `probe()` 就判定全绿**；**classpath**：本模块 test classpath **按 #38 补 `agent-framework`（Task 1 第 0 步验证）**，因为 P1/P2 探针需直接实例化 `HumanInTheLoopHook`/`SkillsAgentHook`，二者**仅存在于 agent-framework jar，graph-core 不含** | **任一 A 组 P0 不成立（此处仅指 A 组 6 个 P0；B 组 4 个 P0 处置见 B 组行）→ 立即停止，回退方案 A，不进入 Task 2**；P1 不成立 → 直接回退，不设代码兜底（spec `:126/:442`）。非 P0（P2b/P3′ 等回归断言）失败需登记并修复，**但**不触发回退方案 A |
+| **B 组（引用改造后才存在类的契约断言）** | P14 / P15 / P16 / P17 | agent 模块测试（`AgentApprovalResumeProbeTest`，引用 `ResumeCommand`/`AgentFactory.saver(...)`/`AgentTenantPostgresSaver` 钩子） | 属 §11:1 范围内 **P0**；4 项探针统一在 **Task 5 完成后**（`AgentApprovalResumeService` + `ResumeCommand` 就位）首次绿灯，失败 → 属实现缺陷，修实现后重跑，**在 Task 8 前必须全部转绿**（不得当作「可放弃的契约断言」跳过） |
+
+> **载体分工（评审 B3 / v5 L5 收紧）**：A 组纯框架能力、与业务代码无关，载体定稿在 workflow 模块 `GraphCoreApiProbeTest`，其 test classpath **按 #38 补 `agent-framework`（Task 1 第 0 步），补完后将覆盖 spec §8 要求的 AF+GC 双 jar**，不再需要 bootstrap 载体。**不得放 agent 模块测试**——理由不是 classpath（agent 模块实际含完整 AF+GC），而是为避免 A 组探针与业务类耦合、且 agent 模块测试主要留给 B 组，防止两个探针组互相牵制（与 A1「红是预期」连锁）。B 组才放 agent 模块。（test classpath 与 spec §8「bootstrap 运行时 classpath」在探针所需类上**等价**——二者均含 AF+GC 1.1.2.2，探针本就是测试代码，无需逐字对齐 bootstrap 载体。）
+
+**Task 1 gate（显式写死，全文唯一回退判据）**：A 组全绿是进入 Task 2 的唯一条件；出现任一 **A 组 P0** 红即终止计划、回退方案 A，不强行推进到 Task 8（B 组 4 个 P0 因依赖改造后类，失败语义见 B 组行）。
+
+## 改动清单 → Task 映射（评审 A3，双向核对）
+
+| # | 文件 | 改动 | 所属 Task | 备注（v1 漏项对照） |
+|---|---|---|---|---|
+| 1 | `executor/StreamingAgentExecutor.java` | 签名与注入链改造（七处：threadId + baseConfig + resumeInputs） | Task 3 | 含 `saver` 就近取、`rebuild` 归属 `graphStream` |
+| 2 | `service/RagAgentService.java` | `processWithHistoryStream` 增 `threadId`；**新增三个 public getter** | Task 3 | v1 有 |
+| 3 | `stream/NodeOutputMapper.java` | `extractApproval` 唯一识别 + 脱敏出口 | Task 3 | v1 有 |
+| 4 | `stream/TenantStreamContext.java` | 新增 `forResume(TenantContextSnapshot)` | Task 3 | v1 有 |
+| 5 | `stream/AgentStreamEventType.java` | +`APPROVAL_REQUIRED`、`SUSPENDED` | Task 3 | v1 有 |
+| 6 | `stream/AgentStreamEvent.java` | +`requestIds`/`frames`/`threadId`，5 工厂改 + 2 新工厂 | Task 3 | v1 有 |
+| 7 | `approve/AgentApprovalResumeService.java`（新增） | 唯一入口 `resume(ResumeCommand)`；注入清单 **①~⑤**（见下方 B1） | Task 5 | v1 有 |
+| 8 | `approve/ResumeCommand.java`（新增） | `record(threadId, headerTenantId, currentUserId, cancelled)` | Task 5 | v1 有 |
+| 9 | `approve/ResumeStream.java`（新增） | `record(events, queryText, snapshot, requesterUserId, sessionId)`，5 字段 | Task 5 | v1 有 |
+| 10 | `checkpoint/AgentTenantPostgresSaver.java`（新增） | 覆写 4 个 protected 钩子（快照 apply/clear） | Task 3 | **v1 漏挂 Task，P5′ 依赖** |
+| 11 | `checkpoint/AgentGraphStateSerializer.java`（新增） | 与 workflow 侧同口径 | Task 3 | **v1 漏挂 Task** |
+| 12 | `checkpoint/ResumeInputs.java`（新增） | `record(resumeUpdates)`；`rebuild` 只在 `graphStream` 内调用一次 | **Task 3**（与 `StreamingAgentExecutor` 同批产出，Task 5 只用不建） | `rebuild` 归属点 v1 含糊（B4）；**F5 收口归属** |
+| 13 | `config/AgentFactory.java` | `ReactAgent.builder().saver(...)` + `hooks(...)` | Task 3 | v1 有 |
+| 14 | `approve/ToolApprovalService.java` | 6 参 `createGraphRequest(..., query)`；`isResumeReady(threadId)`；按 mode 分流 | Task 4 | v1 有 |
+| 15 | `approve/ToolApprovalStatus.java` | +`APPROVED`；`EXECUTED` 语义收窄 | Task 4 | v1 有 |
+| 16 | `approve/ToolApprovalRequest.java` | +7 字段 | Task 4 | v1 有 |
+| 17 | `approve/ToolApprovalConverger.java` | 条件更新 + Redisson 锁 + 超时不跑流 | Task 7 | v1 有 |
+| 18 | `approve/ToolApprovalRequestMapper.java` | `@Insert`（ON CONFLICT）+ query 反查 + 抢占更新 | Task 4 | v1 有 |
+| 19 | `checkpoint/CheckpointReclaimJob.java`（新增） | 逐租户、`saved_at` 清理、Redisson 锁 | Task 7 | v1 有 |
+| 20 | `company-rag-agent/pom.xml` | 新增 `redisson` | Task 7 | v1 有 |
+| 21 | rag `config/AggregatedToolCallbackProvider.java` | 移除 `await`，保留 fail-closed 兜底 | Task 4 | v1 有 |
+| 22 | rag `response/ChatRequest.java` | `sessionId` 加 `@NotBlank`+`@Size(max=128)` | Task 4 | **v1 漏挂 Task** |
+| 23 | web `controller/ChatController.java` | +`/api/chat/agent/resume`（`Object`、无 `produces`、三兜底、DONE 落库、`finally` 清理）+ `chatStream()` 生成 threadId；**`chat()`（`:109`）/`chatStream()`（`:270`）/`resume()` 三处 `@RequestBody` 前加参数级 `@Validated`（类上不加），`ResumeRequest.resumeThreadId` 的 `@NotBlank` 才真触发** | Task 6 | v1 有；**F3c 补三处 `@Validated` 落点** |
+| 24 | web `controller/dto/ResumeRequest.java`（新增） | `record ResumeRequest(@NotBlank String resumeThreadId)` | Task 6 | v1 有 |
+| 25 | web `controller/ToolApprovalController.java` | +`/decide`、`GET /decision`、`/pending` mode、threadId 白名单、REJECTED→DENIED | Task 6 | v1 有 |
+| 26 | tenant `context/TenantContextSnapshot.java` | 补 `getUserId()`/`getTenantCode()`/`getSessionId()` | Task 2 | v1 有 |
+| 27 | tenant `db/TenantAwareDataSource.java`（新增，自 workflow 迁） | 迁移 | Task 2 | v1 有 |
+| 28 | workflow `engine/TenantAwareDataSource.java`（删除）+ **`WorkflowGraphRegistry.java`** 改 import | 迁移 | Task 2 | **v1 只写「删除+改 import」未点名目标文件**；漏改 `WorkflowGraphRegistry` 会编译不过 |
+| 29 | tenant `TenantServiceImpl.java` | 23→30、24→28（+11 `%s`）；补 `toolcall` 唯一索引 | Task 2 | v1 有 |
+| 30 | bootstrap `SchemaMigrationConfig.java` | +7 列；per-schema try/catch + 逐条 + fail-fast | Task 2 | v1 有 |
+| 31 | web `templates/index.html` | 消费 `APPROVAL_REQUIRED`/`SUSPENDED`；decision 轮询 + 自动 resume | Task 6 | v1 有 |
+| 32 | web `templates/approval-center.html` | status 列、整批决策、按 mode 分流 | Task 6 | v1 有 |
+| 33 | `NodeOutputMapperTest` | 新增 `InterruptionMetadata` 用例 + 脱敏断言（§7-17 守卫） | Task 8 | **v1 全漏；spec §11:3 点名** |
+| 34 | `ToolApprovalDdlConsistencyTest`（新增） | 两份 DDL 列/索引一致性 + `%s` 计数 == 实参个数 | Task 2/8 | v1 清单有但在命令清单缺 |
+| 35 | `approve/AgentApprovalToolRegistry.java`（新增） | 受 `approval.enabled` 约束的审批工具注册表 | Task 4 | **v1 反向漏项（评审 A3-5）；F3a 补登记进表体** |
+| 36 | `StreamingAgentExecutorStreamTest` / `RagAgentServiceStreamTest` / `ChatControllerStreamTest` | 合计 **32 处签名影响**终态断言（spec §9: 5/7+9/11 处） | Task 3/6/8 | **F3b 补登记；Task 3/8 已有承接** |
+| 37 | `AgentApprovalResumeProbeTest`（新增，agent 模块测试） | B 组 4 项 P0（P14/P15/P16/P17）契约断言载体；引用 `ResumeCommand`/`AgentFactory.saver(...)`/`AgentTenantPostgresSaver` 钩子 | Task 5/8 | **v4 补登记**（计划自定义新增类，spec 全文未登记）；4 个独立 `@Test` → `Tests run: 4`；随 Task 5 完成后首绿、Task 8 复跑 |
+| 38 | `company-rag-workflow/pom.xml` 补 `spring-ai-alibaba-agent-framework`（`<scope>test</scope>`，版本由 BOM 1.1.2.2 锁定） | A 组探针载体 classpath 补齐：P1/P2 探针需直接实例化 `HumanInTheLoopHook`/`SkillsAgentHook`，二者仅存于 AF jar、graph-core 不含 | Task 1 | **v5 补登记**（L1 方案 a）；task 级 go/no-go 前提，避免假红灯误触回退方案 A |
+
+> **v1 已在改动清单列出、但无 Task 承接的 6 处（评审 A3）**：#10、#11、#22、#28（+`WorkflowGraphRegistry`）、#33，以及反向漏项 `AgentApprovalToolRegistry`（见下）。均已挂到上表对应 Task。
+> **v1 改动清单漏登记的 `AgentApprovalToolRegistry`（评审 A3-5 / F3a）**：`approve/AgentApprovalToolRegistry.java`（新增，受 `approval.enabled` 约束）属 Task 4，已登记进上表（#35，见 Task 4 明细）。
+
+## 依赖注入清单（评审 B1，恢复 ①~⑤ 五项）
+
+`AgentApprovalResumeService` 构造器必须注入并逐项使用：
+1. **`CircuitBreakerRegistry`**（与 `RagAgentService` 同一个 Spring Bean，熔断方案 A 的 `tryAcquirePermission`/`onSuccess`/`onError`）
+2. **`StreamingAgentExecutor`**
+3. **`ToolApprovalRequestMapper`**
+4. **流式运行时三值** `streamExecutor` / `streamIdleTimeoutSeconds` / `agentTimeoutMinutes` —— 三者是 `RagAgentService` 的 **private 字段且无 getter**（`RagAgentService.java:94/:102/:61`），`streamExecutor` 由构造器内 `new ThreadPoolExecutor` 自建（**`:146` 是 `streamExecutor`、`:135-141` 是另一个 `executorService`**，非 Spring Bean；全仓仅 `DocumentPipelineConfig.java:36-37` 是 Executor 类型 `@Bean`，语义不同不得复用），Service 侧无法自行获得 —— **这一项是独立依赖语义，不可与 ⑤ 合并**（v1 有误）
+5. **注入 `RagAgentService`**（独立依赖项，v3.12 提级登记）—— 经其新增的三 getter 取第 ④ 项三值；理由：零构造器改动、共用同一个流式池、禁止在 Service 内自建池或另读 `@Value`
+
+## 前置决策（已定，实施时不再讨论）
+
+1. **续跑由新 SSE 请求发起**（D1(b)），不做 MCP 工具审批跨请求轮询的心跳线程优化。
+2. **`saver` 从 `graph.compileConfig.checkpointSaver()` 就近取**（方案 (a)），不注入字段。
+3. **state 重建走 `streamFromInitialNode`，所有 `AppendStrategy` 键强制改 `ReplaceStrategy`**（§5.4.4），且只在 `graphStream` 内发生一次（P15）。
+4. **落库元数据全部走 `ResumeStream`**，Controller 不查 DB、不信任请求体；`ResumeInputs` 只承载 `resumeUpdates`，**删 `queryText`**。
+5. **熔断门控方案 A**：用同一个 `circuitBreakerRegistry.circuitBreaker("rag-agent")`，**建流成功即刻 `onSuccess`、建流异常即刻 `onError`，都不等流终止**；禁止 `.doFinally`/`.doOnTerminate`/`.doOnComplete` 回写（v3.11 D1 / v3.12 G3）。
+6. **线程池共用**：resume 与首次链路共用 `RagAgentService` 的同一个 `streamExecutor` 池，禁止在 `AgentApprovalResumeService` 内 `new` 池或另读 `@Value`。
+7. **`ctx` 用 `TenantStreamContext.forResume(snapshot)` 构造**，作为 `executeStream` 第 4 参显式传入，**严禁 `captureNow()`**。
+
+## 任务顺序（go/no-go 为先，逐层转绿）
+
+### Task 0 — 核验基线：探针载体 + 全局编译
+- `mvn -o -q -pl company-rag-workflow test -Dtest=GraphCoreApiProbeTest` → 1 用例 0 失败（v3.10 已闭环，回归确认框架 API 签名未漂移；**不作为 A 组已就位的证据**——A 组 8 个探针需在 Task 1 新增独立 `@Test`）。
+- `mvn -o -q -pl <受影响 4 模块:tenant,agent,rag,web> test-compile` → 绿态基线（**口径同 spec §11:2**；workflow 删除 + bootstrap `SchemaMigrationConfig` 为实际改动模块，其编译由 Task 8 门禁 `changed_modules()` 自动覆盖——见下方命令清单注）。
+
+### Task 1 — **go/no-go 门槛：A 组探针（实施前，不改业务代码）**
+载体：**定稿复用 workflow 模块 `GraphCoreApiProbeTest` 作为容器（本 Task 新增 8 个独立 `@Test` 方法，每个对应一个探针，与 Task 8 验收 `Tests run: 9` 对应）**；**不再需要新建 bootstrap 测试**。执行步骤：
+- **第 0 步（前置，属 #38）**：按 #38 给 `company-rag-workflow/pom.xml` 补 `spring-ai-alibaba-agent-framework` test 依赖，并跑 `mvn -o -q -pl company-rag-workflow dependency:build-classpath -Dmdep.outputFile=/tmp/wf-cp.txt -Dmdep.includeScope=test && tr ';' '\n' < /tmp/wf-cp.txt | grep -E 'agent-framework|graph-core'` 确认导出 classpath **恰好 2 行命中**：`agent-framework` 与 `graph-core` **双 jar（各 1.1.2.2）**。判据：缺任一行即「依赖未就位」，先修 pom 再往下，避免假红灯。（注：本机 classpath 分隔符为 `;`，Windows；若分隔符为 `:` 则相应改用 `tr ':' '\n'`。第 0 步在清单 `窄验证命令清单` 首行亦有登记，仅需一次。）
+- 第 1 步：在该文件内新增 **8 个独立 `@Test` 方法**（每个对应 P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′ 一个探针），直接引用仅存于 AF 的 `HumanInTheLoopHook`/`SkillsAgentHook` 与 GC 类；不得只跑既有 `probe()` 就判定全绿。
+- **不引用任何新增业务类**。先写断言再跑：
+- P1 挂起帧可见性（`InterruptionMetadata` 元素产出 + `is_released` 变化）；P2a 时序 / P2b hook 顺序 / P2c REJECTED 是否真不执行（**分别判定**）；P3′ 恢复触发回归（三条断言）；P4′ 输入注入路径（`streamFromInitialNode` 主验 + 两种反向回归，断言 `messages` 不丢且 `size()` 完全相等 + 枚举所有 `AppendStrategy` 键不翻倍）；P5′ saver 上下文（4 个 protected 钩子内打印 schema/tenantId）；P7′ `streamFromInitialNode` 隐式契约（`_graph_execution_id_` 复用而非新生成，打印挂起前/后取值）。
+
+判定：**任一 A 组 P0 不成立 → 立即停止，回退方案 A，不设代码兜底，不进入 Task 2**（此处 P0 仅指 A 组 6 个 P0；B 组 4 个 P0 的处置见 B 组行）。P2 内部三项分判定位。全绿才放行。
+
+### Task 2 — 绿：租户 DDL 双轨（先行，**它不依赖其余任务**，反之 Task 5 依赖其 `TenantContextSnapshot` 三 getter）
+- `TenantContextSnapshot` 补 3 个 getter（方案 A）。
+- `TenantServiceImpl`：`buildCreateTableSql` 23→30、`buildCreateIndexSql` 24→28；补 `idx_%s_tool_approval_toolcall` 唯一索引；**索引归 `buildCreateIndexSql`**、不在建表段。
+- bootstrap `SchemaMigrationConfig`：+7 列（`ADD COLUMN IF NOT EXISTS`）；per-schema try/catch + 逐条执行 + `information_schema.columns` 列存在性 fail-fast；`isOwnerPrivilegeError` 降级不适用。
+- **`TenantAwareDataSource` 迁移**：workflow `engine/TenantAwareDataSource` → 删除，tenant `db/TenantAwareDataSource` 新增，改 **`WorkflowGraphRegistry`** 的 import。
+- 新增 `ToolApprovalDdlConsistencyTest`：两份 DDL 列名/索引名集合逐项相同；`%s` 出现次数 == 实参个数（缺参即抛）。
+- 红→绿：当前两份 DDL 不一致、缺唯一索引为红。
+
+### Task 3 — 绿：框架接线层（StreamingAgentExecutor / NodeOutputMapper / AgentStreamEvent / AgentStreamEventType / TenantStreamContext / **AgentFactory** / **AgentTenantPostgresSaver** / **AgentGraphStateSerializer** / **ResumeInputs** / RagAgentService）
+- 事件三件套 + `TenantStreamContext.forResume` + `NodeOutputMapper`（`map()` 对挂起帧产出一条 `APPROVAL_REQUIRED`，`requestIds` 留空、**不得返回空列表**）。
+- `StreamingAgentExecutor` 七处签名改造（§5.4.3.2 表）：`runStream` 增三参；`graphStream(messages, config, resumeInputs)` 且 inputs 分叉（resume 不注入 messages，走 `streamFromInitialNode`）；`configWithTenantSnapshot(threadId)` 参数名改；无参重载不改；注释更正；resume 分支 `saver` 就近取。
+- **`AgentTenantPostgresSaver`（新增）**：覆写 4 个 protected 钩子做快照 apply/clear（P5′）。
+- **`AgentGraphStateSerializer`（新增）**：与 workflow 侧同口径。
+- `AgentFactory`：`ReactAgent.builder().saver(...)` + `hooks(List.of(skillsHook, hitlHook))`（**无嵌套 Builder**）。
+- `RagAgentService`：`processWithHistoryStream` 增 `threadId` 透传 + **三个 public getter**。
+- 同步改 32 处签名影响点（5 / 7+9 / 11）：`executeStream` 7→10 参、`processWithHistoryStream` 3→4 参，matcher 全补参。
+- **`ResumeInputs` 归属登记（评审 B4/F5）**：类体（`record(resumeUpdates)` + `rebuild`）在本 Task **同批创建**（随 `StreamingAgentExecutor` 改造），`rebuild` 由本 Task `graphStream` 的 resume 分支调用且**仅一次**；Task 5 的 `AgentApprovalResumeService` **只使用已产出类、不重复实现**——避免「两处构造 state」（R3）。
+- 红/绿：A 组 P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′ 于 Task 1 已全绿；**B 组 4 项 P0（P14/P15/P16/P17）统一待 Task 5 完成后验证首绿（见 Task 5 红/绿与 Task 8）**。
+
+### Task 4 — 绿：审批域（ToolApprovalStatus / ToolApprovalRequest / ToolApprovalRequestMapper / ToolApprovalService / **AgentApprovalToolRegistry（新增，受 approval.enabled 约束）** / AggregatedToolCallbackProvider / rag ChatRequest）
+- `ToolApprovalStatus` +`APPROVED`；`ToolApprovalRequest` +7 字段；`Mapper` 自定义 `@Insert`（ON CONFLICT DO NOTHING）+ query 反查 + 抢占更新 SQL。
+- `ToolApprovalService`：6 参 `createGraphRequest(..., query)`；`isResumeReady(threadId)`（唯一实现点）；`approve()` 按 mode 分流；`await` 保留 SYNC。
+- rag `ChatRequest`：`sessionId` 加 `@NotBlank`+`@Size(max=128)`。
+- 单测：`ToolApprovalServiceTest`、`ToolApprovalStatus` 状态机（对应新增 `ToolApprovalStatusTest`）、新增 `AgentApprovalToolRegistryTest` 全绿；`AgentToolRegistryTest`、`ToolAuditTest` 保持全绿（双通道 §7-7）。
+
+### Task 5 — 绿：resume Service（AgentApprovalResumeService / ResumeCommand / ResumeStream）
+- `ResumeCommand`/`ResumeStream`（契约见 §5.4.3，5 字段不变，cancelled 只入不入回）。
+- `ResumeInputs.rebuild(Checkpoint, Map)`：**使用 Task 3 产出的 `ResumeInputs`** 合并 updates → 强 Replace（含 `_graph_execution_id_` 显式补、注明复用是期望行为），不做重复实现。
+- `AgentApprovalResumeService.resume(ResumeCommand)` 7 步契约：① 鉴权用 `command.headerTenantId()`/`currentUserId()`，不等抛 `AccessDeniedException`；② 从三 getter 重构完整快照（含 traceId/spanId，`fromMap`）；③ 重建完整 `InterruptionMetadata`（`.arguments(argsJson)` 脱敏副本）；④ `RunnableConfig`（`addHumanFeedback` + metadata 快照）；⑤ `query_text` 读出、空则拒绝，经 `ResumeStream` 返回；⑥ 只调 public `executeStream`（`cancelled` 第 3 参、`ctx` 第 4 参、后 3 参取三 getter）+ 熔断方案 A；⑦ `finally` 双重清理。
+- 单测：resume Service 正常/边界/异常（含 §7-33 五项断言 + 源码级「`onSuccess` 不与 `.doFinally(`/`.doOnTerminate(`/`.doOnComplete(` 同现」+ 出口 A/B 分判）。
+- 红/绿：**B 组 4 项 P0（P14/P15/P16/P17）在本 Task 的 resume Service 链路完成后首次绿灯**（`AgentApprovalResumeService` + `ResumeCommand` + resume 分支已就位），Task 8 复跑确认。
+
+### Task 6 — 绿：web 层（ChatController.resume + ResumeRequest + ToolApprovalController + 前端）
+- `ResumeRequest`（`controller/dto/`）。
+- `ChatController.resume`：签名 `public Object resume(@RequestBody @Validated ResumeRequest request, @RequestHeader(value="X-Tenant-Id", required=false) Long headerTenantId, HttpServletResponse response)`，`resumeThreadId = request.resumeThreadId()`；`cancelled` 同对象透传；DONE 回调落库（六参：`event.result()`/`snapshot`/`snapshot.getTenantId()`/`requesterUserId`/`sessionId`/`queryText`）；三兜底与 `chatStream()` `:335-348` 对齐；建流 `catch (RejectedExecutionException | CallNotPermittedException)` → `streamFailBody(503,...)`；`finally` 清 `TenantContext`；`chatStream()` 入口生成 `ag:{tenantId}:{UUID}` 透传。**同时给既有 `chat()`（`:109`）/`chatStream()`（`:270`）的 `@RequestBody` 前各加参数级 `@Validated`（类上不加），否则 `ChatRequest.sessionId` 的 `@NotBlank`/`@Size` 在两个既有入口仍静默不触发**。
+- `ToolApprovalController`：+`/decide`、`GET /decision?threadId=`、`/pending` 可选 `mode`、旧接口限 `SYNC`、threadId 结构白名单、REJECTED→DENIED。
+- 前端两模板。
+- 单测：`ChatControllerStreamTest`（11 处）+ resume 负向（§7-10）+ 兜底（§7-33）+ `/pending` 向后兼容（§7-20）+ threadId 字符安全（§7-18）。
+
+### Task 7 — 绿：超时回收与并发（ToolApprovalConverger / CheckpointReclaimJob + Redisson）
+- `agent/pom.xml` 新增 `redisson`。
+- `Converger` 条件更新（含 `approval_mode`）+ Redisson 锁；超时**不跑**续跑流。
+- `CheckpointReclaimJob`：逐 schema、`saved_at` 清理、Redisson 锁；僵尸 `RUNNING` 按 `resume_started_at` 超 5 分钟置 `FAILED`。
+- 单测：超时（§7-4）、僵尸回收（§7-21）、决策延迟不误杀（§7-22）、并发幂等（§7-8）、补偿回滚（§7-9）、重试上限（§7-23）、DDL 不中断（§7-16）。
+
+### Task 8 — 收尾：完整链路回归 + 核对 + **门禁**
+- 逐个窄跑全部新增/改动测试类：`AgentApprovalResumeProbeTest`（B 组）/ `ToolApprovalServiceTest` / `ToolApprovalStatusTest` / `AgentApprovalToolRegistryTest` / `AgentToolRegistryTest` / `ToolAuditTest` / `NodeOutputMapperTest`（新增用例，§7-17 脱敏守卫）/ `StreamingAgentExecutorStreamTest` / `RagAgentServiceStreamTest` / `ChatControllerStreamTest` / `ToolApprovalDdlConsistencyTest` / `TenantServiceImplSchemaTest` / `ToolApprovalControllerTest` / `ChatControllerTest`。
+- **§8 十二项探针（A 组 8 + B 组 4）全部绿灯 = spec §11:1 验收（按 `:11` 两项偏离执行）**：A 组在 Task 1 已全绿（记录于 **Task 1 结束后的绿态报告**，形式为 `GraphCoreApiProbeTest` **新增 8 个独立 `@Test` 方法（每个对应一个探针）+ 原 `probe()` → surefire `Tests run: 9`、全部通过**）；Task 8 复跑同一载体确认（直接复用下方「窄验证命令清单」的 A 组 `mvn -o -q -pl company-rag-workflow test -Dtest=GraphCoreApiProbeTest` 命令，**`@Test` 方法数须为 8（+ 原 `probe()` = 9）**），**若 Task 1 后该载体被改动则必须复跑**（「回归复核」= 执行上述命令并核对 `Tests run: 9`、`Failures/Errors: 0`）。B 组 P14/P15/P16/P17 共 4 个探针**同属 `AgentApprovalResumeProbeTest` 一个新增类**（映射表已登记），Task 5 完成后首绿、Task 8 以 `mvn -o -q -pl company-rag-agent test -Dtest=AgentApprovalResumeProbeTest` 复跑，形式为 **4 个独立 `@Test` 方法 → surefire `Tests run: 4`、全部通过**。任一 P0 此时为红即判定违反 §11:1。
+- §7 三十三类逐一对照（第 1 项为 A 组探针组、不重复计入，即第 2~33 项共 32 项）。
+- **门禁（评审 A2，硬性验收，spec §11:6）**：`bash scripts/verify.sh` → **exit=0**。`VERIFY_BASE` 由 `.githooks/pre-push:26-28` 从 stdin `<remote_oid>` 注入；手工执行时回退 `@{upstream}`（`scripts/verify.sh:48`），**不能表述为「当前 tip」**。手写窄命令只能作日常开发循环，**不能替代门禁**（`verify.sh` 内含 `check-module-deps.sh` 依赖方向检查与 `.env` 部署预检，手写 `-Dtest=` 绕过）。workflow 与 bootstrap 模块（映射表 #28/#30 实际改动）的编译/回归由门禁 `changed_modules()`（`verify.sh:46-67`）从工作区自动推导覆盖。
+
+## 窄验证命令清单
+
+```bash
+# A 组探针（实施前 go/no-go）
+mvn -o -q -pl company-rag-workflow test -Dtest=GraphCoreApiProbeTest
+# B 组探针（§11:1 范围内 P0，依赖改造后才存在的类 → 以 `AgentApprovalResumeProbeTest` 作载体，随 Task 5 完成后转绿，Task 8 复跑；该载体为新增类）
+mvn -o -q -pl company-rag-agent test -Dtest=AgentApprovalResumeProbeTest
+# 审批域 + 签名影响（ToolApprovalStatusTest、AgentApprovalToolRegistryTest 为新增类）
+mvn -o -q -pl company-rag-agent test -Dtest=ToolApprovalServiceTest,ToolApprovalStatusTest,AgentApprovalToolRegistryTest,AgentToolRegistryTest,ToolAuditTest
+# 事件映射与流式（NodeOutputMapperTest 为新增用例，非新增类）
+mvn -o -q -pl company-rag-agent test -Dtest=NodeOutputMapperTest,StreamingAgentExecutorStreamTest,RagAgentServiceStreamTest
+mvn -o -q -pl company-rag-web   test -Dtest=ChatControllerStreamTest,ChatControllerTest,ToolApprovalControllerTest
+mvn -o -q -pl company-rag-tenant test -Dtest=TenantServiceImplSchemaTest
+# ToolApprovalDdlConsistencyTest 为新增类（模块归属按实际调整）
+mvn -o -q -pl company-rag-agent test -Dtest=ToolApprovalDdlConsistencyTest
+# 受影响模块编译（口径同 §11:2；workflow/bootstrap 为实际改动模块，由门禁 changed_modules() 覆盖）
+mvn -o -q -pl company-rag-tenant,company-rag-agent,company-rag-rag,company-rag-web test-compile
+# 门禁（Task 8，硬性验收出口）
+bash scripts/verify.sh
+```
+
+> 说明（评审 B2/F2）：命令体只含纯类名，「新增」标注已全部移至命令上方注释行，**不进入 `-Dtest=` 命令体**（半角 `(` 会让 bash 报 `syntax error near unexpected token '('`，Maven 也会当无效过滤器，逐行 `bash -n` 必须通过）。`RemovedApprovalWaitTest` 为 v1 占位、全仓 0 命中，已删除。
+
+## 风险点（数据库 / 权限 / 安全）
+
+1. **审批单 DDL 双轨不一致是最高危**：`SchemaMigrationConfig` 与 `TenantServiceImpl` 分别服务存量/新建租户，缺 `idx_%s_tool_approval_toolcall` 唯一索引或列名漂移会破坏 §4.3 幂等与跨文件一致性测试。`ADD COLUMN IF NOT EXISTS` + 列存在性 fail-fast 是唯一防线，**不得降 warn**（§6.3）。
+2. **`thread_id` 三义混用会写错类型/权限越界**：业务键（`tool_approval_request.thread_id`）与框架 UUID（`GraphThread.thread_id`/`GraphCheckpoint.thread_id`）必须逐处限定，严禁把业务键灌进 UUID 数组（§6.3 G5）。
+3. **跨租户/跨用户鉴权是安全红线**：resume 第 1 步必须用 `ResumeCommand.headerTenantId()`/`currentUserId()` 两个请求级基准校验，任一不等即抛 `AccessDeniedException`（HTTP 403，不区分不存在/无权防探测）；`headerTenantId` 必须真经 `ResumeCommand` 传进 Service（v3.10 A2）。
+4. **续跑占用 Agent 线程（有效并发 4）**：`await` 保留 SYNC、resume 走新 SSE，但灰度开启且池被长流占满时触发 `RejectedExecutionException` 降级（出口 B，HTTP 200）。
+5. **`ctx` 用错工厂是静默错**：resume 侧若误用 `TenantStreamContext.captureNow()`（**类名是 `TenantStreamContext`，不是 `TenantContext`；spec v3.8 修 Y2 专门区分三义**），`userId` 会变成审批人，违反 §7-31 —— P14⑤ 是唯一防线。
+6. **熔断许可归还时机**：建流成功即刻 `onSuccess`、建流异常即刻 `onError`，**不得**挂 `.doFinally`/`.doOnTerminate`/`.doOnComplete`（否则 HALF_OPEN 探测名额被长流占满，熔断永不闭环；v3.11 D1 / v3.12 G3）。
+7. **`messages` 翻倍是数据正确性隐患**：resume 走 `streamFromInitialNode` + 强制 `ReplaceStrategy`；`_graph_execution_id_` 复用首次值（P7′ 双向断言）。
+8. **新增 Redisson 依赖**：`company-rag-agent/pom.xml` 新增，需确认版本与既有模块一致，避免传递冲突。
+9. **（评审 B4）`rebuild` 归属**：只在 `graphStream` 内调用一次，Service 侧禁止复制，否则出现「两处构造 state」（R3）与绕过 `runStream` SSE/超时/DONE 产出。
+
+> **计数硬约束（仅保留实测正确的，评审 B1 已删「新增类 2 个」）**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 第 2~33 项共 32 项 / 32 处签名影响 / `ResumeStream` 5 字段 / §5.4.3.2 七处签名表。**一律不动**。「新增类 2 个」是 §12 v3.11↔v3.10 **修订增量**（`ResumeCommand` + `ResumeRequest`），**非全局新增类总数**，不构成实施硬约束——§9 改动清单的实际新增类远多于 2 个（见映射表 #7~#12/#19/#24/#27 等）。
