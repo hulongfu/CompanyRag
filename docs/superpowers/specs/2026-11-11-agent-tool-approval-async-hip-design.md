@@ -1,8 +1,8 @@
 # Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 设计文档
 
-- 日期：2026-11-14（**v3.12**）
-- 状态：**设计中，未实施**。框架能力已反编译实证。探针总表 **13 项 = 12 项实施前必跑（P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′/P14/P15/P16/P17）+ 1 项降级回归（P2d）**；另有 P6′ 实施后回归，不计入本表。其中 **P1/P2a/P2c/P4′/P5′/P7′/P14/P15/P16/P17 为 P0（10 项）**，P2b/P3′ 为高优先级但非阻断（P3′ 已降为回归断言，v3.6；P16/P17 为 v3.7 修 R1/R2 新增，v3.8 收窄 P16 边界为「写入侧 + 传递侧」）
-- 本文取代 v2 与 v3；v1→v2→v3→v3.1→v3.2→v3.3→v3.4→v3.5→v3.6→v3.7→v3.8→v3.9→v3.10→v3.11→v3.12 的全部缺陷与修订见 §12 修订记录。**修订依据全部内联在 §12，不依赖任何外部评审文件**（历史评审文档未纳入版本管理）
+- 日期：2026-11-14（**v3.13**）
+- 状态：**设计中，未实施**。框架能力已反编译实证，**Task 1 的 10 个探针已实跑全绿**（`AgentFrameworkHooksProbeTest`，v3.13）。探针总表 **13 项 = 12 项实施前必跑（P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′/P14/P15/P16/P17）+ 1 项降级回归（P2d）**；另有 P6′ 实施后回归，不计入本表。其中 **P1/P2a/P2c/P4′/P5′/P7′/P14/P15/P16/P17 为 P0（10 项）**，P2b/P3′ 为高优先级但非阻断（P3′ 已降为回归断言，v3.6；P16/P17 为 v3.7 修 R1/R2 新增，v3.8 收窄 P16 边界为「写入侧 + 传递侧」）
+- 本文取代 v2 与 v3；v1→v2→v3→v3.1→v3.2→v3.3→v3.4→v3.5→v3.6→v3.7→v3.8→v3.9→v3.10→v3.11→v3.12→v3.13 的全部缺陷与修订见 §12 修订记录。**修订依据全部内联在 §12，不依赖任何外部评审文件**（历史评审文档未纳入版本管理）
 - 前置依赖：§2.4 的 **12 项实施前探针**必须先全部跑通（运行时 classpath），任一 P0 不成立即回退方案 A
 
 ## 1. 背景与问题
@@ -100,7 +100,7 @@
 5. **`validateFeedback` 要求整批反馈齐备** → 逐单审批会无限重复挂起。审批必须整批决策（见 §5.4）。
 6. **`withResume()` / `resume()` 写入字符串占位符** → 在 **HITL hook 参与的场景**下续跑必须用 `addHumanFeedback(完整 InterruptionMetadata)`。
    - **禁令范围收窄（v3 过宽，此处纠正）**：workflow 侧 `interruptBefore` 是普通 `NodeAction`，没有 HITL hook 的 `instanceof` 校验，`.resume()` 在那里正常工作（`WorkflowInstanceService.java:114` 现有实现即如此，且有集成测试覆盖）。禁令仅限「HITL hook 参与的场景」，不得写成全项目禁用。
-7. **`input()` 只合并 `keyStrategies` 登记过的键，其余静默丢弃**（`WorkflowInstanceService.java:138-146` 注释实证）→ 续跑**不得**依赖「空 inputs + `addStateUpdate`」自动恢复 state；必须自建完整 `OverAllState` 并显式 `registerKeyAndStrategy`（见 §5.4.4）。**v3.5 追加**：`messages` 的已登记策略是 `AppendStrategy`，续跑必须把它覆盖为 `ReplaceStrategy`，否则 checkpoint 的历史会被二次 append（消息翻倍）。
+7. **`input()` 只合并 `keyStrategies` 登记过的键，其余静默丢弃**（`WorkflowInstanceService.java:138-146` 注释实证）→ 续跑**不得**依赖「空 inputs + `addStateUpdate`」自动恢复 state；必须自建完整 `OverAllState` 并显式 `registerKeyAndStrategy`（见 §5.4.4）。**v3.5 曾追加「`messages` 必须覆盖为 `ReplaceStrategy`，否则翻倍」，该结论已被 P4‴ 探针证伪并撤销（v3.13）**：自建 state 是**空基座**，`input(cp.getState())` 走 `AppendStrategy` 时基座为空，实测 `checkpointMessages=2 → rebuiltAfterInput=2`、内容 `identical=true`，不翻倍；翻倍只发生在「基座已含 messages」的 `stream(cp.getState(), rc)` 路径。**强制 REPLACE 反而会破坏 HITL**（见 §5.4.4）。
 8. **`MemorySaver` 的 `put/get/list/release` 是 `final`** → saver 侧租户上下文无法通过覆写这四个方法注入，只能走 `protected` 钩子（见 §6.1）。
 9. **`ToolFeedback.arguments` 是 LLM 原始明文** → 任何对外出口（SSE 事件、日志、前端）必须先脱敏，且只能有一个出口（见 §5.1）。**v3.4 补充**：`afterModel` 中 `ToolFeedback.getArguments()` 全方法仅 1 处调用（偏移 `:252`），位于 `EDITED` 分支内；APPROVED（`:204`）/REJECTED（`:275`）分支直接复用原 `ToolCall`，故本方案（只产出 APPROVED/REJECTED）不存在「脱敏副本被回填为执行参数」的风险。
 
@@ -129,7 +129,7 @@
 | **P2c** | **P0** | REJECTED 分支下工具**是否真的不执行**（见下方字节码风险） | 若仍会执行 → §7-3「断言工具未执行」改为「断言工具被调用但被拒绝响应短路」，并在 §5.4.3 重建 `InterruptionMetadata` 时对 REJECTED 单不填 `arguments` |
 | P2d | 回归 | **降级为实施后回归断言（v3.4）**：续跑后工具收到的参数与首次一致。字节码已定死「脱敏副本不会被回填」——`afterModel` 中 `ToolFeedback.getArguments()` **全方法仅 1 处调用**（偏移 `:252`），位于 `:225 EDITED` 分支内；APPROVED（`:204`）/REJECTED（`:275`）分支直接复用原 `ToolCall`，`validateFeedback` 只按 name+id 匹配、不读 arguments | 本方案只产出 `APPROVED`/`REJECTED`，**不会走 EDITED 分支**，故该风险在架构上不存在。保留为 §7 的一条回归断言，不再作为探针；原「`args_redacted`/`args_raw` 双列重设计」预案已删除 |
 | **P3′** | 高（回归） | **降级为回归断言（v3.6）**：恢复触发条件已由 `GraphRunnerContext` 构造器字节码 `:26-45` 静态定死（`HUMAN_FEEDBACK` metadata 存在 → 必走 `initializeFromResume`）。保留三条运行时断言：① `saver.get(rc)` 非空；② `im` 覆盖全部需审批 tool_call；③ `.resume()` 在 HITL 抛 `IllegalArgumentException`、在 workflow 普通门节点不抛 | 断言任一失败 → 说明框架升级改变了行为，需重新评估 §5.4.3；**不再是「能不能恢复」的未知项** |
-| **P4′** | **P0** | **续跑输入注入路径**：主验 (c) `streamFromInitialNode(OverAllState, rc)` 传自建 state；(a) `stream(Map, rc)` 传空 Map、(b) `stream(Map, rc)` 传 `checkpoint.getState()` **做反向回归**（预期 (b) 使 messages 翻倍、(a) 使 messages 丢失）。断言 `messages` / 租户快照 / 工具上下文均不丢失**且 `messages.size()` 与挂起前完全相等**；**并枚举 `graph.getKeyStrategyMap()` 中所有 `AppendStrategy` 键，逐一比对 `size()` 不翻倍**（v3.6 修 Y1：不能只盯 `messages`，`skillsHook`/`hitlHook` 可能注册其他 append 键） | 固定走 (c)，见 §5.4.4（v3.5 重写）。**关键**：`messages` 的 KeyStrategy 是 `AppendStrategy`（`ReactAgent.buildMessagesKeyStrategyFactory` 偏移 `:55-69`），(b) 会把 checkpoint 里的 messages 再 append 一次 → 消息翻倍且「不丢失」断言仍会通过，探针必须显式断言 `size()` 相等 |
+| **P4′** | **P0** | **续跑输入注入路径**：主验 (c) `streamFromInitialNode(OverAllState, rc)` 传自建 **空基座** state 且**保留图原生策略**；(a) `stream(Map, rc)` 传空 Map、(b) `stream(Map, rc)` 传 `checkpoint.getState()` **做反向回归**（预期 (b) 使 messages 翻倍、(a) 使 messages 丢失）。断言 `messages` / 租户快照 / 工具上下文均不丢失**且 `messages.size()` 与挂起前完全相等**；**并枚举 `graph.getKeyStrategyMap()` 中所有 `AppendStrategy` 键，逐一比对 `size()` 不翻倍**（v3.6 修 Y1：不能只盯 `messages`） | 固定走 (c)，见 §5.4.4（**v3.13 重写**）。**关键**：`messages` 的 KeyStrategy 是 `AppendStrategy`（`ReactAgent.buildMessagesKeyStrategyFactory` 偏移 `:55-69`），但**不得改成 `ReplaceStrategy`**——P2c 实测会让 HITL 的 `RemoveByHash` 标记无法被消费，`ReactAgent.java:801` 抛 `ClassCastException`。翻倍只发生在基座已含 messages 的 (b) 路径（实测 `before=2, after=5`）；空基座 (c) 实测 `2 → 2, identical=true`（P4‴）。**已实测通过（v3.13）**：(a) `after=3`、(b) `after=5`、(c) `before=2, after=5`，`appendKeysDelta={messages=0}` |
 | **P14** | **P0** | **（v3.6 新增，v3.7 扩为五条）首次链路 config 构造与 ctx 归属可达性**：断言普通对话（非 resume）的 `RunnableConfig` 确实抵达 `graph.stream(inputs, config)`；`config.threadId()` 等于 `ChatController` 生成的 `ag:{tenantId}:{UUID}`；`metadata` 含 `rag.tenant-context-snapshot` 且 5 个业务键齐全；首次链路 `ctx` 是 `captureNow()` 产物；**resume 链路上 `ctx` 由 `forResume` 构造且 `ctx.userId()` == `requester_user_id`** | 若 config 未抵达或 threadId 不一致 → `executeStream` 的兜底构造点失效，首次链路无 checkpoint、挂起后无法 resume；若 resume 侧 `ctx` 是 `captureNow()` 产物 → `userId` 变审批操作人，违反 §7-31 |
 | **P15** | **P0** | **（v3.6 新增，v3.7 收紧）state 构造点单一性**：断言 resume 期间 `saver.get(rc)` / `ResumeInputs.rebuild(...)` / `graph.streamFromInitialNode(...)` **各恰好 1 次**且调用栈均来自 `graphStream`；同时断言 `runStream` 的 SSE 事件流、idle/overall 超时、`DONE` **事件产出**均未被绕过 | 若出现两处调用或绕过 `runStream` → 违反 §5.4.4「state 构造点唯一」，会同时丢失 SSE 事件、超时与 `DONE` 事件（正是 v3.4 `:697` 自己否定的路径）。**注意 `runStream` 不负责落库**（v3.8 修 N1）：落库由 `ChatController.resume()` 的 `doOnNext(DONE)` 完成，`runStream` 只保证 DONE 事件被产出 |
 | **P16** | **P0** | **（v3.7 新增，修 R1；v3.8 收窄边界，修 Y1）query 传递闭环**：断言 ① 挂起后 `tool_approval_request.query_text` 等于本轮用户原始输入（写入侧）；② `AgentApprovalResumeService.resume(...)` 返回的 `ResumeStream.queryText()` 非空且等于该值，且 `ResumeStream.sessionId()`/`requesterUserId()`/`snapshot()` 均非空（传递侧，**agent 模块内可测**） | 若任一不成立 → query 传不到 web 模块，续跑落库 query 恒空，§7-27 必失败。**只测写入侧抓不到该缺陷**。**本探针不涉及 `saveConversation`**（v3.8 修 Y1）：`saveConversation` 在 rag 模块 `RagSessionService`、由 web 模块 `ChatController` 调用，最小图 classpath 上不存在该 Bean；「`persistAndEvaluateStreamResult` 第 6 参 == `ResumeStream.queryText()`」由 §7-27 在完整链路上验证 |
@@ -1073,9 +1073,23 @@ v3 写「`graph.stream` 的空 inputs + `addStateUpdate` 合并 checkpoint state
 | `messages` 的 KeyStrategy 是 **`AppendStrategy`**（不是 `ReplaceStrategy`） | `ReactAgent.buildMessagesKeyStrategyFactory` 的 lambda 字节码 `:55-69`：`messages → new AppendStrategy()` |
 | `initializeFromResume` 对 checkpoint state 调 `input(...)`，`input()` 按**已登记策略**逐键合并 | `GraphRunnerContext.initializeFromResume` 字节码 `:146-156`；`OverAllState.input` 字节码 `:15-50`（`filter(keyStrategies::containsKey)`） |
 
-**由此推出的关键结论（v3.4 与评审都漏了）**：若按「`merged = cp.getState().data()` + 完整 keyStrategies + `stream(merged, rc)`」实现，`initializeFromResume` 会拿**已含 messages 的 state** 再 `input(cp.getState())`，而 `messages` 是 `AppendStrategy` → **checkpoint 里的 messages 被 append 第二次，消息翻倍**。且「messages 不丢失」这条断言**仍会通过**（消息确实在，只是多了一份），P4′ 若只断言「不丢失」抓不到。
+**由此推出的关键结论（v3.4 与评审都漏了；v3.13 收窄适用范围）**：若按「`merged = cp.getState().data()` + 完整 keyStrategies + `stream(merged, rc)`」实现，`initializeFromResume` 会拿**已含 messages 的 state** 再 `input(cp.getState())`，而 `messages` 是 `AppendStrategy` → **checkpoint 里的 messages 被 append 第二次，消息翻倍**。且「messages 不丢失」这条断言**仍会通过**（消息确实在，只是多了一份），P4′ 若只断言「不丢失」抓不到。
 
-**修订：固定走 `streamFromInitialNode`，所有 `AppendStrategy` 键强制改 `ReplaceStrategy`**：
+> **该翻倍结论只对「基座已含 messages」的路径成立**（v3.13 修正）：上面说的 `merged = cp.getState().data()` 正是这种基座。(b) 路径 `stream(cp.getState(), rc)` 同理——P4′ 实测 `before=2, after=5`，确实翻倍。但自建**空** `OverAllState` 后 `input(cp.getState())` 的基座为空，P4‴ 实测 `2 → 2, identical=true`，**不翻倍**。v3.5 把「翻倍」当成 APPEND 的普遍属性、进而要求全量改 REPLACE，是过度推广，已撤销。
+
+**修订（v3.13，P2c/P4′/P4″/P4‴ 四项探针实测后重写）：固定走 `streamFromInitialNode` + 自建空 state + 保留图原生策略（含 `AppendStrategy`）**：
+
+> **v3.5~v3.12 的「所有 `AppendStrategy` 键强制改 `ReplaceStrategy`」方案已被证伪，必须撤销。** 两组实测证据（`AgentFrameworkHooksProbeTest`，AF 1.1.2.2 + GC 1.1.2.2 运行时 classpath）：
+>
+> | 探针 | 实测输出 | 结论 |
+> |---|---|---|
+> | P4‴ | `checkpointMessages=2 rebuiltAfterInput=2 identical=true` | 自建**空** `OverAllState` 后 `input(cp.getState())`，APPEND 的基座为空 → **不翻倍**。spec 原「APPEND 必然翻倍」的前提只对 (b) 路径成立 |
+> | P2c | APPEND：REJECTED 后 `toolHits=0`；REPLACE：`ClassCastException: RemoveByHash cannot be cast to Message`（`ReactAgent.java:801`） | 强制 REPLACE 会让 HITL **直接崩溃** |
+> | P4″ | 空 Map 续跑 `ok, before=2, after=4, toolHits=0`；自建 state+REPLACE 续跑 `FAILED: ClassCastException` | 真实带 feedback 的续跑语义下，REPLACE 不可用 |
+>
+> **REPLACE 崩溃的根因**：`HumanInTheLoopHook.afterModel` 会往 messages 追加 `RemoveByHash` 标记，靠 `AppendStrategy`/`AppenderChannel` 在合并时**消费**该标记以剔除被拒的 tool_call 消息（框架原生 HITL 设计）。改成 `REPLACE` 后标记不被消费、原样留在 list 里，`ReactAgent.makeModelToTools` 下一轮强转 `Message` 即抛 `ClassCastException`。**这是框架契约，不是可绕过的实现细节。**
+>
+> 因此正确配方是「**别动策略表**」：图策略是什么就用什么，`input()` 在空基座上按 APPEND 合并即幂等。下面第 3 步据此改写。
 
 > **本段是 `ResumeInputs.rebuild(...)` 的实现展开，且 `rebuild(...)` 只在 `graphStream` 的 resume 分支被调用一次**（v3.6 修 R3）。`AgentApprovalResumeService` 只构造 `RunnableConfig` 与 `ResumeInputs`（§5.4.3.1），`saver.get(rc)` 与 `graph.streamFromInitialNode(...)` **都只在这里出现一次**；Service 侧不得复制本段代码。
 
@@ -1092,20 +1106,14 @@ Checkpoint cp = saver.get(rc).orElseThrow(() -> new IllegalStateException("check
 Map<String,Object> data = new LinkedHashMap<>(cp.getState());
 data.putAll(resumeUpdates);
 
-// 3) 策略表：先放图自身策略，再逐键补 Replace，最后把所有 AppendStrategy 键强制改 Replace
-Map<String,KeyStrategy> graphStrategies = graph.getKeyStrategyMap();
-Map<String,KeyStrategy> strategies = new HashMap<>(graphStrategies);
-data.keySet().forEach(k -> strategies.putIfAbsent(k, new ReplaceStrategy()));
-
-// ← v3.6 修 Y1：不能只盯着 messages。ReactAgent 会把每个 Hook 的 getKeyStrategys()
-//    整体 putAll 进策略表（lambda$buildMessagesKeyStrategyFactory$15 偏移 :103/:128），
-//    skillsHook / hitlHook 若注册了别的 append 键，同样会在 input(cp.getState()) 时翻倍。
-graphStrategies.forEach((k, v) -> {
-    if (v instanceof AppendStrategy) {
-        strategies.put(k, new ReplaceStrategy());
-    }
-});
-strategies.put("messages", new ReplaceStrategy());   // 兜底：messages 必须 Replace
+// 3) 策略表：**原样复制图自身的策略，不得改写**（v3.13 撤销 v3.5~v3.12 的强制 REPLACE）
+//    依据 P4‴：自建 state 是空基座，input(cp.getState()) 走 AppendStrategy 时基座为空，
+//    实测 checkpoint 2 条 → 重建后仍 2 条且内容 identical，故不存在「翻倍」。
+//    依据 P2c/P4″：把 AppendStrategy 改成 ReplaceStrategy 会让 HITL 的 RemoveByHash 标记
+//    无法被 AppenderChannel 消费，ReactAgent.makeModelToTools 强转 Message 时抛
+//    ClassCastException（ReactAgent.java:801），续跑直接失败。
+//    input() 只合并已登记键，故仍必须全量登记图策略，否则 messages 会被静默丢弃。
+Map<String, KeyStrategy> strategies = new HashMap<>(graph.getKeyStrategyMap());
 
 // 4) 补齐 streamFromInitialNode 跳过的 stateCreate 职责（P7′）
 //    v3.7 修 G8：putIfAbsent 实际恒不生效——checkpoint state 里**已经有**该键
@@ -1125,7 +1133,15 @@ graph.streamFromInitialNode(state, rc);
 
 > **「从初始节点续跑」这个说法不准确，必须纠正（v3.6 新增）**：`streamFromInitialNode` 只是「**跳过 `stateCreate` 的入口**」，恢复后**实际起点由 checkpoint 决定**，不是重跑整条图。`GraphRunnerContext.initializeFromResume` 字节码 `:137-143` 把 `nextNodeId` 设为 `checkpoint.getNextNodeId()`、`:159-165` 把 `resumeFrom` 设为 `checkpoint.getNodeId()`。若按字面理解成「从 START 重跑」，会误判重复执行风险与 token 消耗。全文凡「从初始节点续跑」一律理解为「从 checkpoint 记录的下一节点续跑」。
 
-> **为什么 `messages` 用 `ReplaceStrategy` 而不是剔除**：剔除 messages 会让 `input(cp.getState())` 里的 messages 因「未登记策略」被**静默丢弃**（`input()` 只合并已登记键），历史直接消失。登记为 `ReplaceStrategy` 后，`input()` 会用 checkpoint 的同名键**覆盖**同值，幂等且不翻倍——这是唯一同时满足「不丢」与「不重」的写法。P4′ 必须断言 `messages.size()` 与挂起前完全相等。
+> **为什么「保留 APPEND」不会丢 messages、也不会翻倍（v3.13 重写，替换 v3.5 的 REPLACE 论证）**：两个方向各自有独立的失败模式，必须分开看。
+>
+> | 做法 | 丢历史？ | 翻倍？ | 结论 |
+> |---|---|---|---|
+> | 不登记 `messages` 策略 | **会**——`input()` 只合并已登记键，未登记的键被静默丢弃 | 否 | ❌ 不可用 |
+> | 登记为 `ReplaceStrategy` | 否 | 否 | ⚠️ 仅在「基座为空」时可用；但会破坏 HITL（P2c） |
+> | **登记为图原生 `AppendStrategy`（本方案）** | 否——已登记，`input()` 会合并 | 否——基座为空，append 等价于整体写入（P4‴ 实测 `identical=true`） | ✅ 采纳 |
+>
+> 「翻倍」只在**基座已含 messages** 时发生，即 `stream(cp.getState(), rc)` 路径（框架内部先 `stateCreate(map)` 再 `input(cp.getState())`，基座已含一份）。本方案自建的是**空** `OverAllState`，不构成该前提。P4′ 仍须断言 `messages.size()` 与挂起前完全相等——断言保留，只是实现手段从「改策略」变成「空基座」。
 
 > **`_graph_execution_id_` 不能省，但「新生成」的预期必须纠正（P7′，v3.7 修 G8）**：`streamFromInitialNode` 不经过 `stateCreate`，不注入该键。`GraphObservationLifecycleListener.startGraphObservation` 第一句就是取该键、为 null 直接 `return`（字节码 `:0-16`），**不报错但整条 graph 观测（含 span 与指标）被静默跳过**。续跑链路会因此丢失可观测性，与 §6.4 的 trace 串联要求冲突。
 >
@@ -1142,7 +1158,7 @@ graph.streamFromInitialNode(state, rc);
 
 > agent 侧 HITL hook **确实实现 `InterruptableAction`**，与 workflow 的普通门节点不同，`STATE_UPDATE` 通道**可能**生效；但「`input()` 只合并 `keyStrategies`」与节点类型无关。故 updates 仍必须显式并入 `data`（第 2 步），不依赖 `addStateUpdate`。
 
-> **与 `WorkflowInstanceService.resumeState` 的差异必须写明**：workflow 侧走的是 `invokeAndGetOutput(OverAllState, rc)`，其内部同样不经过 `stateCreate`，但 workflow 图**没有 messages 键**，故不存在 append 翻倍问题；其 `strategies.putAll(cg.getKeyStrategyMap())` 顺序是「先全 Replace、后用图策略覆盖」，agent 侧**必须反过来**（图策略在前、`messages` 最后强制 Replace），否则 `messages` 会被 `AppendStrategy` 覆盖回去。这是不能直接照抄 workflow 实现的根因。
+> **与 `WorkflowInstanceService.resumeState` 的差异必须写明（v3.13 更新）**：workflow 侧走的是 `invokeAndGetOutput(OverAllState, rc)`，其内部同样不经过 `stateCreate`；workflow 图**没有 messages 键**，故既不存在 append 翻倍问题，也不存在 HITL 的 `RemoveByHash` 消费问题，其「先全 Replace、后用图策略覆盖」的写法可以照用。agent 侧**不能照抄**：`messages` 上同时挂着「APPEND 合并语义」，强制 REPLACE 会破坏 HITL 标记消费（P2c 实测崩溃）。agent 侧的正确做法是**原样复制 `graph.getKeyStrategyMap()`**，不做任何改写。
 
 **删除项（v3 虚构的数据载体）**
 
@@ -1627,7 +1643,8 @@ CREATE INDEX IF NOT EXISTS idx_%s_tool_approval_thread
    **P2d 参数回填（v3.4 降级为实施后回归，不在本节执行）**：字节码已定死 `ToolFeedback.getArguments()` 全方法仅 1 处调用（偏移 `:252`），位于 `EDITED` 分支内，本方案不走该分支，风险在架构上不存在。改为 §7 的一条回归断言。
    三项（P2a/P2b/P2c）**分别判定**——v3.2 把四件事合成一条 P2，任一项失败无法定位。
 3. **P3′ 恢复触发（高，回归断言；v3.6 降级）**：恢复触发条件已由 `GraphRunnerContext` 构造器字节码 `:26-45` 静态定死（`HUMAN_FEEDBACK` metadata 存在 → 必走 `initializeFromResume`），**不再作为 P0 未知项**。本节只保留回归断言：① 只用 `addHumanFeedback(im)`（不调 `.resume()`）时 `saver.get(rc)` 非空；② `im` 覆盖全部需审批 tool_call；③ `.resume()` 在 HITL 场景抛 `IllegalArgumentException`、在 workflow 普通门节点不抛。任一条不成立说明框架升级改变了行为。
-4. **P4′ 续跑输入注入路径（P0，v3.5 重写、v3.6 加固）**：主验 (c) `streamFromInitialNode(自建 OverAllState, rc)`；(a) `stream(空 Map, rc)` 与 (b) `stream(cp.getState(), rc)` 作**反向回归**（预期 (a) 丢 messages、(b) 翻倍）。每条都断言 ① `messages` **不丢失** ② `messages.size()` **与挂起前完全相等**（防 `AppendStrategy` 二次 append）③ 租户快照 / 工具上下文完整 ④ **枚举 `graph.getKeyStrategyMap()` 中所有 `AppendStrategy` 键，逐一比对 `size()` 不翻倍**（v3.6 修 Y1：`ReactAgent` 会把 `skillsHook`/`hitlHook` 的 `getKeyStrategys()` 整体 `putAll` 进策略表，只防 `messages` 不够）。**仅断言「不丢失」不足以判定通过**——(b) 会翻倍且仍然「不丢失」。
+4. **P4′ 续跑输入注入路径（P0，v3.5 重写、v3.6 加固、v3.13 定案）**：主验 (c) `streamFromInitialNode(自建空基座 OverAllState, rc)` + **保留图原生策略**；(a) `stream(空 Map, rc)` 与 (b) `stream(cp.getState(), rc)` 作**反向回归**（预期 (a) 丢 messages、(b) 翻倍）。每条都断言 ① `messages` **不丢失** ② `messages.size()` **与挂起前完全相等**（防 `AppendStrategy` 二次 append）③ 租户快照 / 工具上下文完整 ④ **枚举 `graph.getKeyStrategyMap()` 中所有 `AppendStrategy` 键，逐一比对 `size()` 不翻倍**（v3.6 修 Y1）。**仅断言「不丢失」不足以判定通过**——(b) 会翻倍且仍然「不丢失」。
+   > **v3.13 补充测得的实际数字**（`AgentFrameworkHooksProbeTest`，运行时 classpath AF 1.1.2.2 + GC 1.1.2.2）：(a) `frames=6, before=2, after=3`（丢历史）；(b) `frames=6, before=2, after=5`（翻倍）；(c) `frames=6, before=2, after=5`。**注意 (c) 的 `after=5` 不是翻倍**：这里的 `after` 是续跑后**新产生**的 state（含本轮新增的 user/tool/assistant 消息），而 `rebuildState` 阶段的空基座合并已由 P4‴ 单独验证为 `2 → 2, identical=true`。两者口径不同，判据以 P4‴ 为准。
 5. **P5′ saver 上下文（P0）**：在框架调度线程内，对 `loadedCheckpoints` / `insertedCheckpoint` / `updatedCheckpoint` / `releasedCheckpoints` **四个钩子逐个**打印 `TenantContext.getSchema()/getTenantId()`，验证从 `rc.metadata` 取快照并 `apply()` 后 checkpoint 落在租户 schema 而非 public / fail-fast。
 6. **P7′ `streamFromInitialNode` 隐式契约（P0，v3.5 新增，v3.7 修 G8）**：确认该入口**不经过** `stateCreate`，因此 ① 若 checkpoint state 内**已有** `_graph_execution_id_`（首次链路 `stateCreate` 注入并持久化），续跑会**复用**该值 —— `putIfAbsent` 恒不生效，**不要**期望新生成；② 未显式 `registerKeyAndStrategy` 的键会被 `input()` 静默丢弃；③ 缺失 `_graph_execution_id_` 时 `GraphObservationLifecycleListener.startGraphObservation` **静默 return**（无异常、无日志），graph 观测与指标全部缺失。探针须**同时打印挂起前与续跑后该键的实际取值**，据此确认「复用」而非「新生成」（§5.4.4 第 4 步）。
 7. **P14 首次链路 config 构造与 ctx 归属可达性（P0，v3.6 新增，v3.7 扩为五条）**：普通对话（非 resume）跑一次，断言 ① `RunnableConfig` 确实抵达 `graph.stream(inputs, config)`（在 `graphStream` 内断点或日志）② `config.threadId()` 等于 `ChatController` 生成的 `ag:{tenantId}:{UUID}` ③ `metadata` 含 `rag.tenant-context-snapshot` 且 5 个业务键齐全；**④（v3.7 新增）首次链路 `TenantStreamContext` 是 `captureNow()` 产物**（本就该如此，作为与 resume 侧 `forResume` 的对照组）；**⑤（v3.7 新增）在 resume 链路上断言 `ctx.userId()` 等于审批单 `requester_user_id`、且该 `ctx` 来自 `forResume(snapshot)` 而非 `captureNow()`**（可通过 `ctx.snapshot()` 的 `sessionId`/`userId` 与请求线程 ThreadLocal 不一致来区分）。直防 R1「首次链路 config 无人构造」与 R4「resume 侧 ctx 用错工厂」。
@@ -2178,3 +2195,34 @@ v3.1 不保留待决项，仅剩 §2.4 的 6 项探针（P1/P2/P3′/P4′/P5′
 **未变更**：探针 13 项 / 实施前 12 项 / P0 10 项 / §7 三十三类 / §11 第 2~33 项共 32 项 / 32 处签名影响 / `ResumeStream` 5 字段 / §5.4.3.2 七处签名表 / §12「新增类 2 个」全部不变。**本轮仅登记收口**（F1/F2/F3/G1/G2/G3），**无代码改动、无新探针、不改任何计数**。
 
 **自测指引（3 分钟）**：① grep `四项断言` → 仅 §12 历史段命中且带 v3.9/v3.10 作用域限定；② grep `getStreamExecutor` → §9 改动表、§9 Service 行 ⑤、§5.4.3 第 6 步三处齐备；③ grep `ResumeRequest` → 至少 `:664` 结论段 / §9 DTO 行 / §9 web 行 ② 三处，且 web 行含 `@Validated` 与 `request.resumeThreadId()`；④ grep `全仓无 Executor 类型 @Bean` → 0 命中（已被 document 模块澄清措辞取代）。
+
+### v3.12 → v3.13（Task 1 探针实跑，推翻 §5.4.4 核心配方）
+
+本轮**不是评审**，而是 Task 1（go/no-go 门槛）**实跑 10 个探针**后的回写。载体是新增的 `company-rag-workflow/src/test/java/com/company/rag/workflow/engine/AgentFrameworkHooksProbeTest.java`（10 个 `@Test`，运行时 classpath AF 1.1.2.2 + GC 1.1.2.2，`Tests run: 10, Failures: 0, Errors: 0`）。**结论：§5.4.4 从 v3.5 起延续 8 版的「强制 AppendStrategy → ReplaceStrategy」被证伪，方案 C 主链路改为「保留图原生策略」。**
+
+| 级别 | 项 | 问题 | 修订 |
+|---|---|---|---|
+| 🔴 H1 | **强制 REPLACE 会让 HITL 续跑直接崩溃** | P2c 实测：REPLACE 策略下续跑抛 `ClassCastException: RemoveByHash cannot be cast to Message`，栈顶 `ReactAgent.lambda$makeModelToTools$16(ReactAgent.java:801)`。根因：`HumanInTheLoopHook.afterModel` 往 messages 追加 `RemoveByHash` 标记，靠 `AppendStrategy`/`AppenderChannel` 在合并时消费以剔除被拒的 tool_call；改 REPLACE 后标记不被消费、原样留在 list，下一轮强转 `Message` 即崩。**这是框架契约** | §5.4.4 第 3 步改为「原样复制 `graph.getKeyStrategyMap()`，不改写」；§2.3-7、§5.4.4 三处论证段、P4′ 表行、§8 第 4 步同步重写 |
+| 🔴 H2 | **「APPEND 必然翻倍」是过度推广，前提不成立** | 新增 P4‴ 实测 `checkpointMessages=2 rebuiltAfterInput=2 identical=true`：自建**空** `OverAllState` 后 `input(cp.getState())`，APPEND 基座为空 → 不翻倍。翻倍只发生在基座已含 messages 的路径（P4′ 实测 (b) `before=2, after=5`） | §5.4.4「关键结论」段收窄适用范围；新增「丢/重」三行对照表；P4′ 断言保留（`size()` 相等），但实现手段从「改策略」改为「空基座」 |
+| 🟡 H3 | **P2a 落库兜底口径需复核** | 实测 `AGENT_MODEL_FINISHED` 帧存在（`帧数=1`），但 `NodeOutputMapper.roundFinishedText(NodeOutput)` 对该帧返回 `null`（探针改用 `((StreamingOutput<?>) f).message().getText()` 得空串）。说明该帧文本为空，**不能**当整轮回答兜底 | §7 落库口径需在 Task 2 复核：`roundFinishedText` 只适用于含文本的 model 帧，工具轮帧文本为空属正常，不得据此判「无回答」 |
+| 🟡 H4 | **P2b 两 hook `getOrder()` 均为 0** | `SkillsAgentHook.getOrder()=0`、`HumanInTheLoopHook.getOrder()=0`，**平序**。执行序不能靠 order 值区分，实际由 hooks List 注册顺序与框架内部逻辑决定 | §5.4.2 hook 顺序假设需注明「依赖注册顺序，非 order 值」；Task 3 装配时 hooks List 顺序即语义 |
+| 🟢 H5 | **P5′ 通过方式需写清** | 四个钩子（`loadedCheckpoints`/`insertedCheckpoint`/`updatedCheckpoint`/`releasedCheckpoints`）在**框架调度线程**内能读到租户上下文，但**前提是钩子内显式从 `rc.metadata` 取快照并 `apply()`**——探针首版只打印 ThreadLocal 残留，实测末两次 `tenantId=null`。补 apply 后全部 `tenantId=7, schema=tenant_7` | §5.4.3.2 与 §9 saver 行须写明：**每个钩子都要独立 apply/clear**，不能只在入口 apply 一次（调度线程与请求线程不同，且钩子调用点分散） |
+| 🟢 H6 | **P7′ 复用语义已实证** | `挂起前=686fad89-…`、`续跑后=686fad89-…`、`same=true`、`injectedByRebuild=false`，确认复用首次 execution id，v3.7 修 G8 的结论正确 | 无需改动，P7′ 由「须打印验证」升级为「已实测通过」 |
+
+**关键实测输出（供后续复现对照）**：
+
+```
+[P1]  frames=5 interruptionFrame=true lastType=...InterruptionMetadata; checkpointPresent=true modelCalls=1
+[P2a] AGENT_MODEL_FINISHED 帧数=1 roundFinishedText=""
+[P2b] SkillsAgentHook.getOrder()=0 HumanInTheLoopHook.getOrder()=0
+[P2c] APPEND 策略下 REJECTED 后工具执行次数=0
+[P2c] REPLACE 策略下续跑结果=FAILED: ClassCastException: RemoveByHash cannot be cast to Message
+[P3'] checkpointPresent=true toolFeedbacks=1 resumeFlagOutcome=IllegalArgumentException: Human feedback metadata must be of type InterruptionMetadata.
+[P4'] (a)after=3 (b)before=2,after=5 (c)before=2,after=5; appendKeysDelta={messages=0}
+[P4''] 空Map续跑=ok,before=2,after=4,toolHits=0; 自建state+REPLACE续跑=FAILED: ClassCastException
+[P4'''] checkpointMessages=2 rebuiltAfterInput=2 identical=true
+[P5'] hookCalls 全部 tenantId=7, schema=tenant_7（含 apply 后）
+[P7'] 挂起前=续跑后，same=true，injectedByRebuild=false
+```
+
+**未变更**：探针 13 项 / 实施前 12 项 / P0 10 项计数不变（P4‴/P4″ 是 P4′ 的**分解子探针**，不新增条目，与「第 2 步内含 P2a~P2d 四个子项」同口径）；§7 三十三类不变；§11 32 项不变；`ResumeStream` 5 字段不变。**本轮无新增类、无新增依赖**（探针测试类不计入生产类）。方案 C 主链路（图挂起 + 框架原生 HITL + `streamFromInitialNode` 续跑）**结论不变，仅 state 重建配方简化**。

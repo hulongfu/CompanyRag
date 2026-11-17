@@ -1,7 +1,7 @@
-# Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 实施计划 v7
+# Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 实施计划 v8
 
-Spec: `docs/superpowers/specs/2026-11-11-agent-tool-approval-async-hip-design.md`（v3.12，第 11 轮评审复核收口）
-对象：本文件 v1（170 行 / 2026-11-14）经独立评审，按评审 §4 出 v2。v1 骨架已被确认有效，本次修订聚焦评审三 🔴（A1 探针定位、A2 门禁遗漏、A3 清单↔任务漏项）+ B/C 措辞；经独立复评（1 🔴 / 5 🟡 / 3 🟢）后再收敛，出 v3：修正 `GraphCoreApiProbeTest` 载体「已就位」误述（实测仅 1 个反射 `@Test`，8 组 A 组探针<sub>（v3 措辞，v5 起统一为「8 个独立 `@Test` 方法」）</sub>需在 Task 1 新增）、定稿载体、澄清 B 组 P0 处置对 spec §11:1 的偏离、补齐 Task 6 三处 `@Validated` 明细与 Task 3/5 标题同步；经独立复评（首次零 🔴，余 3 🟡 / 2 🟢）再收口，出 v4：统一 B 组 4 项 P0 首绿时点为「Task 5 完成后」、把对 spec §11:1 的偏离补全为「时间顺序 + 失败处置」两项、将探针验收改为可观测的独立 `@Test` 方法数（`Tests run: 9 / 4`）、为 A 组补 Task 8 复跑命令并在映射表登记 `AgentApprovalResumeProbeTest`；经独立复评（发现新 🔴 L1）再收口，出 v5：A 组探针所需 `HumanInTheLoopHook`/`SkillsAgentHook` 仅存于 agent-framework jar、graph-core 不含，故给 `company-rag-workflow/pom.xml` 补 AF **test** 依赖（版本由 BOM 1.1.2.2 锁定）以补齐探针载体 classpath，同时统一「8 个独立 `@Test`」口径并收紧 `:18` 载体分工表述；经独立复评（发现新 🟡 M1 与 3 项 🟢）再收口，出 v6：为 Task 1 明细补「第 0 步：按 #38 补 AF test 依赖并跑 `dependency:build-classpath` 验双 jar」、把 `:15`/`:18` 的「现补/已由…补齐」改为与「#38 所属 Task 1」一致的将来时表述、微调 `:11` 首句偏离声明措辞、将命令清单引用改为「窄验证命令清单」锚点（避免行号漂移）——即将 L1 的四项实证固化为计划内可复现自测；经独立复评（0 🔴 / 1 🟡 Q1 / 3 🟢）再收口，出 v7：按 Q1 把 Task 1 第 0 步命令改为带 `-Dmdep.outputFile=/tmp/wf-cp.txt`（-q 下无 outputFile 会输出 0 字节而不可观测）+ `tr ';' '\n' | grep` 判据「恰好 2 行命中 AF+GC」、把 `:18`「已覆盖」改为将来时的「补完后将覆盖」、校订 `:4` 修订链的锚点归属与版本对——将 L1 实证固化为**可复现且可观测**的自测。
+Spec: `docs/superpowers/specs/2026-11-11-agent-tool-approval-async-hip-design.md`（v3.13，Task 1 探针实跑后回写）
+对象：本文件 v1（170 行 / 2026-11-14）经独立评审，按评审 §4 出 v2。v1 骨架已被确认有效，本次修订聚焦评审三 🔴（A1 探针定位、A2 门禁遗漏、A3 清单↔任务漏项）+ B/C 措辞；经独立复评（1 🔴 / 5 🟡 / 3 🟢）后再收敛，出 v3：修正 `GraphCoreApiProbeTest` 载体「已就位」误述（实测仅 1 个反射 `@Test`，8 组 A 组探针<sub>（v3 措辞，v5 起统一为「8 个独立 `@Test` 方法」）</sub>需在 Task 1 新增）、定稿载体、澄清 B 组 P0 处置对 spec §11:1 的偏离、补齐 Task 6 三处 `@Validated` 明细与 Task 3/5 标题同步；经独立复评（首次零 🔴，余 3 🟡 / 2 🟢）再收口，出 v4：统一 B 组 4 项 P0 首绿时点为「Task 5 完成后」、把对 spec §11:1 的偏离补全为「时间顺序 + 失败处置」两项、将探针验收改为可观测的独立 `@Test` 方法数（`Tests run: 9 / 4`）、为 A 组补 Task 8 复跑命令并在映射表登记 `AgentApprovalResumeProbeTest`；经独立复评（发现新 🔴 L1）再收口，出 v5：A 组探针所需 `HumanInTheLoopHook`/`SkillsAgentHook` 仅存于 agent-framework jar、graph-core 不含，故给 `company-rag-workflow/pom.xml` 补 AF **test** 依赖（版本由 BOM 1.1.2.2 锁定）以补齐探针载体 classpath，同时统一「8 个独立 `@Test`」口径并收紧 `:18` 载体分工表述；经独立复评（发现新 🟡 M1 与 3 项 🟢）再收口，出 v6：为 Task 1 明细补「第 0 步：按 #38 补 AF test 依赖并跑 `dependency:build-classpath` 验双 jar」、把 `:15`/`:18` 的「现补/已由…补齐」改为与「#38 所属 Task 1」一致的将来时表述、微调 `:11` 首句偏离声明措辞、将命令清单引用改为「窄验证命令清单」锚点（避免行号漂移）——即将 L1 的四项实证固化为计划内可复现自测；经独立复评（0 🔴 / 1 🟡 Q1 / 3 🟢）再收口，出 v7：按 Q1 把 Task 1 第 0 步命令改为带 `-Dmdep.outputFile=/tmp/wf-cp.txt`（-q 下无 outputFile 会输出 0 字节而不可观测）+ `tr ';' '\n' | grep` 判据「恰好 2 行命中 AF+GC」、把 `:18`「已覆盖」改为将来时的「补完后将覆盖」、校订 `:4` 修订链的锚点归属与版本对——将 L1 实证固化为**可复现且可观测**的自测；出 v8：Task 1 实跑后回写（载体改为新建 `AgentFrameworkHooksProbeTest` 10 个 `@Test`、前置决策 ③ 撤销强制 `ReplaceStrategy`、验收改为 `Tests run: 10`），详见文末「修订记录」。
 验证策略：窄范围——只跑改动/新增的测试类与探针（`mvn -o -q -pl <module> test -Dtest=<类>`），不跑全仓套件；**手写窄命令 ≠ 门禁，不能替代 `scripts/verify.sh`**。
 
 > **实现时优先遵守 §5.4.3.1 / §5.4.3.2 / §5.4.4 中逐条写死的契约，本文档不重复展开，只把任务落地顺序与每个 task 的改动点钉清楚。凡正文读到歧义，一律以 spec 那三节的「必须」/「禁止」措辞为准。**
@@ -12,10 +12,10 @@ spec §8 的 **12 项探针在 spec 中定义为全部是实施前门槛**（go/
 
 | 组 | 探针 | 载体 | gate |
 |---|---|---|---|
-| **A 组（框架能力，实施前必须全绿）** | P1 / P2a / P2b / P2c / P3′ / P4′ / P5′ / P7′ | **定稿：以 workflow 模块 `GraphCoreApiProbeTest` 作为载体容器（当前仅 1 个 `@Test` 反射式 API 断言，见 Task 1 明细首行），Task 1 需在该文件内新增 P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′ 共 8 个独立 `@Test` 方法（每个对应一个探针）；不得只跑既有 `probe()` 就判定全绿**；**classpath**：本模块 test classpath **按 #38 补 `agent-framework`（Task 1 第 0 步验证）**，因为 P1/P2 探针需直接实例化 `HumanInTheLoopHook`/`SkillsAgentHook`，二者**仅存在于 agent-framework jar，graph-core 不含** | **任一 A 组 P0 不成立（此处仅指 A 组 6 个 P0；B 组 4 个 P0 处置见 B 组行）→ 立即停止，回退方案 A，不进入 Task 2**；P1 不成立 → 直接回退，不设代码兜底（spec `:126/:442`）。非 P0（P2b/P3′ 等回归断言）失败需登记并修复，**但**不触发回退方案 A |
+| **A 组（框架能力，实施前必须全绿）** | P1 / P2a / P2b / P2c / P3′ / P4′ / P5′ / P7′ | **定稿：新建 `AgentFrameworkHooksProbeTest` 作为载体（10 个独立 `@Test`，v8 修正；`GraphCoreApiProbeTest` 保留为 API 签名回归守卫，1 个 `@Test`）**；**classpath**：本模块 test classpath **按 #38 补 `agent-framework`（Task 1 第 0 步验证）**，因为 P1/P2 探针需直接实例化 `HumanInTheLoopHook`/`SkillsAgentHook`，二者**仅存在于 agent-framework jar，graph-core 不含** | **任一 A 组 P0 不成立（此处仅指 A 组 6 个 P0；B 组 4 个 P0 处置见 B 组行）→ 立即停止，回退方案 A，不进入 Task 2**；P1 不成立 → 直接回退，不设代码兜底（spec `:126/:442`）。非 P0（P2b/P3′ 等回归断言）失败需登记并修复，**但**不触发回退方案 A。**A 组已于 Task 1 全绿（v3.13）** |
 | **B 组（引用改造后才存在类的契约断言）** | P14 / P15 / P16 / P17 | agent 模块测试（`AgentApprovalResumeProbeTest`，引用 `ResumeCommand`/`AgentFactory.saver(...)`/`AgentTenantPostgresSaver` 钩子） | 属 §11:1 范围内 **P0**；4 项探针统一在 **Task 5 完成后**（`AgentApprovalResumeService` + `ResumeCommand` 就位）首次绿灯，失败 → 属实现缺陷，修实现后重跑，**在 Task 8 前必须全部转绿**（不得当作「可放弃的契约断言」跳过） |
 
-> **载体分工（评审 B3 / v5 L5 收紧）**：A 组纯框架能力、与业务代码无关，载体定稿在 workflow 模块 `GraphCoreApiProbeTest`，其 test classpath **按 #38 补 `agent-framework`（Task 1 第 0 步），补完后将覆盖 spec §8 要求的 AF+GC 双 jar**，不再需要 bootstrap 载体。**不得放 agent 模块测试**——理由不是 classpath（agent 模块实际含完整 AF+GC），而是为避免 A 组探针与业务类耦合、且 agent 模块测试主要留给 B 组，防止两个探针组互相牵制（与 A1「红是预期」连锁）。B 组才放 agent 模块。（test classpath 与 spec §8「bootstrap 运行时 classpath」在探针所需类上**等价**——二者均含 AF+GC 1.1.2.2，探针本就是测试代码，无需逐字对齐 bootstrap 载体。）
+> **载体分工（评审 B3 / v5 L5 收紧 / v8 修正）**：A 组纯框架能力、与业务代码无关，载体定稿为 workflow 模块**新建的 `AgentFrameworkHooksProbeTest`**（`GraphCoreApiProbeTest` 保留为 API 签名回归守卫），其 test classpath **按 #38 补 `agent-framework`（Task 1 第 0 步），补完后将覆盖 spec §8 要求的 AF+GC 双 jar**，不再需要 bootstrap 载体。**不得放 agent 模块测试**——理由不是 classpath（agent 模块实际含完整 AF+GC），而是为避免 A 组探针与业务类耦合、且 agent 模块测试主要留给 B 组，防止两个探针组互相牵制（与 A1「红是预期」连锁）。B 组才放 agent 模块。（test classpath 与 spec §8「bootstrap 运行时 classpath」在探针所需类上**等价**——二者均含 AF+GC 1.1.2.2，探针本就是测试代码，无需逐字对齐 bootstrap 载体。）
 
 **Task 1 gate（显式写死，全文唯一回退判据）**：A 组全绿是进入 Task 2 的唯一条件；出现任一 **A 组 P0** 红即终止计划、回退方案 A，不强行推进到 Task 8（B 组 4 个 P0 因依赖改造后类，失败语义见 B 组行）。
 
@@ -78,7 +78,7 @@ spec §8 的 **12 项探针在 spec 中定义为全部是实施前门槛**（go/
 
 1. **续跑由新 SSE 请求发起**（D1(b)），不做 MCP 工具审批跨请求轮询的心跳线程优化。
 2. **`saver` 从 `graph.compileConfig.checkpointSaver()` 就近取**（方案 (a)），不注入字段。
-3. **state 重建走 `streamFromInitialNode`，所有 `AppendStrategy` 键强制改 `ReplaceStrategy`**（§5.4.4），且只在 `graphStream` 内发生一次（P15）。
+3. **state 重建走 `streamFromInitialNode` + 自建空基座 `OverAllState` + 保留图原生策略（含 `AppendStrategy`）**（§5.4.4，**v3.13 修正**：不再强制改 `ReplaceStrategy`——P2c 实测会让 HITL 的 `RemoveByHash` 标记无法被消费，`ReactAgent.java:801` 抛 `ClassCastException`；P4‴ 实测空基座下 APPEND 不翻倍，`2 → 2, identical=true`），且只在 `graphStream` 内发生一次（P15）。
 4. **落库元数据全部走 `ResumeStream`**，Controller 不查 DB、不信任请求体；`ResumeInputs` 只承载 `resumeUpdates`，**删 `queryText`**。
 5. **熔断门控方案 A**：用同一个 `circuitBreakerRegistry.circuitBreaker("rag-agent")`，**建流成功即刻 `onSuccess`、建流异常即刻 `onError`，都不等流终止**；禁止 `.doFinally`/`.doOnTerminate`/`.doOnComplete` 回写（v3.11 D1 / v3.12 G3）。
 6. **线程池共用**：resume 与首次链路共用 `RagAgentService` 的同一个 `streamExecutor` 池，禁止在 `AgentApprovalResumeService` 内 `new` 池或另读 `@Value`。
@@ -91,11 +91,13 @@ spec §8 的 **12 项探针在 spec 中定义为全部是实施前门槛**（go/
 - `mvn -o -q -pl <受影响 4 模块:tenant,agent,rag,web> test-compile` → 绿态基线（**口径同 spec §11:2**；workflow 删除 + bootstrap `SchemaMigrationConfig` 为实际改动模块，其编译由 Task 8 门禁 `changed_modules()` 自动覆盖——见下方命令清单注）。
 
 ### Task 1 — **go/no-go 门槛：A 组探针（实施前，不改业务代码）**
-载体：**定稿复用 workflow 模块 `GraphCoreApiProbeTest` 作为容器（本 Task 新增 8 个独立 `@Test` 方法，每个对应一个探针，与 Task 8 验收 `Tests run: 9` 对应）**；**不再需要新建 bootstrap 测试**。执行步骤：
+载体：**定稿为新建独立类 `company-rag-workflow/src/test/java/com/company/rag/workflow/engine/AgentFrameworkHooksProbeTest.java`（本 Task 新增 10 个独立 `@Test` 方法，与 Task 8 验收 `Tests run: 10` 对应）**；**不再需要新建 bootstrap 测试**。**v8 修正**：v3~v7 原定「复用 `GraphCoreApiProbeTest` 作容器」，实际实施时改为新建独立类——原类只 1 个反射式 `@Test`、职责是「框架 API 签名未漂移」的回归守卫，混入 10 个业务语义探针会让该守卫的失败原因不可辨。两个类**都保留**：`GraphCoreApiProbeTest`（1 个 `@Test`）继续守 API 签名，`AgentFrameworkHooksProbeTest`（10 个 `@Test`）承载 A 组探针。执行步骤：
 - **第 0 步（前置，属 #38）**：按 #38 给 `company-rag-workflow/pom.xml` 补 `spring-ai-alibaba-agent-framework` test 依赖，并跑 `mvn -o -q -pl company-rag-workflow dependency:build-classpath -Dmdep.outputFile=/tmp/wf-cp.txt -Dmdep.includeScope=test && tr ';' '\n' < /tmp/wf-cp.txt | grep -E 'agent-framework|graph-core'` 确认导出 classpath **恰好 2 行命中**：`agent-framework` 与 `graph-core` **双 jar（各 1.1.2.2）**。判据：缺任一行即「依赖未就位」，先修 pom 再往下，避免假红灯。（注：本机 classpath 分隔符为 `;`，Windows；若分隔符为 `:` 则相应改用 `tr ':' '\n'`。第 0 步在清单 `窄验证命令清单` 首行亦有登记，仅需一次。）
-- 第 1 步：在该文件内新增 **8 个独立 `@Test` 方法**（每个对应 P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′ 一个探针），直接引用仅存于 AF 的 `HumanInTheLoopHook`/`SkillsAgentHook` 与 GC 类；不得只跑既有 `probe()` 就判定全绿。
+- 第 1 步：在**新建的 `AgentFrameworkHooksProbeTest`** 内新增 **10 个独立 `@Test` 方法**（P1/P2a/P2b/P2c/P3′/P4′/P4″/P4‴/P5′/P7′，其中 P4″/P4‴ 是 P4′ 的分解子探针），直接引用仅存于 AF 的 `HumanInTheLoopHook`/`SkillsAgentHook` 与 GC 类；不得只跑既有 `probe()` 就判定全绿。
 - **不引用任何新增业务类**。先写断言再跑：
-- P1 挂起帧可见性（`InterruptionMetadata` 元素产出 + `is_released` 变化）；P2a 时序 / P2b hook 顺序 / P2c REJECTED 是否真不执行（**分别判定**）；P3′ 恢复触发回归（三条断言）；P4′ 输入注入路径（`streamFromInitialNode` 主验 + 两种反向回归，断言 `messages` 不丢且 `size()` 完全相等 + 枚举所有 `AppendStrategy` 键不翻倍）；P5′ saver 上下文（4 个 protected 钩子内打印 schema/tenantId）；P7′ `streamFromInitialNode` 隐式契约（`_graph_execution_id_` 复用而非新生成，打印挂起前/后取值）。
+- P1 挂起帧可见性（`InterruptionMetadata` 元素产出 + `is_released` 变化）；P2a 时序 / P2b hook 顺序 / P2c REJECTED 是否真不执行（**分别判定**）；P3′ 恢复触发回归（三条断言）；P4′ 输入注入路径（`streamFromInitialNode` 传**空基座 state 且保留图原生策略**为主验 + 两种反向回归，断言 `messages` 不丢且 `size()` 完全相等 + 枚举所有 `AppendStrategy` 键不翻倍；**v3.13 追加 P4‴ 子探针**直接比对 `rebuildState` 前后 `messages` 条数与内容，证明空基座 APPEND 不翻倍）；P5′ saver 上下文（4 个 protected 钩子内**从 `rc.metadata` 取快照 `apply()` 后**打印 schema/tenantId，不能只打印 ThreadLocal 残留）；P7′ `streamFromInitialNode` 隐式契约（`_graph_execution_id_` 复用而非新生成，打印挂起前/后取值）。
+
+> **Task 1 已完成（v3.13 实跑）**：载体为新建 `AgentFrameworkHooksProbeTest`（10 个 `@Test`，含 P4″/P4‴ 两支分解探针），`Tests run: 10, Failures: 0, Errors: 0`。**A 组 P0 全部成立，方案 C 放行**。两处结论回写到 spec §5.4.4 与 §12 v3.13 段：① 强制 `ReplaceStrategy` 被证伪并撤销；② `roundFinishedText` 对工具轮帧返回空串，落库兜底口径须在 Task 2 复核。
 
 判定：**任一 A 组 P0 不成立 → 立即停止，回退方案 A，不设代码兜底，不进入 Task 2**（此处 P0 仅指 A 组 6 个 P0；B 组 4 个 P0 的处置见 B 组行）。P2 内部三项分判定位。全绿才放行。
 
@@ -146,14 +148,16 @@ spec §8 的 **12 项探针在 spec 中定义为全部是实施前门槛**（go/
 
 ### Task 8 — 收尾：完整链路回归 + 核对 + **门禁**
 - 逐个窄跑全部新增/改动测试类：`AgentApprovalResumeProbeTest`（B 组）/ `ToolApprovalServiceTest` / `ToolApprovalStatusTest` / `AgentApprovalToolRegistryTest` / `AgentToolRegistryTest` / `ToolAuditTest` / `NodeOutputMapperTest`（新增用例，§7-17 脱敏守卫）/ `StreamingAgentExecutorStreamTest` / `RagAgentServiceStreamTest` / `ChatControllerStreamTest` / `ToolApprovalDdlConsistencyTest` / `TenantServiceImplSchemaTest` / `ToolApprovalControllerTest` / `ChatControllerTest`。
-- **§8 十二项探针（A 组 8 + B 组 4）全部绿灯 = spec §11:1 验收（按 `:11` 两项偏离执行）**：A 组在 Task 1 已全绿（记录于 **Task 1 结束后的绿态报告**，形式为 `GraphCoreApiProbeTest` **新增 8 个独立 `@Test` 方法（每个对应一个探针）+ 原 `probe()` → surefire `Tests run: 9`、全部通过**）；Task 8 复跑同一载体确认（直接复用下方「窄验证命令清单」的 A 组 `mvn -o -q -pl company-rag-workflow test -Dtest=GraphCoreApiProbeTest` 命令，**`@Test` 方法数须为 8（+ 原 `probe()` = 9）**），**若 Task 1 后该载体被改动则必须复跑**（「回归复核」= 执行上述命令并核对 `Tests run: 9`、`Failures/Errors: 0`）。B 组 P14/P15/P16/P17 共 4 个探针**同属 `AgentApprovalResumeProbeTest` 一个新增类**（映射表已登记），Task 5 完成后首绿、Task 8 以 `mvn -o -q -pl company-rag-agent test -Dtest=AgentApprovalResumeProbeTest` 复跑，形式为 **4 个独立 `@Test` 方法 → surefire `Tests run: 4`、全部通过**。任一 P0 此时为红即判定违反 §11:1。
+- **§8 十二项探针（A 组 8 + B 组 4）全部绿灯 = spec §11:1 验收（按 `:11` 两项偏离执行）**：A 组在 Task 1 已全绿（记录于 **Task 1 结束后的绿态报告**，形式为 `AgentFrameworkHooksProbeTest` **10 个独立 `@Test` 方法 → surefire `Tests run: 10`、全部通过**；`GraphCoreApiProbeTest` 另跑 `Tests run: 1`）；Task 8 复跑同一载体确认（直接复用下方「窄验证命令清单」的 A 组 `mvn -o -q -pl company-rag-workflow test -Dtest=AgentFrameworkHooksProbeTest` 命令，**`@Test` 方法数须为 10**），**若 Task 1 后该载体被改动则必须复跑**（「回归复核」= 执行上述命令并核对 `Tests run: 10`、`Failures/Errors: 0`）。B 组 P14/P15/P16/P17 共 4 个探针**同属 `AgentApprovalResumeProbeTest` 一个新增类**（映射表已登记），Task 5 完成后首绿、Task 8 以 `mvn -o -q -pl company-rag-agent test -Dtest=AgentApprovalResumeProbeTest` 复跑，形式为 **4 个独立 `@Test` 方法 → surefire `Tests run: 4`、全部通过**。任一 P0 此时为红即判定违反 §11:1。
 - §7 三十三类逐一对照（第 1 项为 A 组探针组、不重复计入，即第 2~33 项共 32 项）。
 - **门禁（评审 A2，硬性验收，spec §11:6）**：`bash scripts/verify.sh` → **exit=0**。`VERIFY_BASE` 由 `.githooks/pre-push:26-28` 从 stdin `<remote_oid>` 注入；手工执行时回退 `@{upstream}`（`scripts/verify.sh:48`），**不能表述为「当前 tip」**。手写窄命令只能作日常开发循环，**不能替代门禁**（`verify.sh` 内含 `check-module-deps.sh` 依赖方向检查与 `.env` 部署预检，手写 `-Dtest=` 绕过）。workflow 与 bootstrap 模块（映射表 #28/#30 实际改动）的编译/回归由门禁 `changed_modules()`（`verify.sh:46-67`）从工作区自动推导覆盖。
 
 ## 窄验证命令清单
 
 ```bash
-# A 组探针（实施前 go/no-go）
+# A 组探针（实施前 go/no-go；载体为新增类 AgentFrameworkHooksProbeTest，10 个 @Test）
+mvn -o -q -pl company-rag-workflow test -Dtest=AgentFrameworkHooksProbeTest
+# API 签名回归守卫（1 个 @Test，与 A 组载体分离）
 mvn -o -q -pl company-rag-workflow test -Dtest=GraphCoreApiProbeTest
 # B 组探针（§11:1 范围内 P0，依赖改造后才存在的类 → 以 `AgentApprovalResumeProbeTest` 作载体，随 Task 5 完成后转绿，Task 8 复跑；该载体为新增类）
 mvn -o -q -pl company-rag-agent test -Dtest=AgentApprovalResumeProbeTest
@@ -181,8 +185,24 @@ bash scripts/verify.sh
 4. **续跑占用 Agent 线程（有效并发 4）**：`await` 保留 SYNC、resume 走新 SSE，但灰度开启且池被长流占满时触发 `RejectedExecutionException` 降级（出口 B，HTTP 200）。
 5. **`ctx` 用错工厂是静默错**：resume 侧若误用 `TenantStreamContext.captureNow()`（**类名是 `TenantStreamContext`，不是 `TenantContext`；spec v3.8 修 Y2 专门区分三义**），`userId` 会变成审批人，违反 §7-31 —— P14⑤ 是唯一防线。
 6. **熔断许可归还时机**：建流成功即刻 `onSuccess`、建流异常即刻 `onError`，**不得**挂 `.doFinally`/`.doOnTerminate`/`.doOnComplete`（否则 HALF_OPEN 探测名额被长流占满，熔断永不闭环；v3.11 D1 / v3.12 G3）。
-7. **`messages` 翻倍是数据正确性隐患**：resume 走 `streamFromInitialNode` + 强制 `ReplaceStrategy`；`_graph_execution_id_` 复用首次值（P7′ 双向断言）。
+7. **`messages` 翻倍是数据正确性隐患**：resume 走 `streamFromInitialNode` + **自建空基座 state**（不加任何 `AppendStrategy` 改写，v3.13 修正）；`_graph_execution_id_` 复用首次值（P7′ 双向断言）。
 8. **新增 Redisson 依赖**：`company-rag-agent/pom.xml` 新增，需确认版本与既有模块一致，避免传递冲突。
 9. **（评审 B4）`rebuild` 归属**：只在 `graphStream` 内调用一次，Service 侧禁止复制，否则出现「两处构造 state」（R3）与绕过 `runStream` SSE/超时/DONE 产出。
 
 > **计数硬约束（仅保留实测正确的，评审 B1 已删「新增类 2 个」）**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 第 2~33 项共 32 项 / 32 处签名影响 / `ResumeStream` 5 字段 / §5.4.3.2 七处签名表。**一律不动**。「新增类 2 个」是 §12 v3.11↔v3.10 **修订增量**（`ResumeCommand` + `ResumeRequest`），**非全局新增类总数**，不构成实施硬约束——§9 改动清单的实际新增类远多于 2 个（见映射表 #7~#12/#19/#24/#27 等）。
+
+## 修订记录
+
+### v7 → v8（Task 1 实跑后回写，非评审）
+
+Task 1 已执行完毕：新建 `AgentFrameworkHooksProbeTest`（10 个 `@Test`），`Tests run: 10, Failures: 0, Errors: 0`；`GraphCoreApiProbeTest` 另跑 `Tests run: 1, Failures: 0`。**A 组 8 个探针的 P0 全部成立，方案 C 放行。** 三处与计划原文不符，已同步：
+
+| 项 | 计划原文 | 实际 | 修订 |
+|---|---|---|---|
+| 载体 | 复用 `GraphCoreApiProbeTest` 作容器，新增 8 个 `@Test`，验收 `Tests run: 9` | 新建独立类 `AgentFrameworkHooksProbeTest`，10 个 `@Test`；`GraphCoreApiProbeTest` 保留原 1 个 | `:15`/`:18`/Task 1 载体段/`:151` 验收段/命令清单全部改为新类 + `Tests run: 10`；并写明「两个类都保留、职责分离」的理由 |
+| 探针数 | 8 个（P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′） | 10 个（追加 P4″/P4‴ 两个 P4′ 分解子探针） | Task 1 第 1 步与验收段改为 10；**不新增探针条目**，与「第 2 步内含 P2a~P2d」同口径，13/12/10 计数不变 |
+| 前置决策 ③ | 所有 `AppendStrategy` 强制改 `ReplaceStrategy` | 该配方被 P2c/P4″ 证伪（`RemoveByHash` CCE），P4‴ 证明空基座 APPEND 不翻倍 | 改为「`streamFromInitialNode` + 自建空基座 + 保留图原生策略」；风险点 7 同步 |
+
+**A 组实测输出**（复现对照，详见 spec §12 v3.13）：P1 `frames=5` 含 `InterruptionMetadata` 末帧；P2a `AGENT_MODEL_FINISHED 帧数=1` 但 `roundFinishedText=""`（**Task 2 落库口径须复核**）；P2b 两 hook `getOrder()` 均 0（**顺序靠注册顺序，非 order 值**，Task 3 装配时注意）；P2c APPEND 下 REJECTED `toolHits=0`；P3′ 三断言全过；P4′ (a)after=3 (b)after=5 (c)after=5、`appendKeysDelta={messages=0}`；P4‴ `2 → 2, identical=true`；P5′ 四钩子 apply 后全部 `tenantId=7, schema=tenant_7`（**每个钩子须独立 apply/clear**）；P7′ `same=true`、`injectedByRebuild=false`。
+
+**未变更**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 32 项 / 32 处签名影响 / `ResumeStream` 5 字段 / §5.4.3.2 七处签名表 / B 组 4 个 P0 首绿时点（Task 5 完成后）。**本轮无生产代码改动、无新增依赖**。
