@@ -2,8 +2,10 @@ package com.company.rag.agent.stream;
 
 import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
 import com.alibaba.cloud.ai.graph.streaming.OutputType;
 import com.alibaba.cloud.ai.graph.streaming.StreamingOutput;
+import com.company.rag.common.security.SensitiveDataRedactor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
@@ -32,6 +34,13 @@ public class NodeOutputMapper {
      * 翻译单个流式帧。返回列表而非单值，因单帧将来可能展开成多个事件。
      */
     public List<AgentStreamEvent> map(NodeOutput output) {
+        // 挂起帧必须先于 StreamingOutput 判定：InterruptionMetadata 不是 StreamingOutput，
+        // 落到下面的分支会被静默丢弃，挂起信号就断了
+        if (output instanceof InterruptionMetadata im) {
+            // 唯一识别 + 唯一脱敏出口：frames 随事件带出，下游 doOnNext 无需再接触 NodeOutput。
+            // threadId 留 null：本类不持有运行上下文，由执行器落单后重建补全
+            return List.of(AgentStreamEvent.approvalRequired(List.of(), extractApproval(im), null));
+        }
         // 裸 NodeOutput 是 GRAPH_NODE_* 生命周期帧，无文本内容
         if (!(output instanceof StreamingOutput<?> so)) {
             return List.of();
@@ -61,6 +70,26 @@ public class NodeOutputMapper {
                 yield List.of();
             }
         };
+    }
+
+    /**
+     * 识别挂起帧并脱敏，返回整批待审批工具。
+     *
+     * <p>本方法是全链路<b>唯一</b>的识别与脱敏出口：{@code ToolFeedback.getArguments()} 是 LLM
+     * 产出的原始明文（可能含密钥），必须在这里一次性脱敏，下游只消费 {@link ApprovalFrame}。
+     *
+     * @return 空列表表示非挂起帧；非空表示本轮挂起，元素参数已脱敏
+     */
+    public List<ApprovalFrame> extractApproval(NodeOutput output) {
+        if (!(output instanceof InterruptionMetadata im)) {
+            return List.of();
+        }
+        List<ApprovalFrame> frames = new ArrayList<>();
+        for (InterruptionMetadata.ToolFeedback tf : im.toolFeedbacks()) {
+            frames.add(new ApprovalFrame(tf.getId(), tf.getName(),
+                    SensitiveDataRedactor.redact(tf.getArguments())));
+        }
+        return frames;
     }
 
     /**

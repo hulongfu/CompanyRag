@@ -97,7 +97,7 @@ class ChatControllerStreamTest {
 
     @SuppressWarnings("unchecked")
     private Flux<AgentStreamEvent> streamOf(AgentStreamEvent... events) {
-        when(ragAgentService.processWithHistoryStream(any(), anyString(), any()))
+        when(ragAgentService.processWithHistoryStream(any(), anyString(), anyString(), any()))
                 .thenReturn(Flux.just(events));
         return (Flux<AgentStreamEvent>) controller.chatStream(request(), 1L);
     }
@@ -109,7 +109,7 @@ class ChatControllerStreamTest {
         Object outcome = controller.chatStream(request(), 1L);
 
         assertThat(failBody(outcome).getCode()).isEqualTo(503);
-        verify(ragAgentService, never()).processWithHistoryStream(any(), anyString(), any());
+        verify(ragAgentService, never()).processWithHistoryStream(any(), anyString(), anyString(), any());
         // 开关关闭时不得读取历史，避免无谓的 Redis/DB 访问
         verify(ragChatMemory, never()).get(anyString());
     }
@@ -119,7 +119,7 @@ class ChatControllerStreamTest {
         assertThatThrownBy(() -> controller.chatStream(request(), null))
                 .isInstanceOf(IllegalArgumentException.class);
 
-        verify(ragAgentService, never()).processWithHistoryStream(any(), anyString(), any());
+        verify(ragAgentService, never()).processWithHistoryStream(any(), anyString(), anyString(), any());
     }
 
     @Test
@@ -131,7 +131,7 @@ class ChatControllerStreamTest {
         assertThatThrownBy(() -> controller.chatStream(request(), 1L))
                 .isInstanceOf(IllegalStateException.class);
 
-        verify(ragAgentService, never()).processWithHistoryStream(any(), anyString(), any());
+        verify(ragAgentService, never()).processWithHistoryStream(any(), anyString(), anyString(), any());
     }
 
     @Test
@@ -142,7 +142,7 @@ class ChatControllerStreamTest {
         when(cb.getCircuitBreakerConfig()).thenReturn(CircuitBreakerConfig.ofDefaults());
         when(cb.getName()).thenReturn("rag-agent");
         CallNotPermittedException open = CallNotPermittedException.createCallNotPermittedException(cb);
-        when(ragAgentService.processWithHistoryStream(any(), anyString(), any())).thenThrow(open);
+        when(ragAgentService.processWithHistoryStream(any(), anyString(), anyString(), any())).thenThrow(open);
 
         Object outcome = controller.chatStream(request(), 1L);
 
@@ -151,7 +151,7 @@ class ChatControllerStreamTest {
 
     @Test
     void saturatedExecutor_returnsFail503() {
-        when(ragAgentService.processWithHistoryStream(any(), anyString(), any()))
+        when(ragAgentService.processWithHistoryStream(any(), anyString(), anyString(), any()))
                 .thenThrow(new RejectedExecutionException("pool saturated"));
 
         Object outcome = controller.chatStream(request(), 1L);
@@ -161,13 +161,13 @@ class ChatControllerStreamTest {
 
     @Test
     void historyLoaded_whenSessionAndTenantPresent() {
-        when(ragAgentService.processWithHistoryStream(any(), anyString(), any()))
+        when(ragAgentService.processWithHistoryStream(any(), anyString(), anyString(), any()))
                 .thenReturn(Flux.empty());
 
         controller.chatStream(request(), 1L);
 
         verify(ragChatMemory).get("s-1");
-        verify(ragAgentService).processWithHistoryStream(any(), eq("RAG 是什么"), any());
+        verify(ragAgentService).processWithHistoryStream(any(), eq("RAG 是什么"), anyString(), any());
     }
 
     @Test
@@ -244,9 +244,9 @@ class ChatControllerStreamTest {
     @Test
     void cancel_setsFlagSharedWithService() {
         AtomicReference<AtomicBoolean> shared = new AtomicReference<>();
-        when(ragAgentService.processWithHistoryStream(any(), anyString(), any()))
+        when(ragAgentService.processWithHistoryStream(any(), anyString(), anyString(), any()))
                 .thenAnswer(invocation -> {
-                    AtomicBoolean flag = invocation.getArgument(2);
+                    AtomicBoolean flag = invocation.getArgument(3);
                     shared.set(flag);
                     return Flux.<AgentStreamEvent>never().doOnCancel(() -> flag.set(true));
                 });
@@ -275,7 +275,7 @@ class ChatControllerStreamTest {
 
     @Test
     void requestThreadContextClearedBeforeReturningFlux() {
-        when(ragAgentService.processWithHistoryStream(any(), anyString(), any()))
+        when(ragAgentService.processWithHistoryStream(any(), anyString(), anyString(), any()))
                 .thenReturn(Flux.just(AgentStreamEvent.done(result(false))));
 
         Object outcome = controller.chatStream(request(), 1L);
@@ -318,7 +318,7 @@ class ChatControllerStreamTest {
         controller.chat(blockingRequest, 3L);
 
         // --- 流式链路 ---
-        when(ragAgentService.processWithHistoryStream(any(), anyString(), any()))
+        when(ragAgentService.processWithHistoryStream(any(), anyString(), anyString(), any()))
                 .thenReturn(Flux.just(AgentStreamEvent.done(same)));
         StepVerifier.create((Flux<AgentStreamEvent>) controller.chatStream(streamingRequest, 3L))
                 .expectNextCount(1).verifyComplete();

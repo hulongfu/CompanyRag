@@ -52,6 +52,8 @@ class StreamingAgentExecutorStreamTest {
     private static final String TOOL_NODE = RunnableConfig.AGENT_TOOL_NAME + "searchKnowledgeBase";
     private static final String AGENT = "react";
     private static final String SESSION_ID = "session-1";
+    /** graph 业务键与 sessionId 解耦：sessionId 只作业务字段，不再作 checkpoint 键。 */
+    private static final String THREAD_ID = "ag:7:11111111-1111-1111-1111-111111111111";
 
     private ReactAgent reactAgent;
     private TenantReactAgentProvider tenantReactAgentProvider;
@@ -112,8 +114,8 @@ class StreamingAgentExecutorStreamTest {
     }
 
     private List<AgentStreamEvent> collect(TenantStreamContext ctx, AtomicBoolean cancelled) {
-        return executor.executeStream(List.of(new UserMessage("hi")), SESSION_ID, cancelled, ctx,
-                directExecutor, 60, 5).collectList().block();
+        return executor.executeStream(List.of(new UserMessage("hi")), SESSION_ID, THREAD_ID, null, null,
+                cancelled, ctx, directExecutor, 60, 5).collectList().block();
     }
 
     private TenantStreamContext contextOf(String schema) {
@@ -245,8 +247,8 @@ class StreamingAgentExecutorStreamTest {
         givenGraphStream(Flux.<NodeOutput>just(modelChunk("半")).concatWith(Flux.never()));
 
         List<AgentStreamEvent> events = executor.executeStream(
-                        List.of(new UserMessage("hi")), SESSION_ID, new AtomicBoolean(false),
-                        contextOf("tenant_a"), directExecutor, 1, 5)
+                        List.of(new UserMessage("hi")), SESSION_ID, THREAD_ID, null, null,
+                        new AtomicBoolean(false), contextOf("tenant_a"), directExecutor, 1, 5)
                 .collectList().block();
 
         assertThat(events).isNotNull();
@@ -271,8 +273,8 @@ class StreamingAgentExecutorStreamTest {
         }));
 
         List<AgentStreamEvent> events = executor.executeStream(
-                        List.of(new UserMessage("hi")), SESSION_ID, new AtomicBoolean(false),
-                        ctx, directExecutor, 60, 5)
+                        List.of(new UserMessage("hi")), SESSION_ID, THREAD_ID, null, null,
+                        new AtomicBoolean(false), ctx, directExecutor, 60, 5)
                 .collectList().block();
 
         assertThat(events).isNotNull();
@@ -304,8 +306,8 @@ class StreamingAgentExecutorStreamTest {
             throw new RejectedExecutionException("pool saturated");
         };
 
-        assertThatThrownBy(() -> executor.executeStream(List.of(new UserMessage("hi")), SESSION_ID,
-                new AtomicBoolean(false), contextOf("tenant_a"), rejectingExecutor, 60, 5))
+        assertThatThrownBy(() -> executor.executeStream(List.of(new UserMessage("hi")), SESSION_ID, THREAD_ID,
+                null, null, new AtomicBoolean(false), contextOf("tenant_a"), rejectingExecutor, 60, 5))
                 .isInstanceOf(RejectedExecutionException.class);
         // 建流阶段失败不属于流内失败，不应产生 ERROR 计数
         assertThat(meterRegistry.find("rag.agent.stream.error").counter()).isNull();
@@ -323,7 +325,7 @@ class StreamingAgentExecutorStreamTest {
         verify(compiledGraph).stream(inputs.capture(), config.capture());
         assertThat(inputs.getValue().get("messages")).isEqualTo(messages);
         assertThat(inputs.getValue().get(OverAllState.DEFAULT_INPUT_KEY)).isEqualTo("公司报销政策");
-        assertThat(config.getValue().threadId()).contains(SESSION_ID);
+        assertThat(config.getValue().threadId()).contains(THREAD_ID);
         // 工具节点跑在 graph 框架线程上，租户快照必须经 metadata 传给 ToolCallback，
         // 否则工具内检索报「未设置租户上下文」、审计缺 tenant_id
         assertThat(config.getValue().metadata(TenantContextSnapshot.METADATA_KEY).orElse(null))
@@ -332,7 +334,7 @@ class StreamingAgentExecutorStreamTest {
 
     private List<AgentStreamEvent> collect(TenantStreamContext ctx, AtomicBoolean cancelled,
                                            List<Message> messages) {
-        return executor.executeStream(messages, SESSION_ID, cancelled, ctx,
-                directExecutor, 60, 5).collectList().block();
+        return executor.executeStream(messages, SESSION_ID, THREAD_ID, null, null,
+                cancelled, ctx, directExecutor, 60, 5).collectList().block();
     }
 }

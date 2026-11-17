@@ -313,10 +313,13 @@ public class ChatController {
             }
 
             AtomicBoolean cancelled = new AtomicBoolean(false);
+            // 本轮 graph 业务键：一轮一值，不内嵌 sessionId（白名单 ^ag:\d{1,19}:{UUID}$，长度 ≤64）
+            String threadId = "ag:" + verifiedTenantId + ":" + java.util.UUID.randomUUID();
             Flux<AgentStreamEvent> flux;
             try {
                 // 建流：此刻尚未返回 Flux，Spring 未开始写 SSE 头，异常可正常转统一响应体
-                flux = ragAgentService.processWithHistoryStream(historyMessages, request.getQuery(), cancelled);
+                flux = ragAgentService.processWithHistoryStream(historyMessages, request.getQuery(),
+                        threadId, cancelled);
             } catch (RejectedExecutionException | CallNotPermittedException e) {
                 // 线程池满或熔断打开：降级为 503，不抛到全局异常处理器（I5）
                 log.warn("流式建流被拒绝，降级为繁忙响应：sessionId={}, cause={}",

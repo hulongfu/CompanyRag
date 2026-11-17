@@ -1,5 +1,6 @@
 package com.company.rag.agent.executor;
 
+import com.company.rag.agent.checkpoint.ResumeInputs;
 import com.company.rag.agent.service.AgentResult;
 import com.company.rag.agent.stream.AgentStreamEvent;
 import com.company.rag.agent.stream.AgentStreamEventType;
@@ -14,6 +15,8 @@ import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
+import com.alibaba.cloud.ai.graph.checkpoint.BaseCheckpointSaver;
+import com.alibaba.cloud.ai.graph.checkpoint.Checkpoint;
 import com.alibaba.cloud.ai.graph.exception.GraphRunnerException;
 import io.micrometer.context.ContextSnapshot;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -124,26 +127,37 @@ public class StreamingAgentExecutor {
      * 线程栈内从头跑到尾，才能可靠地取到工具上下文并清理上下文。用 {@code doFinally}
      * 组装 DONE 事件则会被 Reactor 丢弃（上游已发出 onComplete）。
      *
-     * @param messages           完整消息列表（历史 + 当前用户消息）
-     * @param sessionId          会话 ID，作为 graph 的 threadId
+     * @param messages           完整消息列表（历史 + 当前用户消息）；resume 链路不使用，state 由 checkpoint 重建
+     * @param sessionId          会话 ID，仅作业务字段（落库与审批单），<b>不再作 checkpoint 业务键</b>
+     * @param threadId           本轮 graph 业务键（{@code ag:{tenantId}:{UUID}}），首次链路在入口生成
+     * @param baseConfig         外部构造的运行配置；首次链路传 {@code null}，由此处兜底构造
+     * @param resumeInputs       resume 链路的 state 重建载体；首次链路传 {@code null}
      * @param cancelled          客户端断开标志，由下游取消时置位
      * @param ctx                请求线程捕获的租户 / 观测上下文快照
      * @param streamExecutor     流式专用线程池（与阻塞超时池分离）
      * @param idleTimeoutSeconds 相邻事件最大间隔，治「模型 hang 住但连接不断」
      * @param overallTimeoutMinutes 整条流的时间上限
-     * @return SSE 事件流，末事件为 DONE（成功）或 ERROR（失败），二者互斥
+     * @return SSE 事件流，末事件为 DONE（成功）/ SUSPENDED（挂起待审批）/ ERROR（失败）
      */
     public Flux<AgentStreamEvent> executeStream(List<Message> messages,
                                                 String sessionId,
+                                                String threadId,
+                                                RunnableConfig baseConfig,
+                                                ResumeInputs resumeInputs,
                                                 AtomicBoolean cancelled,
                                                 TenantStreamContext ctx,
                                                 Executor streamExecutor,
                                                 long idleTimeoutSeconds,
                                                 long overallTimeoutMinutes) {
+        // 首次链路（baseConfig == null）在此兜底构造：configWithTenantSnapshot 是 private，
+        // Controller/Service 都无法调用；resume 链路的 config 已带 addHumanFeedback 与 DB 重建快照。
+        // 必须在提交池任务之前构造：captureNow() 依赖请求线程的租户上下文。
+        RunnableConfig effectiveConfig = baseConfig != null ? baseConfig : configWithTenantSnapshot(threadId);
+
         Sinks.Many<AgentStreamEvent> sink = Sinks.many().unicast().onBackpressureBuffer();
         // 先提交再返回：池满时此处当场抛 RejectedExecutionException，调用方仍可返回业务错误
-        streamExecutor.execute(() -> runStream(sink, messages, sessionId, cancelled, ctx,
-                idleTimeoutSeconds, overallTimeoutMinutes));
+        streamExecutor.execute(() -> runStream(sink, messages, sessionId, threadId, effectiveConfig,
+                resumeInputs, cancelled, ctx, idleTimeoutSeconds, overallTimeoutMinutes));
         return sink.asFlux();
     }
 
@@ -156,6 +170,9 @@ public class StreamingAgentExecutor {
     private void runStream(Sinks.Many<AgentStreamEvent> sink,
                            List<Message> messages,
                            String sessionId,
+                           String threadId,
+                           RunnableConfig config,
+                           ResumeInputs resumeInputs,
                            AtomicBoolean cancelled,
                            TenantStreamContext ctx,
                            long idleTimeoutSeconds,
@@ -171,7 +188,7 @@ public class StreamingAgentExecutor {
             // 避免用单值 Map 时后一个 START 覆盖前一个、导致部分 TOOL_END 丢掉耗时。
             Map<String, Deque<Long>> toolStartNanos = new HashMap<>();
 
-            Flux<NodeOutput> graphStream = graphStream(messages, sessionId);
+            Flux<NodeOutput> graphStream = graphStream(messages, config, resumeInputs);
 
             graphStream
                     .doOnNext(output -> {
@@ -264,13 +281,19 @@ public class StreamingAgentExecutor {
     }
 
     /**
-     * 构造 graph 输入。{@code Agent.buildMessageInput} 是 protected，流式侧自行构造同结构 Map。
+     * 构造 graph 输入并启动流。
+     *
+     * <p><b>两条链路的 inputs 语义必须分叉</b>：
+     * <ul>
+     *   <li>首次链路（{@code resumeInputs == null}）：注入请求消息与末条用户文本，走
+     *       {@code graph.stream(inputs, config)}，内部经 {@code stateCreate} 建立 state。</li>
+     *   <li>resume 链路：<b>不得注入 messages</b>——对话历史只能来自 checkpoint，若在此覆盖
+     *       会把历史清空。改为从 checkpoint 重建 state 后走
+     *       {@link CompiledGraph#streamFromInitialNode}（跳过 {@code stateCreate}）。</li>
+     * </ul>
      */
-    private Flux<NodeOutput> graphStream(List<Message> messages, String sessionId) {
-        Map<String, Object> inputs = new HashMap<>();
-        inputs.put("messages", messages);
-        inputs.put(OverAllState.DEFAULT_INPUT_KEY, lastUserText(messages));
-
+    private Flux<NodeOutput> graphStream(List<Message> messages, RunnableConfig config,
+                                         ResumeInputs resumeInputs) {
         // 就近按当前线程租户取实例：与阻塞链路同源（此处线程已在 runStream 内恢复租户上下文），
         // 不能提前在请求线程取，否则拿到的可能是别的租户实例
         ReactAgent reactAgent = tenantReactAgentProvider.agentFor(TenantContext.getTenantId());
@@ -282,18 +305,34 @@ public class StreamingAgentExecutor {
         if (graph == null) {
             throw new IllegalStateException("ReactAgent 编译图不可用，无法流式执行");
         }
-        return graph.stream(inputs, configWithTenantSnapshot(sessionId));
+
+        if (resumeInputs == null) {
+            Map<String, Object> inputs = new HashMap<>();
+            inputs.put("messages", messages);
+            inputs.put(OverAllState.DEFAULT_INPUT_KEY, lastUserText(messages));
+            return graph.stream(inputs, config);
+        }
+
+        // resume 链路：saver 从同一个 graph 上取，保证「谁编译的图、谁提供 checkpoint」，
+        // 不会跨租户串 saver；本类不持有 saver 字段，也不改构造器
+        BaseCheckpointSaver saver = graph.compileConfig.checkpointSaver()
+                .orElseThrow(() -> new IllegalStateException("图未配置 checkpointSaver，无法续跑"));
+        Checkpoint checkpoint = saver.get(config)
+                .orElseThrow(() -> new IllegalStateException("checkpoint 已过期或不存在"));
+        // rebuild 全链路只调用一次：state 构造点唯一，避免两处构造产生不一致
+        OverAllState state = resumeInputs.rebuild(checkpoint, graph.getKeyStrategyMap());
+        return graph.streamFromInitialNode(state, config);
     }
 
     /**
-     * 构造 graph 运行配置：threadId 用会话 ID，metadata 携带当前线程的租户快照。
+     * 首次链路的运行配置：threadId 用本轮生成的 graph 业务键，metadata 携带当前线程的租户快照。
      *
      * <p>metadata 会被框架原样放进 {@code ToolContext} 交给工具执行线程，
      * 是自定义 {@code TenantContext} 唯一能穿透 graph 内部调度线程的通道。
      */
-    private RunnableConfig configWithTenantSnapshot(String sessionId) {
+    private RunnableConfig configWithTenantSnapshot(String threadId) {
         return RunnableConfig.builder()
-                .threadId(sessionId)
+                .threadId(threadId)
                 .addMetadata(TenantContextSnapshot.METADATA_KEY, TenantContextSnapshot.captureNow())
                 .build();
     }

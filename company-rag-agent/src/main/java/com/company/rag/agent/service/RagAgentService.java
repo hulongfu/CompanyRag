@@ -169,6 +169,26 @@ public class RagAgentService {
         return processWithHistory(null, userMessage);
     }
 
+    /** resume 链路复用同一个执行器实例，避免另建一套超时/背压语义。 */
+    public StreamingAgentExecutor getStreamExecutor() {
+        return streamingAgentExecutor;
+    }
+
+    /** 流式池：resume 链路必须与首次链路共用同一个有界池，池满时同样同步拒绝。 */
+    public ExecutorService getStreamExecutorPool() {
+        return streamExecutor;
+    }
+
+    /** 相邻事件最大间隔（秒）：resume 链路沿用同一阈值，不单独配置。 */
+    public long getStreamIdleTimeoutSeconds() {
+        return streamIdleTimeoutSeconds;
+    }
+
+    /** 整条流的整体超时（分钟）：resume 链路沿用同一阈值。 */
+    public int getAgentTimeoutMinutes() {
+        return agentTimeoutMinutes;
+    }
+
     /**
      * 处理 Agent 请求，带会话历史记忆
      * ReactAgent 会自动管理对话历史和工具调用
@@ -244,11 +264,13 @@ public class RagAgentService {
      *
      * @param history     历史消息列表（按时间升序），可为 null
      * @param userMessage 当前用户消息
+     * @param threadId    本轮 graph 业务键（{@code ag:{tenantId}:{UUID}}），由 controller 生成后透传；
+     *                    本方法只透传，不生成也不改造
      * @param cancelled   客户端断开标志，由 controller 在 SSE 回调里置位
      * @return SSE 事件流
      */
     public Flux<AgentStreamEvent> processWithHistoryStream(List<Message> history, String userMessage,
-                                                           AtomicBoolean cancelled) {
+                                                           String threadId, AtomicBoolean cancelled) {
         CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker("rag-agent");
         if (!circuitBreaker.tryAcquirePermission()) {
             // 熔断打开：建流前同步抛出，controller 转统一失败响应
@@ -267,7 +289,7 @@ public class RagAgentService {
             TenantStreamContext context = TenantStreamContext.captureNow();
 
             Flux<AgentStreamEvent> flux = streamingAgentExecutor.executeStream(
-                    messages, TenantContext.getSessionId(), cancelled, context,
+                    messages, TenantContext.getSessionId(), threadId, null, null, cancelled, context,
                     streamExecutor, streamIdleTimeoutSeconds, agentTimeoutMinutes);
 
             // 建流成功即记账并归还许可，不等流结束：若把许可挂到流终止回调，

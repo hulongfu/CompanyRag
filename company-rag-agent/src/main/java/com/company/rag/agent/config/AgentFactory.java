@@ -1,9 +1,18 @@
 package com.company.rag.agent.config;
 
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
+import com.alibaba.cloud.ai.graph.agent.hook.Hook;
+import com.alibaba.cloud.ai.graph.agent.hook.hip.HumanInTheLoopHook;
+import com.alibaba.cloud.ai.graph.agent.hook.hip.ToolConfig;
 import com.alibaba.cloud.ai.graph.agent.hook.skills.SkillsAgentHook;
+import com.alibaba.cloud.ai.graph.checkpoint.savers.postgresql.PostgresSaver;
 import com.alibaba.cloud.ai.graph.skills.registry.filesystem.FileSystemSkillRegistry;
+import com.company.rag.agent.approve.AgentApprovalToolRegistry;
+import com.company.rag.agent.checkpoint.AgentGraphStateSerializer;
+import com.company.rag.agent.checkpoint.AgentTenantPostgresSaver;
 import com.company.rag.agent.tool.TenantToolCallbackProvider;
+import com.company.rag.tenant.context.TenantContext;
+import com.company.rag.tenant.db.TenantAwareDataSource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.tool.ToolCallback;
@@ -12,11 +21,15 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import javax.sql.DataSource;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * ReactAgent 工厂：按租户组装「共享工具 + 该租户专属工具」的 Agent 实例。
@@ -70,6 +83,12 @@ public class AgentFactory {
 
     private final SkillsAgentHook skillsHook;
 
+    /** 需审批工具集合的来源（受 approval.enabled 总开关约束） */
+    private final AgentApprovalToolRegistry approvalToolRegistry;
+
+    /** 底层数据源：用于构造按租户路由的 checkpoint saver */
+    private final DataSource delegateDataSource;
+
     /**
      * ReAct 循环最大图步数上限。框架默认值为 Integer.MAX_VALUE（Agent 层 buildConfig 显式覆盖，
      * 等于不设限），必须显式收紧，否则模型异常时可无限循环烧 token。
@@ -81,11 +100,15 @@ public class AgentFactory {
             ChatModel chatModel,
             @Qualifier("aggregatedToolCallbackProvider") ToolCallbackProvider sharedToolCallbackProvider,
             TenantToolCallbackProvider tenantToolCallbackProvider,
+            AgentApprovalToolRegistry approvalToolRegistry,
+            DataSource delegateDataSource,
             @Value("${app.skill-base:./agent_skills}") String skillBase,
             @Value("${agent.max-steps:15}") int maxSteps) {
         this.chatModel = chatModel;
         this.sharedToolCallbackProvider = sharedToolCallbackProvider;
         this.tenantToolCallbackProvider = tenantToolCallbackProvider;
+        this.approvalToolRegistry = approvalToolRegistry;
+        this.delegateDataSource = delegateDataSource;
         this.maxSteps = maxSteps;
 
         // 配置 Skills 注册中心，扫描 yaml 中 app.skill-base（与 ExecuteTool 同源），避免硬编码
@@ -133,12 +156,25 @@ public class AgentFactory {
                 sharedToolCallbackProvider.getToolCallbacks(),
                 tenantCallbacks.toArray(new ToolCallback[0]));
 
+        // checkpoint saver 与 HITL hook：仅在存在需审批工具时挂 HITL。
+        // saver 必须无条件挂载：即便本次装配时审批开关关闭，后续开关变更（或工具动态注册）
+        // 后仍可能挂起，而 ReactAgent 的 saver 是构建期冻结的，事后无法补挂。
+        AgentTenantPostgresSaver saver = createTenantSaver();
+
+        List<Hook> hooks = new ArrayList<>();
+        hooks.add(skillsHook);
+        HumanInTheLoopHook hitlHook = createHitlHook();
+        if (hitlHook != null) {
+            hooks.add(hitlHook);
+        }
+
         ReactAgent agent = ReactAgent.builder()
                 .name("rag-agent")
                 .systemPrompt(SYSTEM_PROMPT)
                 .model(chatModel)
                 .toolCallbackProviders(merged)
-                .hooks(List.of(skillsHook))  // 添加 SkillsAgentHook，使 Agent 能调用技能
+                .saver(saver)  // 挂起/续跑依赖：checkpoint 落到当前租户 schema
+                .hooks(hooks)
                 .enableLogging(true)  // 启用内置日志输出，将 Agent 的思考过程、工具调用结果打印到控制台
                 .build();
 
@@ -155,6 +191,53 @@ public class AgentFactory {
                 tenantId, tenantCallbacks.size(), tenantToolCallbackProvider.getClass().getSimpleName());
 
         return agent;
+    }
+
+    /**
+     * 构造按当前租户 schema 路由的 checkpoint saver。
+     *
+     * <p>必须在持有 {@link TenantContext} 的线程上调用（{@link TenantAgentCache} 已保证
+     * {@code agentFor(tenantId)} 与当前上下文同源）。{@link TenantAwareDataSource} 在
+     * {@code getConnection()} 时按当前上下文路由，因此同一 saver 实例只会写入本租户 schema。
+     *
+     * <p>无租户（{@code tenantId == null}）时仍返回 saver 实例：此时不会挂起，也不会落 checkpoint，
+     * 但 saver 是构建期冻结的，缺失会导致后续无法补挂。
+     */
+    private AgentTenantPostgresSaver createTenantSaver() {
+        TenantAwareDataSource tenantDs = new TenantAwareDataSource(delegateDataSource);
+        try {
+            PostgresSaver.Builder builder = PostgresSaver.builder()
+                    .stateSerializer(new AgentGraphStateSerializer())
+                    // 表由 WorkflowDdl 以 superuser 预建，应用身份无 schema CREATE 权限
+                    .createTables(false);
+            AgentTenantPostgresSaver saver = AgentTenantPostgresSaver.create(builder, tenantDs);
+            // 首次挂起前确保 checkpoint 表存在；42P07/42501 已在方法内吞掉，其余异常上抛
+            saver.ensureTablesForCurrentTenant(false);
+            return saver;
+        } catch (Exception e) {
+            throw new IllegalStateException("构建租户 checkpoint saver 失败 | tenantId="
+                    + TenantContext.getTenantId(), e);
+        }
+    }
+
+    /**
+     * 构造 HITL 挂起钩子；无工具需审批时返回 null（不挂载，零挂起）。
+     *
+     * <p>集合来源见 {@link AgentApprovalToolRegistry}：已内含 {@code approval.enabled} 总开关，
+     * 开关关闭时集合为空，此处返回 null，行为与改造前完全一致。
+     */
+    private HumanInTheLoopHook createHitlHook() {
+        Set<String> approvalToolNames = approvalToolRegistry.approvalToolNames();
+        if (approvalToolNames.isEmpty()) {
+            return null;
+        }
+        return HumanInTheLoopHook.builder()
+                .approvalOn(approvalToolNames.stream()
+                        .collect(Collectors.toMap(name -> name,
+                                name -> ToolConfig.builder()
+                                        .description("工具 " + name + " 需要人工审批后执行")
+                                        .build())))
+                .build();
     }
 
     /**

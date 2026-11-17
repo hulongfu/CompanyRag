@@ -44,6 +44,9 @@ import static org.mockito.Mockito.when;
  */
 class RagAgentServiceStreamTest {
 
+    /** graph 业务键由 controller 生成，service 只透传，此处用固定值断言透传不改写。 */
+    private static final String THREAD_ID = "ag:7:22222222-2222-2222-2222-222222222222";
+
     private StreamingAgentExecutor streamingAgentExecutor;
     private CircuitBreakerRegistry circuitBreakerRegistry;
     private CircuitBreaker circuitBreaker;
@@ -85,15 +88,16 @@ class RagAgentServiceStreamTest {
         doThrow(new RejectedExecutionException("pool saturated")).when(rejecting).execute(any(Runnable.class));
         givenStreamExecutor(rejecting);
         // 模拟真实 executeStream 的行为：在方法体内向池提交任务，池满即当场抛出
-        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), anyLong(), anyLong()))
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
                 .thenAnswer(invocation -> {
-                    java.util.concurrent.Executor executor = invocation.getArgument(4);
+                    java.util.concurrent.Executor executor = invocation.getArgument(7);
                     executor.execute(() -> {
                     });
                     return Flux.empty();
                 });
 
-        assertThatThrownBy(() -> service.processWithHistoryStream(List.of(), "hi", new AtomicBoolean(false)))
+        assertThatThrownBy(() -> service.processWithHistoryStream(List.of(), "hi", THREAD_ID, new AtomicBoolean(false)))
                 .isInstanceOf(RejectedExecutionException.class);
 
         // 必须记失败而非只归还许可：只 release 会让失败率恒 0、熔断器永不打开
@@ -110,7 +114,7 @@ class RagAgentServiceStreamTest {
     void processWithHistoryStream_circuitOpen_throwsCallNotPermittedFromMethodCall() {
         when(circuitBreaker.tryAcquirePermission()).thenReturn(false);
 
-        assertThatThrownBy(() -> service.processWithHistoryStream(List.of(), "hi", new AtomicBoolean(false)))
+        assertThatThrownBy(() -> service.processWithHistoryStream(List.of(), "hi", THREAD_ID, new AtomicBoolean(false)))
                 .isInstanceOf(CallNotPermittedException.class);
 
         verifyNoInteractions(streamingAgentExecutor);
@@ -120,11 +124,12 @@ class RagAgentServiceStreamTest {
 
     @Test
     void processWithHistoryStream_streamCreated_recordsSuccessBeforeMethodReturns() {
-        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), anyLong(), anyLong()))
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
                 .thenReturn(Flux.just(AgentStreamEvent.answerDelta("好")));
 
         // 未订阅即已完成记账：许可不能挂占整条流时长，否则 HALF_OPEN 探测名额会被长流占满
-        Flux<AgentStreamEvent> flux = service.processWithHistoryStream(List.of(), "hi", new AtomicBoolean(false));
+        Flux<AgentStreamEvent> flux = service.processWithHistoryStream(List.of(), "hi", THREAD_ID, new AtomicBoolean(false));
 
         verify(circuitBreaker).onSuccess(anyLong(), eq(TimeUnit.NANOSECONDS));
         assertThat(flux).isNotNull();
@@ -132,11 +137,12 @@ class RagAgentServiceStreamTest {
 
     @Test
     void processWithHistoryStream_inStreamFailure_neverRecordedAsCircuitFailure() {
-        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), anyLong(), anyLong()))
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
                 .thenReturn(Flux.just(AgentStreamEvent.answerDelta("半"))
                         .concatWith(Flux.error(new IllegalStateException("boom"))));
 
-        Flux<AgentStreamEvent> flux = service.processWithHistoryStream(List.of(), "hi", new AtomicBoolean(false));
+        Flux<AgentStreamEvent> flux = service.processWithHistoryStream(List.of(), "hi", THREAD_ID, new AtomicBoolean(false));
         flux.onErrorResume(e -> Flux.empty()).collectList().block();
 
         // 流内失败不进熔断统计：挂回调记账会把失败静默记成成功
@@ -146,51 +152,57 @@ class RagAgentServiceStreamTest {
 
     @Test
     void processWithHistoryStream_buildsMessagesWithHistoryAndCurrentUserMessage() {
-        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), anyLong(), anyLong()))
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
                 .thenReturn(Flux.empty());
         List<Message> history = List.of(new UserMessage("上一轮提问"));
         TenantContext.setSessionId("session-9");
 
-        service.processWithHistoryStream(history, "当前提问", new AtomicBoolean(false));
+        service.processWithHistoryStream(history, "当前提问", THREAD_ID, new AtomicBoolean(false));
 
         ArgumentCaptor<List<Message>> messages = ArgumentCaptor.forClass(List.class);
         ArgumentCaptor<String> sessionId = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<AtomicBoolean> cancelled = ArgumentCaptor.forClass(AtomicBoolean.class);
+        ArgumentCaptor<String> threadId = ArgumentCaptor.forClass(String.class);
         verify(streamingAgentExecutor).executeStream(messages.capture(), sessionId.capture(),
-                cancelled.capture(), any(), any(), anyLong(), anyLong());
+                threadId.capture(), any(), any(), cancelled.capture(), any(), any(), anyLong(), anyLong());
         assertThat(messages.getValue()).hasSize(2);
         assertThat(messages.getValue().get(1).getText()).isEqualTo("当前提问");
         assertThat(sessionId.getValue()).isEqualTo("session-9");
+        // threadId 由 controller 生成后原样透传，service 不得改写
+        assertThat(threadId.getValue()).isEqualTo(THREAD_ID);
         assertThat(cancelled.getValue().get()).isFalse();
     }
 
     @Test
     void processWithHistoryStream_usesConfiguredTimeouts() throws Exception {
-        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), anyLong(), anyLong()))
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
                 .thenReturn(Flux.empty());
 
-        service.processWithHistoryStream(null, "hi", new AtomicBoolean(false));
+        service.processWithHistoryStream(null, "hi", THREAD_ID, new AtomicBoolean(false));
 
-        verify(streamingAgentExecutor).executeStream(anyList(), any(), any(), any(), any(),
-                eq(60L), eq(5L));
+        verify(streamingAgentExecutor).executeStream(anyList(), any(), any(), any(), any(), any(),
+                any(), any(), eq(60L), eq(5L));
         verify(streamingAgentExecutor, never()).execute(anyList());
     }
 
     @Test
     void processWithHistoryStream_capturesTenantContextOnCallingThread() {
-        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), anyLong(), anyLong()))
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
                 .thenReturn(Flux.empty());
         TenantContext.setSchema("tenant_a");
         TenantContext.setTenantId(7L);
         TenantContext.setUserId(9L);
 
-        service.processWithHistoryStream(List.of(), "hi", new AtomicBoolean(false));
+        service.processWithHistoryStream(List.of(), "hi", THREAD_ID, new AtomicBoolean(false));
 
         // 快照必须在调用线程（请求线程）捕获后交给 executor，池线程内再恢复；
         // 若改成在池任务里 captureNow()，拿到的是空上下文 → 跨租户风险（I1）
         ArgumentCaptor<TenantStreamContext> ctx = ArgumentCaptor.forClass(TenantStreamContext.class);
-        verify(streamingAgentExecutor).executeStream(anyList(), any(), any(), ctx.capture(), any(),
-                anyLong(), anyLong());
+        verify(streamingAgentExecutor).executeStream(anyList(), any(), any(), any(), any(), any(),
+                ctx.capture(), any(), anyLong(), anyLong());
         assertThat(ctx.getValue().schema()).isEqualTo("tenant_a");
         assertThat(ctx.getValue().tenantId()).isEqualTo(7L);
         assertThat(ctx.getValue().userId()).isEqualTo(9L);

@@ -1,6 +1,7 @@
 package com.company.rag.agent.stream;
 
 import com.company.rag.tenant.context.TenantContext;
+import com.company.rag.tenant.context.TenantContextSnapshot;
 import io.micrometer.context.ContextSnapshot;
 
 /**
@@ -32,5 +33,29 @@ public record TenantStreamContext(ContextSnapshot snapshot,
                 TenantContext.getUserId(),
                 TenantContext.getTenantCode(),
                 TenantContext.getSessionId());
+    }
+
+    /**
+     * 用审批单反查重建的快照构造上下文（<b>resume 链路专用</b>）。
+     *
+     * <p>resume 请求线程上的 {@code TenantContext} 属于<b>审批操作人</b>，直接
+     * {@link #captureNow()} 会让续跑的工具调用记录与落库对话归属到审批人而非原发起人。
+     * 因此租户字段一律取自按 {@code requester_user_id} 重建的快照；只有
+     * Observation/MDC 这类与业务归属无关的链路上下文仍从当前线程捕获。
+     *
+     * @param snapshot 由审批单重建的发起人快照，不得为 null
+     * @return resume 链路使用的流式上下文
+     */
+    public static TenantStreamContext forResume(TenantContextSnapshot snapshot) {
+        if (snapshot == null) {
+            throw new IllegalArgumentException("resume 链路必须提供发起人快照，拒绝用当前线程上下文兜底");
+        }
+        return new TenantStreamContext(
+                ContextSnapshot.captureAll(),
+                snapshot.getSchema(),
+                snapshot.getTenantId(),
+                snapshot.getUserId(),
+                snapshot.getTenantCode(),
+                snapshot.getSessionId());
     }
 }
