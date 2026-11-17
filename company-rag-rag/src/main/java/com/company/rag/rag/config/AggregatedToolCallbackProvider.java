@@ -1,5 +1,6 @@
 package com.company.rag.rag.config;
 
+import com.company.rag.agent.approve.AgentApprovalToolRegistry;
 import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalService;
 import com.company.rag.agent.tool.AgentTool;
@@ -38,6 +39,8 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
     private final AgentToolRegistry agentToolRegistry;
     private final McpClientRegistry mcpClientRegistry;
     private final ToolApprovalService toolApprovalService;
+    /** HITL 挂起注册集合：用于确认「审批是否已由图挂起接管」，决定是否走同步等待兜底 */
+    private final AgentApprovalToolRegistry approvalToolRegistry;
     /** 租户专属工具源（第一期唯一实现是 workflow 侧的 WorkflowToolSource，由 web 装配） */
     private final List<TenantToolSource> tenantToolSources;
     /** LLM function-calling 路径的审计出口：补齐「模型调工具」这一条原先完全无留痕的链路 */
@@ -47,11 +50,13 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
     public AggregatedToolCallbackProvider(AgentToolRegistry agentToolRegistry,
                                           McpClientRegistry mcpClientRegistry,
                                           ToolApprovalService toolApprovalService,
+                                          AgentApprovalToolRegistry approvalToolRegistry,
                                           List<TenantToolSource> tenantToolSources,
                                           AuditLogService auditLogService) {
         this.agentToolRegistry = agentToolRegistry;
         this.mcpClientRegistry = mcpClientRegistry;
         this.toolApprovalService = toolApprovalService;
+        this.approvalToolRegistry = approvalToolRegistry;
         // Spring 对无实现者的 List 注入会给空列表，因此 Task 11 落地前本字段为空、行为与改造前一致
         this.tenantToolSources = tenantToolSources == null ? List.of() : tenantToolSources;
         this.auditLogService = auditLogService;
@@ -198,8 +203,17 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
                         }
                     }
                     
-                    // 审批门（方案 A 同步等待）：命中则落 PENDING 单并阻塞等待人工裁决
+                    // 审批门：本方法是「图内 LLM function-calling」通道，正常路径由 HumanInTheLoopHook
+                    // 在工具节点执行前挂起整个 graph，工具根本不会被调用到这里。
                     if (toolApprovalService.needsApproval(name, agentTool)) {
+                        if (approvalToolRegistry.approvalToolNames().contains(name)) {
+                            // 已在 HITL approvalOn 注册集合内却仍走到工具执行：说明挂起未生效
+                            // （hook 未装配 / 动态注册时序差异）。此处必须 fail-closed —— 不执行工具、
+                            // 也不阻塞等待（图内没有等待线程，await 只会白占线程），直接返回拦截文案。
+                            log.error("[APPROVAL] 工具 {} 命中审批但未被 HITL 挂起，按 fail-closed 拦截（未执行）", name);
+                            return "工具调用被审批门拦截，未执行。原因：审批挂起未生效，请重试或联系管理员";
+                        }
+                        // 兜底通道：不在注册集合内的工具（注册时序差异）退回同步等待，宁可阻塞也不放行
                         ToolApprovalRequest req = toolApprovalService.createRequest(name, params);
                         ToolApprovalService.ApprovalVerdict verdict =
                                 toolApprovalService.await(req.getId(), name);

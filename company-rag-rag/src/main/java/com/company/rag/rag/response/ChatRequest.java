@@ -1,5 +1,7 @@
 package com.company.rag.rag.response;
 
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -20,8 +22,12 @@ public class ChatRequest {
     private String query;
 
     /**
-     * 会话 ID
+     * 会话 ID。
+     * <p>必填且限长：挂起审批单、续跑落库、历史读写都靠它串起同一会话；
+     * 缺失会让审批单与对话割裂，超长则可能撑爆列宽（DB 侧 VARCHAR(64)/128）。
      */
+    @NotBlank(message = "sessionId 不能为空")
+    @Size(max = 128, message = "sessionId 长度不能超过 128")
     private String sessionId;
 
     /**

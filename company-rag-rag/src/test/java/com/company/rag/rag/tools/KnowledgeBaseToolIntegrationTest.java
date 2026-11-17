@@ -88,6 +88,21 @@ class KnowledgeBaseToolIntegrationTest {
         ToolApprovalService toolApprovalService() {
             return mock(ToolApprovalService.class);
         }
+
+        /** 聚合提供者新增的协作 bean：HITL 挂起集合判定（默认关闭 → 空集合）。 */
+        @Bean
+        com.company.rag.agent.config.ApprovalProperties approvalProperties() {
+            return new com.company.rag.agent.config.ApprovalProperties();
+        }
+
+        @Bean
+        com.company.rag.agent.approve.AgentApprovalToolRegistry agentApprovalToolRegistry(
+                AgentToolRegistry agentToolRegistry,
+                ToolApprovalService toolApprovalService,
+                com.company.rag.agent.config.ApprovalProperties approvalProperties) {
+            return new com.company.rag.agent.approve.AgentApprovalToolRegistry(
+                    agentToolRegistry, toolApprovalService, approvalProperties);
+        }
     }
 
     @Test

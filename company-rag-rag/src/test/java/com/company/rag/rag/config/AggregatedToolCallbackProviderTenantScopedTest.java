@@ -9,6 +9,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.company.rag.agent.approve.AgentApprovalToolRegistry;
 import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalService;
 import com.company.rag.agent.tool.AgentTool;
@@ -22,6 +23,7 @@ import com.company.rag.tenant.context.TenantContext;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,6 +43,7 @@ class AggregatedToolCallbackProviderTenantScopedTest {
 
     private AgentToolRegistry registry;
     private ToolApprovalService approvalService;
+    private AgentApprovalToolRegistry approvalToolRegistry;
     private TenantToolSource tenantSource;
     private AuditLogService auditLogService;
     private AggregatedToolCallbackProvider provider;
@@ -90,8 +93,11 @@ class AggregatedToolCallbackProviderTenantScopedTest {
 
         auditLogService = mock(AuditLogService.class);
 
+        approvalToolRegistry = mock(AgentApprovalToolRegistry.class);
+        when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of());
+
         provider = new AggregatedToolCallbackProvider(registry, mock(McpClientRegistry.class),
-                approvalService, List.of(tenantSource), auditLogService);
+                approvalService, approvalToolRegistry, List.of(tenantSource), auditLogService);
 
         tenantToolA = mock(AgentTool.class);
         when(tenantToolA.getName()).thenReturn("wf_alpha");
@@ -168,6 +174,22 @@ class AggregatedToolCallbackProviderTenantScopedTest {
         // 被拦截即未执行：既不调工具，也不留「工具真实执行」的审计痕迹
         verify(tenantToolA, never()).execute(any());
         verify(auditLogService, never()).recordAsync(any());
+    }
+
+    @Test
+    void approvalRegisteredForHitl_failsClosedWithoutBlocking() {
+        // 工具已在 HITL 挂起集合内却仍走到工具执行 → 挂起未生效，必须 fail-closed：
+        // 不执行工具、也不进入同步等待（图内没有等待线程，await 只会白占线程直到超时）
+        when(approvalService.needsApproval(anyString(), any())).thenReturn(true);
+        when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of("wf_alpha"));
+
+        String result = provider.toCallback(tenantToolA).call("{}");
+
+        assertThat(result).contains("拦截");
+        verify(tenantToolA, never()).execute(any());
+        verify(auditLogService, never()).recordAsync(any());
+        verify(approvalService, never()).createRequest(anyString(), any());
+        verify(approvalService, never()).await(any(), anyString());
     }
 
     @Test

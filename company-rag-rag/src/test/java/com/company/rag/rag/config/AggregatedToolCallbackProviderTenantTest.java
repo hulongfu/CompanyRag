@@ -67,6 +67,7 @@ class AggregatedToolCallbackProviderTenantTest {
         approvalService = mock(ToolApprovalService.class);
         when(approvalService.needsApproval(anyString(), any())).thenReturn(false);
         provider = new AggregatedToolCallbackProvider(registry, mock(McpClientRegistry.class), approvalService,
+                mock(com.company.rag.agent.approve.AgentApprovalToolRegistry.class),
                 List.of(), mock(com.company.rag.common.service.AuditLogService.class));
     }
 

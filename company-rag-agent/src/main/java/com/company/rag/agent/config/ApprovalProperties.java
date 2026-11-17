@@ -35,4 +35,11 @@ public class ApprovalProperties {
 
     /** 高危工具兜底集（逗号分隔工具名）：即使 requiresApproval=false 也强制审批。 */
     private String highRiskTools = "execute";
+
+    /**
+     * 图挂起审批的续跑重试上限（GRAPH 通道）。达到上限后 {@code resumeReady} 恒 false、
+     * 抢占 SQL 影响 0 行，前端提示「续跑多次失败，请联系管理员」。
+     * <p>计数在抢占成功时递增（不是失败时），避免异常路径漏计导致无限重试。
+     */
+    private int maxResumeAttempts = 3;
 }

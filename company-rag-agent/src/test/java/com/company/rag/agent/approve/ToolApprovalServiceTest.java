@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -16,9 +17,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -149,8 +152,11 @@ class ToolApprovalServiceTest {
     // ---------- approve（原子条件更新） ----------
 
     @Test
-    void approve_whenPending_returnsTrueAndUpdatesStatusToExecuted() {
-        // 条件更新命中 1 行 → 成功
+    void approve_syncMode_updatesStatusToExecuted() {
+        // SYNC 通道：approve 即视为「工具已执行」，终态 EXECUTED
+        ToolApprovalRequest row = pendingRow();
+        row.setApprovalMode(ToolApprovalService.MODE_SYNC);
+        when(mapper.selectById(1L)).thenReturn(row);
         when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(1);
 
         assertTrue(service.approve(1L));
@@ -166,8 +172,26 @@ class ToolApprovalServiceTest {
     }
 
     @Test
+    void approve_graphMode_updatesStatusToApprovedNotExecuted() {
+        // GRAPH 通道：approve 只代表「人已批准」，工具尚未执行，因此不得写 EXECUTED。
+        // 若这里误写 EXECUTED，审批中心会显示「已执行」而工具实际从未运行。
+        ToolApprovalRequest row = pendingRow();
+        row.setApprovalMode(ToolApprovalService.MODE_GRAPH);
+        row.setThreadId("ag:1001:t-1");
+        when(mapper.selectById(1L)).thenReturn(row);
+        when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(1);
+
+        assertTrue(service.approve(1L));
+
+        ArgumentCaptor<ToolApprovalRequest> entity = ArgumentCaptor.forClass(ToolApprovalRequest.class);
+        verify(mapper).update(entity.capture(), any());
+        assertSame(ToolApprovalStatus.APPROVED, entity.getValue().getStatus());
+    }
+
+    @Test
     void approve_whenAlreadyDecided_returnsFalse() {
         // 条件更新命中 0 行（该单已非 PENDING）→ 忽略重复
+        when(mapper.selectById(1L)).thenReturn(pendingRow());
         when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(0);
 
         assertFalse(service.approve(1L));
@@ -175,8 +199,8 @@ class ToolApprovalServiceTest {
 
     @Test
     void approve_whenNotFound_returnsFalse() {
-        // 条件更新命中 0 行（单不存在）→ 失败
-        when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(0);
+        // 单不存在 → 直接失败，不发起无意义的条件更新
+        when(mapper.selectById(1L)).thenReturn(null);
         assertFalse(service.approve(1L));
     }
 
@@ -340,9 +364,134 @@ class ToolApprovalServiceTest {
     @Test
     void approve_whenNoWaiter_doesNotThrow() {
         // 跨实例场景：审批请求打到 B 实例，B 的 waiters 里没有该 id ⇒ 判空后 countDown，不得 NPE
+        when(mapper.selectById(1L)).thenReturn(pendingRow());
         when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(1);
 
         assertTrue(service.approve(1L));
+    }
+
+    // ---------- createGraphRequest（GRAPH 通道，不注册 latch） ----------
+
+    @Test
+    void createGraphRequest_insertsGraphFieldsAndSkipsLatch() {
+        when(mapper.insertIgnoreConflict(any(ToolApprovalRequest.class))).thenAnswer(inv -> {
+            ((ToolApprovalRequest) inv.getArgument(0)).setId(21L);
+            return 1;
+        });
+
+        ToolApprovalRequest req = service.createGraphRequest("execute", Map.of("command", "ls"),
+                "sess-1", "call-1", "ag:1001:t-1", "帮我看看磁盘");
+
+        ArgumentCaptor<ToolApprovalRequest> captor = ArgumentCaptor.forClass(ToolApprovalRequest.class);
+        verify(mapper).insertIgnoreConflict(captor.capture());
+        ToolApprovalRequest saved = captor.getValue();
+        assertSame(ToolApprovalService.MODE_GRAPH, saved.getApprovalMode());
+        assertSame(ToolApprovalStatus.PENDING, saved.getStatus());
+        assertSame(ToolApprovalService.RESUME_STATE_NONE, saved.getResumeState());
+        assertEquals(0, saved.getResumeAttempts());
+        assertSame("call-1", saved.getToolCallId());
+        assertSame("ag:1001:t-1", saved.getThreadId());
+        assertSame("帮我看看磁盘", saved.getQueryText());
+        assertEquals(21L, req.getId());
+        // 关键：图挂起没有等待线程，注册 latch 会永久泄漏
+        assertTrue(waitersMap().isEmpty(), "GRAPH 通道不得注册 latch");
+    }
+
+    @Test
+    void createGraphRequest_whenConflict_returnsExistingRow() {
+        // 幂等：重复挂起帧 / 续跑重试会再次落同一 toolCallId，ON CONFLICT 跳过并回查既有单
+        when(mapper.insertIgnoreConflict(any(ToolApprovalRequest.class))).thenReturn(0);
+        ToolApprovalRequest existing = pendingRow();
+        existing.setId(33L);
+        when(mapper.selectByToolCallId(1001L, "call-1")).thenReturn(existing);
+
+        ToolApprovalRequest req = service.createGraphRequest("execute", Map.of(),
+                "sess-1", "call-1", "ag:1001:t-1", "q");
+
+        assertEquals(33L, req.getId());
+        assertTrue(waitersMap().isEmpty());
+    }
+
+    @Test
+    void createGraphRequest_conflictWithoutRow_throws() {
+        // 冲突却回查不到 ⇒ 唯一索引与回查条件不一致，属数据异常，必须暴露而不是静默丢单
+        when(mapper.insertIgnoreConflict(any(ToolApprovalRequest.class))).thenReturn(0);
+        when(mapper.selectByToolCallId(1001L, "call-1")).thenReturn(null);
+
+        assertThrows(IllegalStateException.class, () -> service.createGraphRequest("execute", Map.of(),
+                "sess-1", "call-1", "ag:1001:t-1", "q"));
+    }
+
+    // ---------- isResumeReady（唯一判定式实现点） ----------
+
+    @Test
+    void isResumeReady_allDecided_returnsTrue() {
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of(
+                graphRow(1L, ToolApprovalStatus.APPROVED, ToolApprovalService.RESUME_STATE_NONE, 0),
+                graphRow(2L, ToolApprovalStatus.DENIED, ToolApprovalService.RESUME_STATE_NONE, 0)));
+
+        assertTrue(service.isResumeReady("ag:1001:t-1"));
+    }
+
+    @Test
+    void isResumeReady_stillPending_returnsFalse() {
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of(
+                graphRow(1L, ToolApprovalStatus.APPROVED, ToolApprovalService.RESUME_STATE_NONE, 0),
+                graphRow(2L, ToolApprovalStatus.PENDING, ToolApprovalService.RESUME_STATE_NONE, 0)));
+
+        assertFalse(service.isResumeReady("ag:1001:t-1"));
+    }
+
+    @Test
+    void isResumeReady_alreadyRunning_returnsFalse() {
+        // 已有实例在续跑：再放一条会重复执行高危工具
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of(
+                graphRow(1L, ToolApprovalStatus.APPROVED, ToolApprovalService.RESUME_STATE_RUNNING, 1)));
+
+        assertFalse(service.isResumeReady("ag:1001:t-1"));
+    }
+
+    @Test
+    void isResumeReady_attemptsExhausted_returnsFalse() {
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of(
+                graphRow(1L, ToolApprovalStatus.APPROVED, ToolApprovalService.RESUME_STATE_FAILED,
+                        ToolApprovalService.MAX_RESUME_ATTEMPTS)));
+
+        assertFalse(service.isResumeReady("ag:1001:t-1"));
+    }
+
+    @Test
+    void isResumeReady_failedBelowLimit_returnsTrue() {
+        // 失败但未达上限：允许重试
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of(
+                graphRow(1L, ToolApprovalStatus.APPROVED, ToolApprovalService.RESUME_STATE_FAILED, 1)));
+
+        assertTrue(service.isResumeReady("ag:1001:t-1"));
+    }
+
+    @Test
+    void isResumeReady_noRows_returnsFalse() {
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of());
+        assertFalse(service.isResumeReady("ag:1001:t-1"));
+    }
+
+    @Test
+    void isResumeReady_blankThreadId_returnsFalse() {
+        // 空 threadId 直接短路，不得打到 DB（否则会把整租户的单都查出来）
+        assertFalse(service.isResumeReady(null));
+        assertFalse(service.isResumeReady("  "));
+        verify(mapper, never()).selectByThreadId(anyLong(), any());
+    }
+
+    private ToolApprovalRequest graphRow(Long id, String status, String resumeState, int attempts) {
+        ToolApprovalRequest row = new ToolApprovalRequest();
+        row.setId(id);
+        row.setTenantId(1001L);
+        row.setStatus(status);
+        row.setApprovalMode(ToolApprovalService.MODE_GRAPH);
+        row.setResumeState(resumeState);
+        row.setResumeAttempts(attempts);
+        return row;
     }
 
     @Test
