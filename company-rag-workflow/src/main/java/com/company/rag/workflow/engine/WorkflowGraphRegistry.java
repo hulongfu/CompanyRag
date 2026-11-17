@@ -8,6 +8,7 @@ import com.alibaba.cloud.ai.graph.checkpoint.config.SaverConfig;
 import com.alibaba.cloud.ai.graph.checkpoint.savers.postgresql.PostgresSaver;
 import com.company.rag.common.event.WorkflowDefinitionChangedEvent;
 import com.company.rag.tenant.context.TenantContext;
+import com.company.rag.tenant.db.TenantAwareDataSource;
 import org.springframework.context.event.EventListener;
 
 import javax.sql.DataSource;

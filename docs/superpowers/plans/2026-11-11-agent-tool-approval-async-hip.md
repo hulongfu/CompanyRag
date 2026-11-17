@@ -1,7 +1,7 @@
-# Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 实施计划 v9
+# Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 实施计划 v10
 
-Spec: `docs/superpowers/specs/2026-11-11-agent-tool-approval-async-hip-design.md`（v3.13，Task 1 探针实跑后回写）
-对象：本文件 v1（170 行 / 2026-11-14）经独立评审，按评审 §4 出 v2。v1 骨架已被确认有效，本次修订聚焦评审三 🔴（A1 探针定位、A2 门禁遗漏、A3 清单↔任务漏项）+ B/C 措辞；经独立复评（1 🔴 / 5 🟡 / 3 🟢）后再收敛，出 v3：修正 `GraphCoreApiProbeTest` 载体「已就位」误述（实测仅 1 个反射 `@Test`，8 组 A 组探针<sub>（v3 措辞，v5 起统一为「8 个独立 `@Test` 方法」）</sub>需在 Task 1 新增）、定稿载体、澄清 B 组 P0 处置对 spec §11:1 的偏离、补齐 Task 6 三处 `@Validated` 明细与 Task 3/5 标题同步；经独立复评（首次零 🔴，余 3 🟡 / 2 🟢）再收口，出 v4：统一 B 组 4 项 P0 首绿时点为「Task 5 完成后」、把对 spec §11:1 的偏离补全为「时间顺序 + 失败处置」两项、将探针验收改为可观测的独立 `@Test` 方法数（`Tests run: 9 / 4`）、为 A 组补 Task 8 复跑命令并在映射表登记 `AgentApprovalResumeProbeTest`；经独立复评（发现新 🔴 L1）再收口，出 v5：A 组探针所需 `HumanInTheLoopHook`/`SkillsAgentHook` 仅存于 agent-framework jar、graph-core 不含，故给 `company-rag-workflow/pom.xml` 补 AF **test** 依赖（版本由 BOM 1.1.2.2 锁定）以补齐探针载体 classpath，同时统一「8 个独立 `@Test`」口径并收紧 `:18` 载体分工表述；经独立复评（发现新 🟡 M1 与 3 项 🟢）再收口，出 v6：为 Task 1 明细补「第 0 步：按 #38 补 AF test 依赖并跑 `dependency:build-classpath` 验双 jar」、把 `:15`/`:18` 的「现补/已由…补齐」改为与「#38 所属 Task 1」一致的将来时表述、微调 `:11` 首句偏离声明措辞、将命令清单引用改为「窄验证命令清单」锚点（避免行号漂移）——即将 L1 的四项实证固化为计划内可复现自测；经独立复评（0 🔴 / 1 🟡 Q1 / 3 🟢）再收口，出 v7：按 Q1 把 Task 1 第 0 步命令改为带 `-Dmdep.outputFile=/tmp/wf-cp.txt`（-q 下无 outputFile 会输出 0 字节而不可观测）+ `tr ';' '\n' | grep` 判据「恰好 2 行命中 AF+GC」、把 `:18`「已覆盖」改为将来时的「补完后将覆盖」、校订 `:4` 修订链的锚点归属与版本对——将 L1 实证固化为**可复现且可观测**的自测；出 v8：Task 1 实跑后回写（载体改为新建 `AgentFrameworkHooksProbeTest` 10 个 `@Test`、前置决策 ③ 撤销强制 `ReplaceStrategy`、验收改为 `Tests run: 10`）；出 v9：补 P2a′/P2b 加强探针闭环 spec §12 两项 🟡 待复核（载体 11 个 `@Test`、验收 `Tests run: 11`，并纠正「hook 定序靠注册顺序」的错误表述），详见文末「修订记录」。
+Spec: `docs/superpowers/specs/2026-11-11-agent-tool-approval-async-hip-design.md`（v3.15，Task 2 完成后回写）
+对象：本文件 v1（170 行 / 2026-11-14）经独立评审，按评审 §4 出 v2。v1 骨架已被确认有效，本次修订聚焦评审三 🔴（A1 探针定位、A2 门禁遗漏、A3 清单↔任务漏项）+ B/C 措辞；经独立复评（1 🔴 / 5 🟡 / 3 🟢）后再收敛，出 v3：修正 `GraphCoreApiProbeTest` 载体「已就位」误述（实测仅 1 个反射 `@Test`，8 组 A 组探针<sub>（v3 措辞，v5 起统一为「8 个独立 `@Test` 方法」）</sub>需在 Task 1 新增）、定稿载体、澄清 B 组 P0 处置对 spec §11:1 的偏离、补齐 Task 6 三处 `@Validated` 明细与 Task 3/5 标题同步；经独立复评（首次零 🔴，余 3 🟡 / 2 🟢）再收口，出 v4：统一 B 组 4 项 P0 首绿时点为「Task 5 完成后」、把对 spec §11:1 的偏离补全为「时间顺序 + 失败处置」两项、将探针验收改为可观测的独立 `@Test` 方法数（`Tests run: 9 / 4`）、为 A 组补 Task 8 复跑命令并在映射表登记 `AgentApprovalResumeProbeTest`；经独立复评（发现新 🔴 L1）再收口，出 v5：A 组探针所需 `HumanInTheLoopHook`/`SkillsAgentHook` 仅存于 agent-framework jar、graph-core 不含，故给 `company-rag-workflow/pom.xml` 补 AF **test** 依赖（版本由 BOM 1.1.2.2 锁定）以补齐探针载体 classpath，同时统一「8 个独立 `@Test`」口径并收紧 `:18` 载体分工表述；经独立复评（发现新 🟡 M1 与 3 项 🟢）再收口，出 v6：为 Task 1 明细补「第 0 步：按 #38 补 AF test 依赖并跑 `dependency:build-classpath` 验双 jar」、把 `:15`/`:18` 的「现补/已由…补齐」改为与「#38 所属 Task 1」一致的将来时表述、微调 `:11` 首句偏离声明措辞、将命令清单引用改为「窄验证命令清单」锚点（避免行号漂移）——即将 L1 的四项实证固化为计划内可复现自测；经独立复评（0 🔴 / 1 🟡 Q1 / 3 🟢）再收口，出 v7：按 Q1 把 Task 1 第 0 步命令改为带 `-Dmdep.outputFile=/tmp/wf-cp.txt`（-q 下无 outputFile 会输出 0 字节而不可观测）+ `tr ';' '\n' | grep` 判据「恰好 2 行命中 AF+GC」、把 `:18`「已覆盖」改为将来时的「补完后将覆盖」、校订 `:4` 修订链的锚点归属与版本对——将 L1 实证固化为**可复现且可观测**的自测；出 v8：Task 1 实跑后回写（载体改为新建 `AgentFrameworkHooksProbeTest` 10 个 `@Test`、前置决策 ③ 撤销强制 `ReplaceStrategy`、验收改为 `Tests run: 10`）；出 v9：补 P2a′/P2b 加强探针闭环 spec §12 两项 🟡 待复核（载体 11 个 `@Test`、验收 `Tests run: 11`，并纠正「hook 定序靠注册顺序」的错误表述）；出 v10：Task 2 实跑后回写（`ToolApprovalDdlConsistencyTest` 拆 bootstrap/tenant 两份、占位符与索引断言改为等价形式、workflow 侧 `TenantAwareDataSource` 改 `@Deprecated` 子类壳而非删除、新增跨模块 install 构建约束），详见文末「修订记录」。
 验证策略：窄范围——只跑改动/新增的测试类与探针（`mvn -o -q -pl <module> test -Dtest=<类>`），不跑全仓套件；**手写窄命令 ≠ 门禁，不能替代 `scripts/verify.sh`**。
 
 > **实现时优先遵守 §5.4.3.1 / §5.4.3.2 / §5.4.4 中逐条写死的契约，本文档不重复展开，只把任务落地顺序与每个 task 的改动点钉清楚。凡正文读到歧义，一律以 spec 那三节的「必须」/「禁止」措辞为准。**
@@ -109,6 +109,15 @@ spec §8 的 **12 项探针在 spec 中定义为全部是实施前门槛**（go/
 - 新增 `ToolApprovalDdlConsistencyTest`：两份 DDL 列名/索引名集合逐项相同；`%s` 出现次数 == 实参个数（缺参即抛）。
 - 红→绿：当前两份 DDL 不一致、缺唯一索引为红。
 
+> **Task 2 已完成（实跑绿）**。落地差异与理由：
+> 1. **`ToolApprovalDdlConsistencyTest` 拆成两份**：bootstrap 侧（`com.company.rag.bootstrap.ToolApprovalDdlConsistencyTest`，7 个 `@Test`）做**跨模块双轨一致性**（列集/索引集比对 + `ADD COLUMN IF NOT EXISTS` 全覆盖 + 迁移语句逐条非空且无残留占位符），tenant 侧（`com.company.rag.tenant.service.impl.ToolApprovalDdlConsistencyTest`，6 个 `@Test`）只守新建租户这一半。原因：`SchemaMigrationConfig` 在 bootstrap，tenant 模块看不到它；且 tenant 侧两个 DDL 方法是**包私有**，跨模块只能反射。放在 bootstrap 是因为**只有它同时可见两侧实现**。
+> 2. **占位符计数断言改为等价形式**：两个 `build*Sql` 都在方法体内 `.formatted(...)`，实参不可见，故用「调用不抛异常」覆盖多参（`MissingFormatArgumentException`）+「无残留 `%s`/`%1$s`」覆盖少参，两条合起来等价于「计数相等」。
+> 3. **索引断言改为包含性**：`buildCreateIndexSql` 同段还有既有 `tool_approval_status`/`tool_approval_time`，故新索引用 `containsAll`，不用集合相等。
+> 4. **`TenantAwareDataSource` 保留 workflow 侧过渡壳**：新类已下沉到 `com.company.rag.tenant.db.TenantAwareDataSource`（`WorkflowGraphRegistry`、`TenantAwarePostgresSaver` 均改 import 指向新包）；旧类改为 `@Deprecated` 子类壳，**零重复实现**，避免既有外部引用（含测试、文档、历史分支）一次性断裂。新增 workflow 侧 `@Test` 断言「旧类必须是新类子类」+「空租户 fail-fast 行为继承」。
+> 5. **`SchemaMigrationConfig.migrateToolApprovalTable()` 四点已复核齐备**：per-schema `try/catch`（`try` 在 for 内，失败计入 `failedSchemas` 不中断）；逐条 `jdbcTemplate.execute`（不再整串提交）；`assertToolApprovalColumnsPresent` 查 `information_schema.columns` 断言 7 列齐全；循环后 `failedSchemas` 非空即 `IllegalStateException` fail-fast；**未**用 `isOwnerPrivilegeError` 降 warn。
+> 6. **实测**：tenant `Tests run: 8`（3 + 5）、bootstrap `Tests run: 7`、workflow `Tests run: 14`（含 `AgentFrameworkHooksProbeTest` 11），全 `Failures: 0, Errors: 0`；`bash scripts/verify.sh` → **exit=0**。
+> 7. **构建注意**：workflow 依赖 tenant 的**仓库 jar**，跨模块改 tenant 后必须先 `mvn -o -pl company-rag-tenant -am -DskipTests install`，否则 workflow 窄跑报 `ClassNotFoundException: com.company.rag.tenant.db.TenantAwareDataSource`（`-am` 只编不装，不够）。
+
 ### Task 3 — 绿：框架接线层（StreamingAgentExecutor / NodeOutputMapper / AgentStreamEvent / AgentStreamEventType / TenantStreamContext / **AgentFactory** / **AgentTenantPostgresSaver** / **AgentGraphStateSerializer** / **ResumeInputs** / RagAgentService）
 - 事件三件套 + `TenantStreamContext.forResume` + `NodeOutputMapper`（`map()` 对挂起帧产出一条 `APPROVAL_REQUIRED`，`requestIds` 留空、**不得返回空列表**）。
 - `StreamingAgentExecutor` 七处签名改造（§5.4.3.2 表）：`runStream` 增三参；`graphStream(messages, config, resumeInputs)` 且 inputs 分叉（resume 不注入 messages，走 `streamFromInitialNode`）；`configWithTenantSnapshot(threadId)` 参数名改；无参重载不改；注释更正；resume 分支 `saver` 就近取。
@@ -206,6 +215,23 @@ Task 1 已执行完毕：新建 `AgentFrameworkHooksProbeTest`（10 个 `@Test`�
 **A 组实测输出**（复现对照，详见 spec §12 v3.13/v3.14）：P1 `frames=5` 含 `InterruptionMetadata` 末帧；P2a 工具轮 `AGENT_MODEL_FINISHED` 文本为空（**属正常**，P2a′ 已证末轮答案帧携带全文 → `buildResult` 兜底成立）；P2b 两 hook `getOrder()` 均 0，**定序靠 `HookPosition`（技能 `BEFORE_AGENT` / HITL `AFTER_MODEL`），与 hooks List 注册顺序无关**；P2c APPEND 下 REJECTED `toolHits=0`；P3′ 三断言全过；P4′ (a)after=3 (b)after=5 (c)after=5、`appendKeysDelta={messages=0}`；P4‴ `2 → 2, identical=true`；P5′ 四钩子 apply 后全部 `tenantId=7, schema=tenant_7`（**每个钩子须独立 apply/clear**）；P7′ `same=true`、`injectedByRebuild=false`。
 
 **未变更**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 32 项 / 32 处签名影响 / `ResumeStream` 5 字段 / §5.4.3.2 七处签名表 / B 组 4 个 P0 首绿时点（Task 5 完成后）。**本轮无生产代码改动、无新增依赖**。
+
+### v9 → v10（Task 2 实跑后回写）
+
+Task 2 落地完成，全部窄跑绿 + `scripts/verify.sh` exit=0。四处与计划原文的偏差已登记在 Task 2 小节正文，此处只记结论：
+
+| 项 | 计划原文 | 实际落地 | 影响 |
+|---|---|---|---|
+| `ToolApprovalDdlConsistencyTest` 归属 | 单类，两份 DDL 全比对 | **拆两份**：bootstrap 侧 7 个 `@Test` 做跨模块双轨一致性；tenant 侧 6 个 `@Test` 守新建租户半侧 | `SchemaMigrationConfig` 在 bootstrap、tenant 看不到；且 tenant 两个 DDL 方法包私有，跨模块只能反射。bootstrap 是唯一能同时看到两侧的模块 |
+| 占位符计数断言 | 「`%s` 出现次数 == 实参个数」 | 「调用不抛异常」+「无残留 `%s`/`%1$s`」两条等价覆盖 | 实参在方法体内 `.formatted(...)`，外部不可见；多参抛 `MissingFormatArgumentException`、少参留残留占位符 |
+| 索引集合断言 | 集合相等 | 新索引用 `containsAll` | `buildCreateIndexSql` 同段还有既有 `tool_approval_status`/`tool_approval_time` |
+| workflow `TenantAwareDataSource` | **删除** | 改为 `@Deprecated` 子类壳（零重复实现） | 避免既有外部引用一次性断裂；新增 `@Test` 断言「旧类是新类子类」+「fail-fast 行为继承」 |
+
+**实测**：tenant `Tests run: 8`、bootstrap `Tests run: 7`、workflow `Tests run: 14`（含 `AgentFrameworkHooksProbeTest` 11），全 `Failures: 0, Errors: 0`；`scripts/verify.sh` exit=0。
+
+**新增构建约束（写入 Task 8 前置）**：workflow 依赖 tenant 的**仓库 jar**，跨模块改 tenant 后必须先 `mvn -o -pl company-rag-tenant -am -DskipTests install` 再窄跑 workflow，否则 `ClassNotFoundException: com.company.rag.tenant.db.TenantAwareDataSource`（`-am` 只编不装，不足）。
+
+**未变更**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 32 项 / 32 处签名影响 / `ResumeStream` 5 字段 / §5.4.3.2 七处签名表 / B 组 4 个 P0 首绿时点（Task 5 完成后）。**本轮无新增依赖**。
 
 ### v8 → v9（闭环 spec §12 遗留的两项 🟡 待复核）
 

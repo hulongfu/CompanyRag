@@ -248,64 +248,136 @@ public class SchemaMigrationConfig {
     /**
      * 为所有租户 schema 幂等创建 tool_approval_request 表、索引并启用 RLS
      * （审批门功能依赖；与 answer_eval_result 同款 RLS：tenant_id = current_tenant_id()）。
+     *
+     * <p>审批异步化（方案 C 图挂起 + 框架原生 HITL）为该表新增 7 列。存量表的
+     * {@code CREATE TABLE IF NOT EXISTS} 是 no-op，新增列必须靠 {@code ADD COLUMN IF NOT EXISTS}
+     * 落地（先例见 {@code WorkflowDdl.java:75-76}）。</p>
+     *
+     * <p>执行路径三条硬约束（缺一即静默失败）：</p>
+     * <ol>
+     *   <li><b>per-schema try/catch</b>：单个租户失败不中断其余租户，循环结束后统一 fail-fast；</li>
+     *   <li><b>逐条 execute</b>：整串提交无法定位失败语句；</li>
+     *   <li><b>列存在性校验</b>：迁移后查 {@code information_schema.columns} 断言 7 个新列齐全，
+     *       缺失即抛异常终止启动——本 runner 属阻断性迁移，<b>不适用</b> {@link #isOwnerPrivilegeError}
+     *       的 warn 降级（降级会导致列没加上却启动成功，首次 GRAPH 落单才炸）。</li>
+     * </ol>
      */
     @Bean
     public ApplicationRunner migrateToolApprovalTable() {
         return args -> {
             log.info("开始执行 tool_approval_request 表迁移...");
+            List<String> failedSchemas = new java.util.ArrayList<>();
+            int migratedCount = 0;
             try {
                 List<String> tenantSchemas = jdbcTemplate.queryForList(
                         "SELECT schema_name FROM information_schema.schemata " +
                         "WHERE schema_name LIKE 'tenant_%'",
                         String.class
                 );
-                int migratedCount = 0;
                 for (String schemaName : tenantSchemas) {
                     // schemaName 白名单校验，防 SQL 注入
-                    if (!schemaName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
+                    if (schemaName == null || !schemaName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
                         log.warn("跳过非法 schema 名：{}", schemaName);
                         continue;
                     }
-                    String ddl = """
-                        CREATE TABLE IF NOT EXISTS %1$s.tool_approval_request (
-                            id BIGSERIAL PRIMARY KEY,
-                            tenant_id BIGINT NOT NULL,
-                            tool_name VARCHAR(64) NOT NULL,
-                            args_json TEXT,
-                            session_id VARCHAR(128),
-                            requester_user_id BIGINT,
-                            status VARCHAR(16) NOT NULL,
-                            result TEXT,
-                            requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                            decided_at TIMESTAMP
-                        );
-                        CREATE INDEX IF NOT EXISTS idx_%1$s_tool_approval_status
-                            ON %1$s.tool_approval_request (tenant_id, status);
-                        CREATE INDEX IF NOT EXISTS idx_%1$s_tool_approval_time
-                            ON %1$s.tool_approval_request (tenant_id, requested_at DESC);
-                        ALTER TABLE %1$s.tool_approval_request ENABLE ROW LEVEL SECURITY;
-                        ALTER TABLE %1$s.tool_approval_request FORCE ROW LEVEL SECURITY;
-                        DROP POLICY IF EXISTS tenant_isolation_tool_approval ON %1$s.tool_approval_request;
-                        CREATE POLICY tenant_isolation_tool_approval ON %1$s.tool_approval_request
-                            FOR ALL TO company_rag_app
-                            USING (tenant_id = current_tenant_id())
-                            WITH CHECK (tenant_id = current_tenant_id());
-                        GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.tool_approval_request TO company_rag_app;
-                        GRANT USAGE, SELECT ON SEQUENCE %1$s.tool_approval_request_id_seq TO company_rag_app;
-                        """.formatted(schemaName);
-                    jdbcTemplate.execute(ddl);
-                    migratedCount++;
+                    try {
+                        for (String statement : toolApprovalMigrationStatements(schemaName)) {
+                            jdbcTemplate.execute(statement);
+                        }
+                        assertToolApprovalColumnsPresent(schemaName);
+                        migratedCount++;
+                    } catch (Exception e) {
+                        // 单个租户失败不中断其余租户；循环结束后统一 fail-fast
+                        log.error("Schema [{}] 的 tool_approval_request 迁移失败：{}", schemaName, e.getMessage(), e);
+                        failedSchemas.add(schemaName);
+                    }
                 }
-                log.info("tool_approval_request 表迁移完成：处理 {} 个 schema", migratedCount);
+                log.info("tool_approval_request 表迁移完成：成功 {} 个，失败 {} 个",
+                        migratedCount, failedSchemas.size());
             } catch (Exception e) {
-                // 不抛出异常，避免启动失败
-                if (isOwnerPrivilegeError(e)) {
-                    log.warn("tool_approval_request 表迁移跳过 DDL（无表属主权限，结构已由迁移/部署方建好）：{}", e.getMessage());
-                } else {
-                    log.error("tool_approval_request 表迁移失败：{}", e.getMessage(), e);
-                }
+                log.error("tool_approval_request 表迁移失败：{}", e.getMessage(), e);
+                throw new IllegalStateException("tool_approval_request 表迁移失败", e);
+            }
+            if (!failedSchemas.isEmpty()) {
+                // 审批门属阻断功能：缺列会让首次 GRAPH 落单直接失败，必须让启动失败而非带病运行
+                throw new IllegalStateException(
+                        "tool_approval_request 表迁移存在失败 schema：" + failedSchemas);
             }
         };
+    }
+
+    /** 审批表迁移新增的 7 列（与 tenant 模块 buildCreateTableSql 的同名 ALTER 保持同一份列集合）。 */
+    private static final List<String> TOOL_APPROVAL_NEW_COLUMNS = List.of(
+            "tool_call_id", "thread_id", "approval_mode",
+            "resume_state", "resume_attempts", "resume_started_at", "query_text");
+
+    /**
+     * 组装单个 schema 的 tool_approval_request 迁移语句列表（逐条执行，失败可定位）。
+     * 用 {@code %1$s} 单实参复用，与既有风格一致。
+     */
+    private List<String> toolApprovalMigrationStatements(String schemaName) {
+        String ddl = """
+            CREATE TABLE IF NOT EXISTS %1$s.tool_approval_request (
+                id BIGSERIAL PRIMARY KEY,
+                tenant_id BIGINT NOT NULL,
+                tool_name VARCHAR(64) NOT NULL,
+                args_json TEXT,
+                session_id VARCHAR(128),
+                requester_user_id BIGINT,
+                status VARCHAR(16) NOT NULL,
+                result TEXT,
+                requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                decided_at TIMESTAMP
+            );
+            ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS tool_call_id VARCHAR(128);
+            ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS thread_id VARCHAR(64);
+            ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS approval_mode VARCHAR(16);
+            ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_state VARCHAR(16);
+            ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_attempts INT DEFAULT 0;
+            ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_started_at TIMESTAMP WITH TIME ZONE;
+            ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS query_text TEXT;
+            CREATE INDEX IF NOT EXISTS idx_%1$s_tool_approval_status
+                ON %1$s.tool_approval_request (tenant_id, status);
+            CREATE INDEX IF NOT EXISTS idx_%1$s_tool_approval_time
+                ON %1$s.tool_approval_request (tenant_id, requested_at DESC);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_%1$s_tool_approval_toolcall
+                ON %1$s.tool_approval_request (tenant_id, tool_call_id);
+            CREATE INDEX IF NOT EXISTS idx_%1$s_tool_approval_thread
+                ON %1$s.tool_approval_request (tenant_id, thread_id);
+            ALTER TABLE %1$s.tool_approval_request ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE %1$s.tool_approval_request FORCE ROW LEVEL SECURITY;
+            DROP POLICY IF EXISTS tenant_isolation_tool_approval ON %1$s.tool_approval_request;
+            CREATE POLICY tenant_isolation_tool_approval ON %1$s.tool_approval_request
+                FOR ALL TO company_rag_app
+                USING (tenant_id = current_tenant_id())
+                WITH CHECK (tenant_id = current_tenant_id());
+            GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.tool_approval_request TO company_rag_app;
+            GRANT USAGE, SELECT ON SEQUENCE %1$s.tool_approval_request_id_seq TO company_rag_app;
+            """.formatted(schemaName);
+        return java.util.Arrays.stream(ddl.split(";"))
+                .map(String::strip)
+                .filter(s -> !s.isEmpty())
+                .toList();
+    }
+
+    /**
+     * 断言 7 个新列全部落地；缺失即抛异常（由上层汇总后 fail-fast）。
+     * 用于拦截「ALTER 被跳过 / 无权限降级」导致的静默缺列。
+     */
+    private void assertToolApprovalColumnsPresent(String schemaName) {
+        List<String> actual = jdbcTemplate.queryForList(
+                "SELECT column_name FROM information_schema.columns " +
+                "WHERE table_schema = ? AND table_name = 'tool_approval_request'",
+                String.class,
+                schemaName
+        );
+        List<String> missing = TOOL_APPROVAL_NEW_COLUMNS.stream()
+                .filter(c -> !actual.contains(c))
+                .toList();
+        if (!missing.isEmpty()) {
+            throw new IllegalStateException(
+                    "Schema [" + schemaName + "] 的 tool_approval_request 缺少列：" + missing);
+        }
     }
 
     /**

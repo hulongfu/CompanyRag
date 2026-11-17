@@ -172,4 +172,19 @@ public final class TenantContextSnapshot {
     public String getSchema() {
         return schema;
     }
+
+    /** @return 租户编码，审批 resume 重建快照时用 */
+    public String getTenantCode() {
+        return tenantCode;
+    }
+
+    /** @return 发起请求的用户 ID，审批 resume 重建快照时用（不得取成审批人） */
+    public Long getUserId() {
+        return userId;
+    }
+
+    /** @return 会话 ID，审批 resume 时用于落库归属 */
+    public String getSessionId() {
+        return sessionId;
+    }
 }

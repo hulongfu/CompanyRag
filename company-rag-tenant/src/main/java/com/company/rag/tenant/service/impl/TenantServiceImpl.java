@@ -293,6 +293,16 @@ public class TenantServiceImpl implements TenantService {
                 USING (tenant_id = current_tenant_id())
                 WITH CHECK (tenant_id = current_tenant_id());
             GRANT USAGE, SELECT ON SEQUENCE %s.tool_approval_request_id_seq TO company_rag_app;
+            -- 审批异步化（方案 C 图挂起 + 框架原生 HITL）新增 7 列：
+            -- 与存量租户迁移（bootstrap SchemaMigrationConfig）保持同一份列集合，
+            -- 否则新建租户首次 GRAPH 落单即因缺列失败。索引统一归 buildCreateIndexSql。
+            ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS tool_call_id VARCHAR(128);
+            ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS thread_id VARCHAR(64);
+            ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS approval_mode VARCHAR(16);
+            ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_state VARCHAR(16);
+            ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_attempts INT DEFAULT 0;
+            ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_started_at TIMESTAMP WITH TIME ZONE;
+            ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS query_text TEXT;
             CREATE TABLE IF NOT EXISTS %s.document_pipeline_state (
                 task_id UUID PRIMARY KEY,
                 document_id BIGINT NOT NULL,
@@ -320,7 +330,9 @@ public class TenantServiceImpl implements TenantService {
                 schemaName, schemaName, schemaName, schemaName,
                 schemaName, schemaName, schemaName, schemaName,
                 schemaName, schemaName, schemaName, schemaName,
-                schemaName, schemaName, schemaName
+                schemaName, schemaName, schemaName, schemaName,
+                schemaName, schemaName, schemaName, schemaName,
+                schemaName, schemaName
             );
     }
 
@@ -364,11 +376,18 @@ public class TenantServiceImpl implements TenantService {
                 ON %s.tool_approval_request (tenant_id, status);
             CREATE INDEX IF NOT EXISTS idx_%s_tool_approval_time
                 ON %s.tool_approval_request (tenant_id, requested_at DESC);
+            -- 审批异步化新增：tool_call_id 唯一索引保证单次工具调用只落一单（幂等）；
+            -- thread_id 索引供 resume 按业务键反查审批单。
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_%s_tool_approval_toolcall
+                ON %s.tool_approval_request (tenant_id, tool_call_id);
+            CREATE INDEX IF NOT EXISTS idx_%s_tool_approval_thread
+                ON %s.tool_approval_request (tenant_id, thread_id);
             CREATE INDEX IF NOT EXISTS idx_%s_pipeline_tenant
                 ON %s.document_pipeline_state (tenant_id);
             CREATE INDEX IF NOT EXISTS idx_%s_pipeline_status
                 ON %s.document_pipeline_state (status);
             """.formatted(
+                schemaName, schemaName, schemaName, schemaName,
                 schemaName, schemaName, schemaName, schemaName,
                 schemaName, schemaName, schemaName, schemaName,
                 schemaName, schemaName, schemaName, schemaName,

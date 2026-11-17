@@ -1,8 +1,8 @@
 # Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 设计文档
 
-- 日期：2026-11-14（**v3.14**）
-- 状态：**设计中，未实施**。框架能力已反编译实证，**Task 1 的 11 个探针已实跑全绿**（`AgentFrameworkHooksProbeTest`，v3.14）。探针总表 **13 项 = 12 项实施前必跑（P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′/P14/P15/P16/P17）+ 1 项降级回归（P2d）**；另有 P6′ 实施后回归，不计入本表。其中 **P1/P2a/P2c/P4′/P5′/P7′/P14/P15/P16/P17 为 P0（10 项）**，P2b/P3′ 为高优先级但非阻断（P3′ 已降为回归断言，v3.6；P16/P17 为 v3.7 修 R1/R2 新增，v3.8 收窄 P16 边界为「写入侧 + 传递侧」）
-- 本文取代 v2 与 v3；v1→v2→v3→v3.1→v3.2→v3.3→v3.4→v3.5→v3.6→v3.7→v3.8→v3.9→v3.10→v3.11→v3.12→v3.13→v3.14 的全部缺陷与修订见 §12 修订记录。**修订依据全部内联在 §12，不依赖任何外部评审文件**（历史评审文档未纳入版本管理）
+- 日期：2026-11-14（**v3.15**）
+- 状态：**设计中，未实施**。框架能力已反编译实证，**Task 1 的 11 个探针已实跑全绿**（`AgentFrameworkHooksProbeTest`，v3.14）；**Task 2（租户 DDL 双轨）已实施完成并实跑绿**（v3.15）。探针总表 **13 项 = 12 项实施前必跑（P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′/P14/P15/P16/P17）+ 1 项降级回归（P2d）**；另有 P6′ 实施后回归，不计入本表。其中 **P1/P2a/P2c/P4′/P5′/P7′/P14/P15/P16/P17 为 P0（10 项）**，P2b/P3′ 为高优先级但非阻断（P3′ 已降为回归断言，v3.6；P16/P17 为 v3.7 修 R1/R2 新增，v3.8 收窄 P16 边界为「写入侧 + 传递侧」）
+- 本文取代 v2 与 v3；v1→v2→v3→v3.1→v3.2→v3.3→v3.4→v3.5→v3.6→v3.7→v3.8→v3.9→v3.10→v3.11→v3.12→v3.13→v3.14→v3.15 的全部缺陷与修订见 §12 修订记录。**修订依据全部内联在 §12，不依赖任何外部评审文件**（历史评审文档未纳入版本管理）
 - 前置依赖：§2.4 的 **12 项实施前探针**必须先全部跑通（运行时 classpath），任一 P0 不成立即回退方案 A
 
 ## 1. 背景与问题
@@ -2245,3 +2245,20 @@ v3.13 登记了 H3（P2a 落库兜底口径）与 H4（P2b hook 定序）两项�
 ```
 
 **未变更**：探针总表 13 项 / 实施前 12 项 / P0 10 项计数不变（P2a′ 是 P2a 的加强子探针，不新增条目）；§7 三十三类、§11 32 项、32 处签名影响、`ResumeStream` 5 字段全部不变。**本轮无生产代码改动、无新增依赖**，仅探针 + 文档。
+
+### v3.14 → v3.15（Task 2 落地后的实证修订）
+
+Task 2（租户 DDL 双轨）已实施完成，窄跑全绿 + `scripts/verify.sh` exit=0。本轮修订**全部由实码/实跑驱动**，无设计变更。
+
+| 级别 | 项 | 实证 | 修订 |
+|---|---|---|---|
+| 🟡 H5 | **`TenantAwareDataSource` 不宜硬删** | 计划原写「workflow 侧删除」；实测该类在 workflow 侧被 `WorkflowGraphRegistry:190`、`TenantAwarePostgresSaver` 及两个测试引用，硬删会连带改多处并让历史分支/文档引用断裂 | 新类下沉到 `com.company.rag.tenant.db.TenantAwareDataSource`（**只依赖 `TenantContext`、不依赖 graph-core**，符合 tenant→common 依赖白名单）；workflow 旧类改为 `@Deprecated` 子类壳，**零重复实现**，`WorkflowGraphRegistry`/`TenantAwarePostgresSaver` 的 import 改指新包 |
+| 🟡 H6 | **双轨 DDL 一致性测试必须跨模块** | `SchemaMigrationConfig` 在 bootstrap、`TenantServiceImpl` 在 tenant，且后者的两个 `build*Sql` 是**包私有**，tenant 模块内看不到前者 | 拆两份：bootstrap 侧（7 个 `@Test`）做跨模块双轨一致性 + `ADD COLUMN IF NOT EXISTS` 全覆盖 + 迁移语句逐条非空无残留占位符；tenant 侧（6 个 `@Test`）守新建租户半侧 + 占位符/索引前缀。**bootstrap 是唯一能同时看到两侧实现的模块** |
+| 🟢 H7 | 占位符计数断言的可观测形式 | 实参在方法体内 `.formatted(...)`，外部不可见，「出现次数 == 实参个数」无法直接断言 | 改为两条等价断言：① 调用不抛异常（多参 → `MissingFormatArgumentException`）；② 无残留 `%s`/`%1$s`（少参）。两条合起来等价于计数相等 |
+| 🟢 H8 | 索引集合断言口径 | `buildCreateIndexSql` 同段还含既有 `tool_approval_status`/`tool_approval_time` | 新索引改用 `containsAll` 包含性断言，不用集合相等；唯一性单独断言 `CREATE UNIQUE INDEX ... toolcall` + 列 `(tenant_id, tool_call_id)` |
+
+**实测**：`TenantServiceImpl` 占位符 30/30（表）、28/28（索引）；tenant `Tests run: 8`、bootstrap `Tests run: 7`、workflow `Tests run: 14`，全 `Failures: 0, Errors: 0`；`scripts/verify.sh` exit=0。
+
+**新增构建约束**：workflow 通过**仓库 jar** 依赖 tenant，跨模块改 tenant 后须先 `mvn -o -pl company-rag-tenant -am -DskipTests install`，否则窄跑 workflow 报 `ClassNotFoundException: com.company.rag.tenant.db.TenantAwareDataSource`（`-am` 只编不装）。
+
+**未变更**：探针 13 项 / 实施前 12 项 / P0 10 项、§7 三十三类、§11 32 项、32 处签名影响、`ResumeStream` 5 字段、方案 C 主链路结论。**本轮无新增依赖**。
