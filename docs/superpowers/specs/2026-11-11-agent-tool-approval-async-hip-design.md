@@ -1,8 +1,8 @@
 # Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 设计文档
 
-- 日期：2026-11-14（**v3.13**）
-- 状态：**设计中，未实施**。框架能力已反编译实证，**Task 1 的 10 个探针已实跑全绿**（`AgentFrameworkHooksProbeTest`，v3.13）。探针总表 **13 项 = 12 项实施前必跑（P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′/P14/P15/P16/P17）+ 1 项降级回归（P2d）**；另有 P6′ 实施后回归，不计入本表。其中 **P1/P2a/P2c/P4′/P5′/P7′/P14/P15/P16/P17 为 P0（10 项）**，P2b/P3′ 为高优先级但非阻断（P3′ 已降为回归断言，v3.6；P16/P17 为 v3.7 修 R1/R2 新增，v3.8 收窄 P16 边界为「写入侧 + 传递侧」）
-- 本文取代 v2 与 v3；v1→v2→v3→v3.1→v3.2→v3.3→v3.4→v3.5→v3.6→v3.7→v3.8→v3.9→v3.10→v3.11→v3.12→v3.13 的全部缺陷与修订见 §12 修订记录。**修订依据全部内联在 §12，不依赖任何外部评审文件**（历史评审文档未纳入版本管理）
+- 日期：2026-11-14（**v3.14**）
+- 状态：**设计中，未实施**。框架能力已反编译实证，**Task 1 的 11 个探针已实跑全绿**（`AgentFrameworkHooksProbeTest`，v3.14）。探针总表 **13 项 = 12 项实施前必跑（P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′/P14/P15/P16/P17）+ 1 项降级回归（P2d）**；另有 P6′ 实施后回归，不计入本表。其中 **P1/P2a/P2c/P4′/P5′/P7′/P14/P15/P16/P17 为 P0（10 项）**，P2b/P3′ 为高优先级但非阻断（P3′ 已降为回归断言，v3.6；P16/P17 为 v3.7 修 R1/R2 新增，v3.8 收窄 P16 边界为「写入侧 + 传递侧」）
+- 本文取代 v2 与 v3；v1→v2→v3→v3.1→v3.2→v3.3→v3.4→v3.5→v3.6→v3.7→v3.8→v3.9→v3.10→v3.11→v3.12→v3.13→v3.14 的全部缺陷与修订见 §12 修订记录。**修订依据全部内联在 §12，不依赖任何外部评审文件**（历史评审文档未纳入版本管理）
 - 前置依赖：§2.4 的 **12 项实施前探针**必须先全部跑通（运行时 classpath），任一 P0 不成立即回退方案 A
 
 ## 1. 背景与问题
@@ -125,7 +125,7 @@
 |---|---|---|---|
 | P1 | P0 | `CompiledGraph.stream()` 是否真的把 `InterruptionMetadata` 作为**流元素**产出（而非吞掉/仅作为最终值）；同时在 `:177` 的 `doOnNext` 内用 `AtomicReference<NodeOutput> lastOutput` 保存末帧，流终止后打印其实际类型（**仅诊断测量**） | 若 `stream()` 不产出该帧 → **直接回退方案 A，不设代码兜底**（v3.4）。`lastOutput` 只用于打印末帧类型写探针日志，不承担识别职责：它是在 `:177` 的 `doOnNext` 内 set 的，若框架把 `InterruptionMetadata` 仅作最终值返回，`onNext` 根本收不到它，`lastOutput` 最终只会是最后一个 `StreamingOutput`，`instanceof InterruptionMetadata` 恒 false。**注意：`blockLast` 作用在 `Flux<AgentStreamEvent>` 上，返回值类型是 `AgentStreamEvent`，判 `instanceof InterruptionMetadata` 同样恒 false，该兜底已整条删除** |
 | **P2a** | **P0** | 挂起后 `AGENT_MODEL_FINISHED` 是否已产出（决定前端工具卡状态与 `roundFinishedText` 取值） | 调整前端状态机与落库口径 |
-| P2b | 高 | `SkillsAgentHook.getOrder()` 与 `HumanInTheLoopHook.getOrder()` 的实际值与执行序（`Hook extends Prioritized`，顺序由 `getOrder()` 决定而非 List 下标） | 若 HITL 先于技能注入导致 `approvalOn` 集合未就绪，用 `getOrder()` 显式定序 |
+| P2b | 高 | `SkillsAgentHook` 与 `HumanInTheLoopHook` 的**定序依据**：两者 `getOrder()` 平序（均 0），真正主键是 `HookPosition`（技能 `BEFORE_AGENT`、HITL `AFTER_MODEL`），框架先按 position 分组、组内再按 `getOrder()` 稳定排序 | **已实证（v3.14）**：position 天然分属不同阶段，无需显式 `getOrder()` 定序，也**不依赖 hooks List 下标** |
 | **P2c** | **P0** | REJECTED 分支下工具**是否真的不执行**（见下方字节码风险） | 若仍会执行 → §7-3「断言工具未执行」改为「断言工具被调用但被拒绝响应短路」，并在 §5.4.3 重建 `InterruptionMetadata` 时对 REJECTED 单不填 `arguments` |
 | P2d | 回归 | **降级为实施后回归断言（v3.4）**：续跑后工具收到的参数与首次一致。字节码已定死「脱敏副本不会被回填」——`afterModel` 中 `ToolFeedback.getArguments()` **全方法仅 1 处调用**（偏移 `:252`），位于 `:225 EDITED` 分支内；APPROVED（`:204`）/REJECTED（`:275`）分支直接复用原 `ToolCall`，`validateFeedback` 只按 name+id 匹配、不读 arguments | 本方案只产出 `APPROVED`/`REJECTED`，**不会走 EDITED 分支**，故该风险在架构上不存在。保留为 §7 的一条回归断言，不再作为探针；原「`args_redacted`/`args_raw` 双列重设计」预案已删除 |
 | **P3′** | 高（回归） | **降级为回归断言（v3.6）**：恢复触发条件已由 `GraphRunnerContext` 构造器字节码 `:26-45` 静态定死（`HUMAN_FEEDBACK` metadata 存在 → 必走 `initializeFromResume`）。保留三条运行时断言：① `saver.get(rc)` 非空；② `im` 覆盖全部需审批 tool_call；③ `.resume()` 在 HITL 抛 `IllegalArgumentException`、在 workflow 普通门节点不抛 | 断言任一失败 → 说明框架升级改变了行为，需重新评估 §5.4.3；**不再是「能不能恢复」的未知项** |
@@ -229,7 +229,7 @@ agent 侧与 workflow 侧的 saver / serializer 必须共用同一套 checkpoint
   ```
 - **顺序是待验证项，不是结论（v3 写成了结论，此处降级）**：`SkillsAgentHook extends AgentHook`、`HumanInTheLoopHook extends ModelHook`，二者平级（均 `implements Hook`），执行顺序由 `Hook extends Prioritized` 的 `getOrder()` 决定，**与 List 下标无关**。`AgentFactory.java:125-143` 无任何 hook 顺序约束注释。故：
   - 设计上不依赖顺序（技能注入与 HITL 拦截在语义上互不干扰）；
-  - P2b 探针附带打印两者的 `getOrder()` 与实际执行序，若发现 HITL 先于技能注入导致 `approvalOn` 集合未就绪，再用 `getOrder()` 显式定序。
+  - P2b 探针打印两者 `getOrder()` 与 `getHookPositions()`。**已实证（v3.14）**：`getOrder()` 平序（均 0），定序靠 `HookPosition`（技能 `BEFORE_AGENT` / HITL `AFTER_MODEL`），框架 `filterHooksByPosition` 先按 position 分组、组内按 `getOrder()` 稳定排序；两者 position 不同，故 **hooks List 的注册顺序不影响执行序**。
 - `AgentFactory` 同时挂 `saver(...)` 与 `hooks(...)`。**saver 注册只走 `Builder.saver(...)` 一条路径**，不再同时设 `CompileConfig.saverConfig(...)`（workflow 侧用 `SaverConfig.register` 是另一套机制，见 `WorkflowGraphRegistry.java:217`；`CompileConfig` 在 agent 侧仅用于 `interruptBefore/After`，本方案不用）。
 
 ### 4.3 挂起时的审批单落库
@@ -2204,8 +2204,8 @@ v3.1 不保留待决项，仅剩 §2.4 的 6 项探针（P1/P2/P3′/P4′/P5′
 |---|---|---|---|
 | 🔴 H1 | **强制 REPLACE 会让 HITL 续跑直接崩溃** | P2c 实测：REPLACE 策略下续跑抛 `ClassCastException: RemoveByHash cannot be cast to Message`，栈顶 `ReactAgent.lambda$makeModelToTools$16(ReactAgent.java:801)`。根因：`HumanInTheLoopHook.afterModel` 往 messages 追加 `RemoveByHash` 标记，靠 `AppendStrategy`/`AppenderChannel` 在合并时消费以剔除被拒的 tool_call；改 REPLACE 后标记不被消费、原样留在 list，下一轮强转 `Message` 即崩。**这是框架契约** | §5.4.4 第 3 步改为「原样复制 `graph.getKeyStrategyMap()`，不改写」；§2.3-7、§5.4.4 三处论证段、P4′ 表行、§8 第 4 步同步重写 |
 | 🔴 H2 | **「APPEND 必然翻倍」是过度推广，前提不成立** | 新增 P4‴ 实测 `checkpointMessages=2 rebuiltAfterInput=2 identical=true`：自建**空** `OverAllState` 后 `input(cp.getState())`，APPEND 基座为空 → 不翻倍。翻倍只发生在基座已含 messages 的路径（P4′ 实测 (b) `before=2, after=5`） | §5.4.4「关键结论」段收窄适用范围；新增「丢/重」三行对照表；P4′ 断言保留（`size()` 相等），但实现手段从「改策略」改为「空基座」 |
-| 🟡 H3 | **P2a 落库兜底口径需复核** | 实测 `AGENT_MODEL_FINISHED` 帧存在（`帧数=1`），但 `NodeOutputMapper.roundFinishedText(NodeOutput)` 对该帧返回 `null`（探针改用 `((StreamingOutput<?>) f).message().getText()` 得空串）。说明该帧文本为空，**不能**当整轮回答兜底 | §7 落库口径需在 Task 2 复核：`roundFinishedText` 只适用于含文本的 model 帧，工具轮帧文本为空属正常，不得据此判「无回答」 |
-| 🟡 H4 | **P2b 两 hook `getOrder()` 均为 0** | `SkillsAgentHook.getOrder()=0`、`HumanInTheLoopHook.getOrder()=0`，**平序**。执行序不能靠 order 值区分，实际由 hooks List 注册顺序与框架内部逻辑决定 | §5.4.2 hook 顺序假设需注明「依赖注册顺序，非 order 值」；Task 3 装配时 hooks List 顺序即语义 |
+| 🟡 H3 | **P2a 落库兜底口径需复核** | 实测 `AGENT_MODEL_FINISHED` 帧存在（`帧数=1`），但 `NodeOutputMapper.roundFinishedText(NodeOutput)` 对该帧返回 `null`（探针改用 `((StreamingOutput<?>) f).message().getText()` 得空串）。说明该帧文本为空，**不能**当整轮回答兜底 | **✅ v3.14 已闭环**（P2a′）：工具轮帧文本为空**属正常**（该轮 `message` 只带 `tool_calls`、`content` 为空串），末轮答案帧携带全文。§7 落库口径不变：`roundFinishedText` 只对末轮答案帧生效，`buildResult` 的 `answer.length() > 0 ? answer : lastRoundText` 兜底成立 |
+| 🟡 H4 | **P2b 两 hook `getOrder()` 均为 0** | `SkillsAgentHook.getOrder()=0`、`HumanInTheLoopHook.getOrder()=0`，**平序**。执行序不能靠 order 值区分 | **✅ v3.14 已闭环**（P2b 加强断言）：真正的排序主键是 **`HookPosition`**（`getHookPositions()` 从类上 `@HookPositions` 注解读取）——技能=`BEFORE_AGENT`、HITL=`AFTER_MODEL`，框架 `ReactAgent.filterHooksByPosition` 先按 position 分组、组内再按 `getOrder()` 稳定排序。两者 position 不同，**顺序与 hooks List 下标无关**，v3.13 的「依赖注册顺序」表述**有误**，已改 |
 | 🟢 H5 | **P5′ 通过方式需写清** | 四个钩子（`loadedCheckpoints`/`insertedCheckpoint`/`updatedCheckpoint`/`releasedCheckpoints`）在**框架调度线程**内能读到租户上下文，但**前提是钩子内显式从 `rc.metadata` 取快照并 `apply()`**——探针首版只打印 ThreadLocal 残留，实测末两次 `tenantId=null`。补 apply 后全部 `tenantId=7, schema=tenant_7` | §5.4.3.2 与 §9 saver 行须写明：**每个钩子都要独立 apply/clear**，不能只在入口 apply 一次（调度线程与请求线程不同，且钩子调用点分散） |
 | 🟢 H6 | **P7′ 复用语义已实证** | `挂起前=686fad89-…`、`续跑后=686fad89-…`、`same=true`、`injectedByRebuild=false`，确认复用首次 execution id，v3.7 修 G8 的结论正确 | 无需改动，P7′ 由「须打印验证」升级为「已实测通过」 |
 
@@ -2214,7 +2214,8 @@ v3.1 不保留待决项，仅剩 §2.4 的 6 项探针（P1/P2/P3′/P4′/P5′
 ```
 [P1]  frames=5 interruptionFrame=true lastType=...InterruptionMetadata; checkpointPresent=true modelCalls=1
 [P2a] AGENT_MODEL_FINISHED 帧数=1 roundFinishedText=""
-[P2b] SkillsAgentHook.getOrder()=0 HumanInTheLoopHook.getOrder()=0
+[P2a'] 各轮 AGENT_MODEL_FINISHED 文本=["", 最终回答：审批流程已完成]（工具轮空、答案轮全文 → 兜底可用）
+[P2b] SkillsAgentHook.getOrder()=0 positions=[BEFORE_AGENT] | HumanInTheLoopHook.getOrder()=0 positions=[AFTER_MODEL]
 [P2c] APPEND 策略下 REJECTED 后工具执行次数=0
 [P2c] REPLACE 策略下续跑结果=FAILED: ClassCastException: RemoveByHash cannot be cast to Message
 [P3'] checkpointPresent=true toolFeedbacks=1 resumeFlagOutcome=IllegalArgumentException: Human feedback metadata must be of type InterruptionMetadata.
@@ -2226,3 +2227,21 @@ v3.1 不保留待决项，仅剩 §2.4 的 6 项探针（P1/P2/P3′/P4′/P5′
 ```
 
 **未变更**：探针 13 项 / 实施前 12 项 / P0 10 项计数不变（P4‴/P4″ 是 P4′ 的**分解子探针**，不新增条目，与「第 2 步内含 P2a~P2d 四个子项」同口径）；§7 三十三类不变；§11 32 项不变；`ResumeStream` 5 字段不变。**本轮无新增类、无新增依赖**（探针测试类不计入生产类）。方案 C 主链路（图挂起 + 框架原生 HITL + `streamFromInitialNode` 续跑）**结论不变，仅 state 重建配方简化**。
+
+### v3.13 → v3.14（闭环 §12 遗留的两项 🟡 待复核）
+
+v3.13 登记了 H3（P2a 落库兜底口径）与 H4（P2b hook 定序）两项「待复核」。本轮补两个加强探针（`AgentFrameworkHooksProbeTest` 由 10 → 11 个 `@Test`，`Tests run: 11, Failures: 0, Errors: 0`）后**两项均闭环，且 H4 的 v3.13 表述被证伪**。
+
+| 级别 | 项 | 实测 | 修订 |
+|---|---|---|---|
+| 🟢 H3′ | **P2a′ 证明落库兜底成立** | 跑一条不挂起的完整链路（工具轮 → 答案轮），逐帧取文本：`["", "最终回答：审批流程已完成"]`。工具轮 `AGENT_MODEL_FINISHED` 文本为空（该轮 `AssistantMessage.content=""`、只带 `tool_calls`），**末轮答案帧携带全文** | H3 由「待 Task 2 复核」改为「**已闭环**」。§7 落库口径**不变**：`roundFinishedText` 只对末轮答案帧生效，`buildResult` 的 `answer.length() > 0 ? answer : lastRoundText` 兜底可用；工具轮空文本是框架正常行为，不得据此判「无回答」 |
+| 🔴 H4′ | **v3.13 的「依赖 hooks List 注册顺序」是错的** | 加强 P2b 断言实测：`SkillsAgentHook` → `getOrder()=0, positions=[BEFORE_AGENT]`；`HumanInTheLoopHook` → `getOrder()=0, positions=[AFTER_MODEL]`。字节码佐证：`ReactAgent.filterHooksByPosition` 先 `filter` 出同 position 的 hook，再 `list.sort(Comparator.comparingInt(...))` 按 `getOrder()` 稳定排序，最后把非 `Prioritized` 的追加在后。**position 是主键，`getOrder()` 只在同 position 内生效** | §2.4 P2b 行、§5.4.2 第 232 行、§12 H4 行三处全部改写：定序依据 = `HookPosition`（技能 `BEFORE_AGENT` / HITL `AFTER_MODEL`），两者分属不同阶段，**与 hooks List 注册顺序无关**；Task 3 装配**无需**为定序操心 |
+
+**关键实测输出**：
+
+```
+[P2a'] 各轮 AGENT_MODEL_FINISHED 文本=["", 最终回答：审批流程已完成]
+[P2b] SkillsAgentHook.getOrder()=0 positions=[BEFORE_AGENT] | HumanInTheLoopHook.getOrder()=0 positions=[AFTER_MODEL]
+```
+
+**未变更**：探针总表 13 项 / 实施前 12 项 / P0 10 项计数不变（P2a′ 是 P2a 的加强子探针，不新增条目）；§7 三十三类、§11 32 项、32 处签名影响、`ResumeStream` 5 字段全部不变。**本轮无生产代码改动、无新增依赖**，仅探针 + 文档。

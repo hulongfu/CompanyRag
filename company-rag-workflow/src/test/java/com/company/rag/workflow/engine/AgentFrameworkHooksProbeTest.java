@@ -36,6 +36,7 @@ import reactor.core.publisher.Flux;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -61,6 +62,9 @@ class AgentFrameworkHooksProbeTest {
     private static final String TOOL_NAME = "echo";
 
     private static final String TOOL_ARGS = "{\"text\":\"hi\"}";
+
+    /** P2a′ 的答案全文：用于断言末轮 AGENT_MODEL_FINISHED 帧确实携带整段回答。 */
+    private static final String FINAL_ANSWER = "最终回答：审批流程已完成";
 
     /** 执行 ID 键：首次链路由 stateCreate 注入，续跑走 streamFromInitialNode 不会自动注入。 */
     private static final String EXECUTION_ID_KEY = GraphLifecycleListener.EXECUTION_ID_KEY;
@@ -98,6 +102,43 @@ class AgentFrameworkHooksProbeTest {
         assertFalse(modelFinished.isEmpty(), "P2a：挂起前必须已产出 AGENT_MODEL_FINISHED 帧");
     }
 
+    /**
+     * P2a′（本探针新增，复核 spec §12 H3）：P2a 只观测到「挂起前的工具轮」帧，其文本为空属正常；
+     * 真正决定落库兜底是否可用的是**末轮答案帧**是否携带全文。
+     *
+     * <p>跑一条不挂起的完整链路（工具轮 → 答案轮），逐帧打印文本，确认：
+     * 工具轮 {@code AGENT_MODEL_FINISHED} 文本为空（不污染答案），答案轮非空（可作兜底）。
+     */
+    @Test
+    void p2aPrime_finalRoundFinishedFrameCarriesAnswer() {
+        ScriptedChatModel model = new ScriptedChatModel();
+        model.enqueue(toolCallResponse("call-1", TOOL_NAME, TOOL_ARGS));
+        model.enqueue(textResponse(FINAL_ANSWER));
+        ReactAgent agent = buildAgent(model, new MemorySaver(), List.of(), List.of(echoTool(new AtomicInteger())));
+        CompiledGraph graph = agent.getAndCompileGraph();
+
+        List<NodeOutput> frames = graph
+                .stream(Map.of("messages", List.of(new UserMessage("hi"))),
+                        RunnableConfig.builder().threadId("p2a-prime-thread").build())
+                .collectList()
+                .block(Duration.ofSeconds(20));
+        assertNotNull(frames, "P2a′：完整链路必须跑完");
+
+        List<String> roundTexts = frames.stream()
+                .filter(f -> f instanceof StreamingOutput<?> so
+                        && so.getOutputType() == OutputType.AGENT_MODEL_FINISHED)
+                .map(f -> ((StreamingOutput<?>) f).message().getText())
+                .toList();
+        System.out.println("[P2a'] 各轮 AGENT_MODEL_FINISHED 文本=" + roundTexts);
+
+        assertTrue(roundTexts.size() >= 2, "P2a′：工具轮与答案轮应各产出一帧，实际=" + roundTexts);
+        assertTrue(roundTexts.get(roundTexts.size() - 1) != null
+                        && !roundTexts.get(roundTexts.size() - 1).isBlank(),
+                "P2a′：末轮答案帧必须携带全文，否则 buildResult 的兜底恒失效，实际=" + roundTexts);
+        assertEquals(FINAL_ANSWER, roundTexts.get(roundTexts.size() - 1),
+                "P2a′：末轮帧文本应等于模型给出的答案全文");
+    }
+
     @Test
     void p2b_hookOrderComparable() {
         SkillsAgentHook skillsHook = SkillsAgentHook.builder()
@@ -110,11 +151,23 @@ class AgentFrameworkHooksProbeTest {
 
         int skillsOrder = skillsHook.getOrder();
         int hitlOrder = hitlHook.getOrder();
-        System.out.println("[P2b] SkillsAgentHook.getOrder()=" + skillsOrder
-                + " HumanInTheLoopHook.getOrder()=" + hitlOrder);
+        // 真正的排序主键是 HookPosition（由 @HookPositions 注解决定），getOrder() 只在同 position 内生效
+        List<String> skillsPositions = Arrays.stream(skillsHook.getHookPositions()).map(Enum::name).toList();
+        List<String> hitlPositions = Arrays.stream(hitlHook.getHookPositions()).map(Enum::name).toList();
+        System.out.println("[P2b] SkillsAgentHook.getOrder()=" + skillsOrder + " positions=" + skillsPositions
+                + " | HumanInTheLoopHook.getOrder()=" + hitlOrder + " positions=" + hitlPositions);
 
-        // 两者都实现 Prioritized，执行序由 getOrder() 决定而非 hooks List 下标
+        // getOrder() 平序（同为 AgentHook/ModelHook 继承的常量 0）→ 不能靠 order 值定序，
+        // 但两者 position 不同，框架按 position 分组，顺序由此确定，与 hooks List 下标无关
         assertTrue(skillsOrder >= 0 && hitlOrder >= 0, "P2b：两个 hook 的 getOrder() 必须可比较");
+        assertEquals(0, skillsOrder, "P2b：getOrder() 平序为 0 是框架现状，若变化需重新评估定序假设");
+        assertEquals(0, hitlOrder, "P2b：getOrder() 平序为 0 是框架现状，若变化需重新评估定序假设");
+        assertEquals(List.of("BEFORE_AGENT"), skillsPositions,
+                "P2b：技能注入须在 agent 前执行，否则工具清单未就绪");
+        assertEquals(List.of("AFTER_MODEL"), hitlPositions,
+                "P2b：HITL 须在模型轮后执行，否则拿不到 tool_calls");
+        assertNotEquals(skillsPositions, hitlPositions,
+                "P2b：两者 position 必须不同——getOrder() 平序时 position 是唯一定序依据");
         assertNotNull(hitlHook.getName(), "P2b：HITL hook 必须有稳定名字用于图节点命名");
     }
 
