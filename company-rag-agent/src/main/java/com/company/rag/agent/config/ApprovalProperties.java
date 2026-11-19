@@ -42,4 +42,19 @@ public class ApprovalProperties {
      * <p>计数在抢占成功时递增（不是失败时），避免异常路径漏计导致无限重试。
      */
     private int maxResumeAttempts = 3;
+
+    /**
+     * 孤儿 checkpoint 的保留天数（{@code CheckpointReclaimJob} 用）。
+     * <p>判定基准是 {@code GraphCheckpoint.saved_at}：超过该天数仍未释放的 agent thread 视为孤儿
+     * （用户关掉页面、续跑失败后不再回来等）。设得过短会删掉「用户隔天回来继续」的正常挂起点。
+     */
+    private int checkpointRetentionDays = 7;
+
+    /**
+     * 僵尸 {@code RUNNING} 的判定分钟数（{@code CheckpointReclaimJob} 用）。
+     * <p>基准是 {@code resume_started_at}（续跑开始时刻），<b>不是</b> {@code decided_at}：
+     * 用决策时刻会把「决策后延迟续跑」误判为僵尸并放行第二条续跑，导致高危工具重复执行。
+     * <p>取值必须大于续跑流的总超时（{@code overallTimeoutMinutes}），否则会误杀正在执行的续跑。
+     */
+    private int resumeZombieMinutes = 5;
 }

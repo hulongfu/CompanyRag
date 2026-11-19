@@ -6,6 +6,8 @@ import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.mapper.TenantMapper;
 import com.company.rag.tenant.model.Tenant;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -28,26 +30,46 @@ import java.util.concurrent.TimeUnit;
  * 双非空才进入租户分支（SET search_path），{@code TenantLineHandler} 又取 tenantId 追加条件。
  * 因此必须【同时 setSchema + setTenantId】，只 setSchema 会落 public + tenant_id=null 致查不到。
  * 遍历时用 {@code public.sys_tenant}（ignoreTable 豁免，反查可靠）取 schemaName→tenantId。
+ *
+ * <p><b>多实例互斥（spec §6.6-2）</b>：每个租户的收敛前先取 Redisson 锁
+ * {@code rag:lock:approval:converge:{tenantId}}，{@code tryLock(0, 30s)} —— waitTime=0
+ * 表示拿不到立即跳过本轮（其他实例正在收敛），leaseTime=30s 不启看门狗（异常持有不会留下永久锁）。
+ * 单条更新走 {@link ToolApprovalRequestMapper#convergeTimeout} 的条件更新
+ * （{@code WHERE status='PENDING'}），即使锁因 Redis 失效而失守，也不会把已决策的终态覆盖回 DENIED。
+ *
+ * <p><b>超时不跑续跑流（spec §6.6-1）</b>：本器是 30s 单线程调度器，在其中同步跑 {@code graph.stream}
+ * 会阻塞调度线程、拖垮所有租户的收敛。GRAPH 单超时只置 {@code DENIED + resume_state='NONE'}，
+ * 由前端 {@code decision} 轮询拿到 {@code resumeReady=true} 后自行发起续跑（注入 REJECTED 让 graph
+ * 走完并释放线程）；用户长时间不回来由 {@code CheckpointReclaimJob} 兜底回收 checkpoint。
  */
 @Slf4j
 @Component
 public class ToolApprovalConverger {
 
+    /** 收敛任务的多实例互斥锁前缀（按租户加锁，不同租户互不阻塞）。 */
+    static final String CONVERGE_LOCK_PREFIX = "rag:lock:approval:converge:";
+
+    /** 锁租约（秒）。任务实际耗时须远小于此值，超时即视为异常实例并已放弃本轮。 */
+    private static final long LOCK_LEASE_SECONDS = 30L;
+
     private final ToolApprovalRequestMapper mapper;
     private final ApprovalProperties props;
     private final TenantMapper tenantMapper;
     private final JdbcTemplate jdbcTemplate;
+    private final RedissonClient redissonClient;
 
     private ScheduledExecutorService scheduler;
 
     public ToolApprovalConverger(ToolApprovalRequestMapper mapper,
                                  ApprovalProperties props,
                                  TenantMapper tenantMapper,
-                                 JdbcTemplate jdbcTemplate) {
+                                 JdbcTemplate jdbcTemplate,
+                                 RedissonClient redissonClient) {
         this.mapper = mapper;
         this.props = props;
         this.tenantMapper = tenantMapper;
         this.jdbcTemplate = jdbcTemplate;
+        this.redissonClient = redissonClient;
     }
 
     @PostConstruct
@@ -68,6 +90,7 @@ public class ToolApprovalConverger {
      * 遍历所有租户 schema，把超时的 PENDING 单置为 DENIED。
      * 每个 schema：先经 public.sys_tenant 反查 tenantId（在未 set 上下文时查询，命中 public），
      * 再 setSchema + setTenantId 双上下文使 Mapper 命中正确租户 schema，finally clear。
+     * <p>单个租户异常只跳过该租户，不影响其余租户（否则一个坏 schema 会让全部租户的审批永不收敛）。
      */
     void converge() {
         List<String> schemaNames;
@@ -89,32 +112,73 @@ public class ToolApprovalConverger {
                     log.warn("[APPROVAL] schema {} 在 sys_tenant 无对应租户，跳过", schema);
                     continue;
                 }
-                Long tenantId = tenant.getId();
-
-                // 双上下文（拦截器要求 schema+tenantId 双非空才走租户分支），try-finally clear
-                TenantContext.setSchema(schema);
-                TenantContext.setTenantId(tenantId);
-                try {
-                    LocalDateTime threshold = LocalDateTime.now().minusSeconds(props.getTimeoutSeconds());
-                    List<ToolApprovalRequest> expired = mapper.selectList(
-                            new LambdaQueryWrapper<ToolApprovalRequest>()
-                                    .eq(ToolApprovalRequest::getStatus, ToolApprovalStatus.PENDING)
-                                    .lt(ToolApprovalRequest::getRequestedAt, threshold));
-                    for (ToolApprovalRequest row : expired) {
-                        row.setStatus(ToolApprovalStatus.DENIED);
-                        row.setResult("审批超时(" + props.getTimeoutSeconds() + "s)，已自动拒绝");
-                        row.setDecidedAt(LocalDateTime.now());
-                        mapper.updateById(row);
-                        log.info("[APPROVAL] 超时转 DENIED id={}, tool={}, tenantId={}", row.getId(), row.getToolName(), tenantId);
-                    }
-                } finally {
-                    TenantContext.clear();
-                }
+                convergeWithLock(schema, tenant.getId());
             } catch (Exception e) {
                 log.warn("[APPROVAL] schema {} 收敛异常（跳过，不影响下次）：{}", schema, e.getMessage());
                 TenantContext.clear(); // 确保上下文清理
             }
         }
+    }
+
+    /**
+     * 取到租户级分布式锁后收敛；拿不到锁说明其他实例正在收敛，直接跳过本轮。
+     * 锁在 {@code finally} 中按 {@code isHeldByCurrentThread()} 判定后释放，避免误释放他人锁。
+     */
+    private void convergeWithLock(String schema, Long tenantId) throws InterruptedException {
+        RLock lock = redissonClient.getLock(CONVERGE_LOCK_PREFIX + tenantId);
+        boolean locked = lock.tryLock(0L, LOCK_LEASE_SECONDS, TimeUnit.SECONDS);
+        if (!locked) {
+            log.debug("[APPROVAL] 收敛锁被其他实例持有，跳过本轮 tenantId={}", tenantId);
+            return;
+        }
+        try {
+            convergeTenant(schema, tenantId);
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    /**
+     * 收敛单个租户：超时 PENDING → DENIED（GRAPH 单同时把 resume_state 复位为 NONE 以放行续跑）。
+     *
+     * <p>租户上下文双设（schema + tenantId），try-finally clear。
+     *
+     * @return 实际收敛（影响行数 &gt; 0）的审批单数量
+     */
+    int convergeTenant(String schema, Long tenantId) {
+        // 双上下文（拦截器要求 schema+tenantId 双非空才走租户分支），try-finally clear
+        TenantContext.setSchema(schema);
+        TenantContext.setTenantId(tenantId);
+        try {
+            LocalDateTime threshold = LocalDateTime.now().minusSeconds(props.getTimeoutSeconds());
+            List<ToolApprovalRequest> expired = mapper.selectList(
+                    new LambdaQueryWrapper<ToolApprovalRequest>()
+                            .eq(ToolApprovalRequest::getStatus, ToolApprovalStatus.PENDING)
+                            .lt(ToolApprovalRequest::getRequestedAt, threshold));
+            int converged = 0;
+            for (ToolApprovalRequest row : expired) {
+                // 条件更新：影响 0 行 = 该单在本轮扫描后被人工决策，绝不能覆盖其终态
+                String mode = row.getApprovalMode() == null
+                        ? ToolApprovalService.MODE_SYNC : row.getApprovalMode();
+                int rows = mapper.convergeTimeout(row.getId(), tenantId,
+                        timeoutMessage(props.getTimeoutSeconds()), LocalDateTime.now(), mode);
+                if (rows > 0) {
+                    converged++;
+                    log.info("[APPROVAL] 超时转 DENIED id={}, tool={}, mode={}, tenantId={}",
+                            row.getId(), row.getToolName(), mode, tenantId);
+                }
+            }
+            return converged;
+        } finally {
+            TenantContext.clear();
+        }
+    }
+
+    /** 超时拒绝文案（与 {@code ToolApprovalService.await} 的超时文案同口径）。 */
+    private static String timeoutMessage(long timeoutSeconds) {
+        return "审批超时(" + timeoutSeconds + "s)，已自动拒绝";
     }
 
     @PreDestroy

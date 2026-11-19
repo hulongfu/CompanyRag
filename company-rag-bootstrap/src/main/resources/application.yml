@@ -275,6 +275,12 @@ agent:
     poll-interval-ms: ${AGENT_APPROVAL_POLL_INTERVAL:2000}
     # 高危工具兜底集（逗号分隔工具名）：即便未声明 requiresApproval 也强制审批
     high-risk-tools: ${AGENT_APPROVAL_HIGH_RISK_TOOLS:execute}
+    # GRAPH 通道续跑重试上限：达到后 resumeReady 恒 false、抢占影响 0 行
+    max-resume-attempts: ${AGENT_APPROVAL_MAX_RESUME_ATTEMPTS:3}
+    # 孤儿 checkpoint 保留天数：超过则回收（按 GraphCheckpoint.saved_at 判定）
+    checkpoint-retention-days: ${AGENT_APPROVAL_CHECKPOINT_RETENTION_DAYS:7}
+    # 僵尸 RUNNING 判定分钟数：按 resume_started_at（续跑开始时刻）判定，必须大于续跑流总超时
+    resume-zombie-minutes: ${AGENT_APPROVAL_RESUME_ZOMBIE_MINUTES:5}
 
 # 代码搜索工具配置
 app:

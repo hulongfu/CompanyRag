@@ -6,7 +6,10 @@ import com.alibaba.cloud.ai.graph.action.InterruptionMetadata.ToolFeedback;
 import com.alibaba.cloud.ai.graph.action.InterruptionMetadata.ToolFeedback.FeedbackResult;
 import com.company.rag.agent.checkpoint.ResumeInputs;
 import com.company.rag.agent.executor.StreamingAgentExecutor;
+import com.company.rag.agent.service.AgentResult;
+import com.company.rag.agent.service.AgentResult;
 import com.company.rag.agent.service.RagAgentService;
+import com.company.rag.agent.stream.AgentStreamEvent;
 import com.company.rag.agent.stream.TenantStreamContext;
 import com.company.rag.common.tool.ToolCallRecorder;
 import com.company.rag.tenant.context.TenantContext;
@@ -371,5 +374,125 @@ class AgentApprovalResumeServiceTest {
 
         assertNotSame(first.snapshot(), second.snapshot());
         assertEquals(first.snapshot().getUserId(), second.snapshot().getUserId());
+    }
+
+    // ---------- 审批单终态回填（§7-9 补偿回滚 / §6.5 成功回填） ----------
+
+    @Test
+    void resume_whenStreamDone_marksBatchExecutedAndResumeDone() {
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.just(AgentStreamEvent.done(AgentResult.builder().answer("答案").build())));
+
+        service.resume(command()).events().collectList().block();
+
+        verify(mapper).markResumeDone(TENANT_ID, THREAD_ID);
+        verify(mapper, never()).markResumeFailed(any(), anyString());
+    }
+
+    @Test
+    void resume_whenStreamSuspendedAgain_marksFailedSoNextRoundCanResume() {
+        // 再次挂起时新单是 NONE，但旧单仍停在 RUNNING；isResumeReady「任一单不满足即 false」，
+        // 不把旧单打回 FAILED，该轮 thread 就永久无法再次续跑
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.just(AgentStreamEvent.suspended(THREAD_ID)));
+
+        service.resume(command()).events().collectList().block();
+
+        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID);
+        verify(mapper, never()).markResumeDone(any(), anyString());
+    }
+
+    @Test
+    void resume_whenStreamErrors_marksFailedForRetry() {
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.error(new IllegalStateException("graph 执行失败")));
+
+        ResumeStream stream = service.resume(command());
+
+        assertThrows(IllegalStateException.class, () -> stream.events().collectList().block());
+        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID);
+    }
+
+    @Test
+    void resume_whenStreamCancelled_leavesRunningForZombieReclaimInsteadOfFailing() {
+        // 客户端断开只终止订阅，池线程上的 graph 可能仍在执行工具；
+        // 此处若置 FAILED 会立刻放行第二条续跑 → 高危工具执行两次
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.<AgentStreamEvent>never());
+
+        reactor.core.Disposable subscription = service.resume(command()).events().subscribe();
+        subscription.dispose();
+
+        verify(mapper, never()).markResumeFailed(any(), anyString());
+        verify(mapper, never()).markResumeDone(any(), anyString());
+    }
+
+    @Test
+    void resume_whenStreamBuildFailsAfterClaim_marksFailedInsteadOfStuckRunning() {
+        // 抢占成功后建流失败（池满）：不回填就会停在 RUNNING，前端 resumeReady 恒 false，
+        // 该轮审批只能等僵尸回收才可能重试
+        doThrow(new RejectedExecutionException("pool saturated")).when(streamingAgentExecutor)
+                .executeStream(anyList(), any(), any(), any(), any(), any(), any(), any(), anyLong(), anyLong());
+
+        assertThrows(RejectedExecutionException.class, () -> service.resume(command()));
+
+        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID);
+    }
+
+    @Test
+    void resume_whenClaimLost_neverWritesBackOthersBatch() {
+        // 抢占影响 0 行 = 单属于并发抢到的那台实例，按 threadId 整批回填会打断别人的续跑
+        when(mapper.claimResume(any(), anyString(), any(), anyInt())).thenReturn(0);
+
+        assertThrows(IllegalStateException.class, () -> service.resume(command()));
+
+        verify(mapper, never()).markResumeFailed(any(), anyString());
+        verify(mapper, never()).markResumeDone(any(), anyString());
+    }
+
+    @Test
+    void resume_whenWriteBackFails_doesNotBreakStream() {
+        when(mapper.markResumeDone(any(), anyString())).thenThrow(new RuntimeException("DB 抖动"));
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.just(AgentStreamEvent.done(AgentResult.builder().answer("答案").build())));
+
+        List<AgentStreamEvent> events = service.resume(command()).events().collectList().block();
+
+        // SSE 已开写，回填异常不能穿透成流错误（否则前端已渲染的答案被打断）
+        assertEquals(1, events.size());
+    }
+
+    @Test
+    void markResumeDoneSql_neverPromotesPendingOrDeniedToExecuted() throws Exception {
+        // EXECUTED 在反馈重建里等价于「批准」：把新一轮 PENDING 单或 DENIED 单打成 EXECUTED
+        // 等于下一轮续跑自动批准高危工具，故 CASE 必须限定源状态
+        String sql = resumeWriteBackSql("markResumeDone");
+        assertTrue(sql.contains("status IN ('APPROVED', 'EXECUTED')"), sql);
+        assertTrue(sql.contains("ELSE status END"), "非批准态必须保持原状态：" + sql);
+        assertTrue(sql.contains("resume_state = 'DONE'"), sql);
+    }
+
+    @Test
+    void markResumeFailedSql_keepsStatusForRetry() throws Exception {
+        String sql = resumeWriteBackSql("markResumeFailed");
+        assertTrue(sql.contains("resume_state = 'FAILED'"), sql);
+        assertTrue(!sql.contains("SET status"), "status 必须保持 APPROVED 以便重试：" + sql);
+    }
+
+    private static String resumeWriteBackSql(String methodName) throws Exception {
+        for (java.lang.reflect.Method m : ToolApprovalRequestMapper.class.getDeclaredMethods()) {
+            if (m.getName().equals(methodName)) {
+                org.apache.ibatis.annotations.Update update =
+                        m.getAnnotation(org.apache.ibatis.annotations.Update.class);
+                assertNotNull(update, methodName + " 应为 @Update");
+                return String.join(" ", update.value());
+            }
+        }
+        throw new AssertionError("Mapper 上找不到方法：" + methodName);
     }
 }

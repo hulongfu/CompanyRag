@@ -7,6 +7,7 @@ import com.company.rag.agent.checkpoint.ResumeInputs;
 import com.company.rag.agent.executor.StreamingAgentExecutor;
 import com.company.rag.agent.service.RagAgentService;
 import com.company.rag.agent.stream.AgentStreamEvent;
+import com.company.rag.agent.stream.AgentStreamEventType;
 import com.company.rag.agent.stream.TenantStreamContext;
 import com.company.rag.common.tool.ToolCallRecorder;
 import com.company.rag.tenant.context.TenantContext;
@@ -70,6 +71,9 @@ public class AgentApprovalResumeService {
      * @throws CallNotPermittedException 熔断打开（出口 B，由 Controller 降级为 200 + body code）
      */
     public ResumeStream resume(ResumeCommand command) {
+        // 抢占是否已生效：只有抢到过才允许回填 FAILED。未抢到（影响 0 行）时单属于别的实例，
+        // 回填会按 threadId 整批打断别人正在跑的续跑。
+        boolean claimed = false;
         try {
             List<ToolApprovalRequest> rows = loadAndAuthorize(command);
             ToolApprovalRequest first = rows.get(0);
@@ -78,8 +82,17 @@ public class AgentApprovalResumeService {
             snapshot.apply();
             requireResumeReady(command.threadId());
             claimBatch(first);
+            claimed = true;
             RunnableConfig config = buildConfig(command.threadId(), rows, snapshot);
             return startStream(command, first, config, snapshot, requireQueryText(rows));
+        } catch (RuntimeException e) {
+            // 抢占成功之后、流建好之前的任何同步异常（query_text 缺失 / 建流失败 / 池满 / 熔断）
+            // 都必须把整批单打回 FAILED：否则停在 RUNNING，前端 resumeReady 恒 false，
+            // 只能等僵尸回收，期间该轮审批完全不可重试（§7-9 补偿回滚）
+            if (claimed) {
+                writeBackResumeOutcome(command.headerTenantId(), command.threadId(), false);
+            }
+            throw e;
         } finally {
             // 与 Controller 的 finally 构成双重清理，实测无害：池线程靠 ctx 自建上下文，
             // 落库回调自带 snapshot.apply()，两侧都不依赖请求线程 ThreadLocal
@@ -218,7 +231,7 @@ public class AgentApprovalResumeService {
         long start = System.nanoTime();
         try {
             // messages 传空：resume 链路的对话历史只能来自 checkpoint；resumeInputs 非 null 即走续跑分支
-            Flux<AgentStreamEvent> events = streamingAgentExecutor.executeStream(
+            Flux<AgentStreamEvent> events0 = streamingAgentExecutor.executeStream(
                     List.of(), row.getSessionId(), command.threadId(), config, new ResumeInputs(Map.of()),
                     command.cancelled(), TenantStreamContext.forResume(snapshot),
                     ragAgentService.getStreamExecutorPool(),
@@ -227,10 +240,81 @@ public class AgentApprovalResumeService {
             circuitBreaker.onSuccess(System.nanoTime() - start, TimeUnit.NANOSECONDS);
             log.info("[APPROVAL-RESUME] 续跑建流成功 | threadId={} tenantId={}",
                     command.threadId(), row.getTenantId());
+            Flux<AgentStreamEvent> events = withResumeWriteBack(
+                    events0, row.getTenantId(), command.threadId(), snapshot);
             return new ResumeStream(events, queryText, snapshot, row.getRequesterUserId(), row.getSessionId());
         } catch (RuntimeException e) {
             circuitBreaker.onError(System.nanoTime() - start, TimeUnit.NANOSECONDS, e);
             throw e;
+        }
+    }
+
+    /**
+     * 给续跑流挂上审批单终态回填（spec §6.5 续跑成功整批回填 + §7-9 补偿回滚）。
+     *
+     * <p><b>为什么必须在 Service 内做</b>：回填要按 {@code thread_id} 整批改 {@code resume_state}，
+     * 只有这里持有 Mapper；且 web 模块不得反向依赖 agent 的 Mapper。
+     *
+     * <p><b>{@code SUSPENDED} 也走失败回填</b>：再次挂起时新落的单是 {@code resume_state='NONE'}，
+     * 但<b>旧单仍停在 {@code RUNNING}</b>。{@code isResumeReady} 是「任一单不满足即 false」，
+     * 旧单不复位会让该轮 thread 永久无法再次续跑。回填成 {@code FAILED} 后新旧单都落在
+     * {@code ('NONE','FAILED')} 集合内，下一轮决策可继续续跑。
+     *
+     * <p>回填自身异常只记日志、不改变流：SSE 已开写，异常穿透会破坏前端已渲染的答案（I4 同源约束）。
+     */
+    private Flux<AgentStreamEvent> withResumeWriteBack(Flux<AgentStreamEvent> events,
+                                                       Long tenantId,
+                                                       String threadId,
+                                                       TenantContextSnapshot snapshot) {
+        // 流可能由池线程终止，回填前必须自带租户上下文，不能依赖订阅线程的残留
+        return events
+                .doOnNext(event -> {
+                    if (event.type() == AgentStreamEventType.DONE) {
+                        writeBackResumeOutcome(tenantId, threadId, true, snapshot);
+                    } else if (event.type() == AgentStreamEventType.SUSPENDED) {
+                        writeBackResumeOutcome(tenantId, threadId, false, snapshot);
+                    }
+                })
+                .doOnError(e -> writeBackResumeOutcome(tenantId, threadId, false, snapshot));
+        // 故意不挂 doOnCancel：客户端断开只终止 SSE 订阅，池线程上的 graph 可能仍在执行工具。
+        // 此时置 FAILED 会立刻放行第二条续跑 → 高危工具执行两次。留给僵尸回收按
+        // resume_started_at 超时兜底（默认 5 分钟），宁慢不可重。
+    }
+
+    /**
+     * 审批单终态回填。
+     *
+     * @param success true → {@code status='EXECUTED', resume_state='DONE'}；
+     *                false → 仅 {@code resume_state='FAILED'}，{@code status} 保持 {@code APPROVED} 以便重试
+     */
+    private void writeBackResumeOutcome(Long tenantId, String threadId, boolean success) {
+        writeBackResumeOutcome(tenantId, threadId, success, null);
+    }
+
+    private void writeBackResumeOutcome(Long tenantId, String threadId, boolean success,
+                                        TenantContextSnapshot snapshot) {
+        try {
+            if (snapshot != null) {
+                snapshot.apply();
+            }
+            if (success) {
+                int rows = mapper.markResumeDone(tenantId, threadId);
+                log.info("[APPROVAL-RESUME] 续跑成功回填 EXECUTED | threadId={} tenantId={} rows={}",
+                        threadId, tenantId, rows);
+            } else {
+                int rows = mapper.markResumeFailed(tenantId, threadId);
+                log.warn("[APPROVAL-RESUME] 续跑未正常结束，整批置 FAILED 以便重试 | threadId={} tenantId={} rows={}",
+                        threadId, tenantId, rows);
+            }
+        } catch (Exception e) {
+            // 回填失败不能影响流；状态残留由 CheckpointReclaimJob 的僵尸回收兜底
+            log.error("[APPROVAL-RESUME] 审批单回填失败，将由僵尸回收兜底 | threadId={} tenantId={} success={}",
+                    threadId, tenantId, success, e);
+        } finally {
+            if (snapshot != null) {
+                // 只有本方法自己 apply() 过才负责清理，避免清掉调用方（请求线程）的上下文
+                TenantContext.clear();
+            }
         }
     }
 }

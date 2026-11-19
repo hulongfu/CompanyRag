@@ -1,4 +1,4 @@
-# Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 实施计划 v10
+# Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 实施计划 v11
 
 Spec: `docs/superpowers/specs/2026-11-11-agent-tool-approval-async-hip-design.md`（v3.15，Task 2 完成后回写）
 对象：本文件 v1（170 行 / 2026-11-14）经独立评审，按评审 §4 出 v2。v1 骨架已被确认有效，本次修订聚焦评审三 🔴（A1 探针定位、A2 门禁遗漏、A3 清单↔任务漏项）+ B/C 措辞；经独立复评（1 🔴 / 5 🟡 / 3 🟢）后再收敛，出 v3：修正 `GraphCoreApiProbeTest` 载体「已就位」误述（实测仅 1 个反射 `@Test`，8 组 A 组探针<sub>（v3 措辞，v5 起统一为「8 个独立 `@Test` 方法」）</sub>需在 Task 1 新增）、定稿载体、澄清 B 组 P0 处置对 spec §11:1 的偏离、补齐 Task 6 三处 `@Validated` 明细与 Task 3/5 标题同步；经独立复评（首次零 🔴，余 3 🟡 / 2 🟢）再收口，出 v4：统一 B 组 4 项 P0 首绿时点为「Task 5 完成后」、把对 spec §11:1 的偏离补全为「时间顺序 + 失败处置」两项、将探针验收改为可观测的独立 `@Test` 方法数（`Tests run: 9 / 4`）、为 A 组补 Task 8 复跑命令并在映射表登记 `AgentApprovalResumeProbeTest`；经独立复评（发现新 🔴 L1）再收口，出 v5：A 组探针所需 `HumanInTheLoopHook`/`SkillsAgentHook` 仅存于 agent-framework jar、graph-core 不含，故给 `company-rag-workflow/pom.xml` 补 AF **test** 依赖（版本由 BOM 1.1.2.2 锁定）以补齐探针载体 classpath，同时统一「8 个独立 `@Test`」口径并收紧 `:18` 载体分工表述；经独立复评（发现新 🟡 M1 与 3 项 🟢）再收口，出 v6：为 Task 1 明细补「第 0 步：按 #38 补 AF test 依赖并跑 `dependency:build-classpath` 验双 jar」、把 `:15`/`:18` 的「现补/已由…补齐」改为与「#38 所属 Task 1」一致的将来时表述、微调 `:11` 首句偏离声明措辞、将命令清单引用改为「窄验证命令清单」锚点（避免行号漂移）——即将 L1 的四项实证固化为计划内可复现自测；经独立复评（0 🔴 / 1 🟡 Q1 / 3 🟢）再收口，出 v7：按 Q1 把 Task 1 第 0 步命令改为带 `-Dmdep.outputFile=/tmp/wf-cp.txt`（-q 下无 outputFile 会输出 0 字节而不可观测）+ `tr ';' '\n' | grep` 判据「恰好 2 行命中 AF+GC」、把 `:18`「已覆盖」改为将来时的「补完后将覆盖」、校订 `:4` 修订链的锚点归属与版本对——将 L1 实证固化为**可复现且可观测**的自测；出 v8：Task 1 实跑后回写（载体改为新建 `AgentFrameworkHooksProbeTest` 10 个 `@Test`、前置决策 ③ 撤销强制 `ReplaceStrategy`、验收改为 `Tests run: 10`）；出 v9：补 P2a′/P2b 加强探针闭环 spec §12 两项 🟡 待复核（载体 11 个 `@Test`、验收 `Tests run: 11`，并纠正「hook 定序靠注册顺序」的错误表述）；出 v10：Task 2 实跑后回写（`ToolApprovalDdlConsistencyTest` 拆 bootstrap/tenant 两份、占位符与索引断言改为等价形式、workflow 侧 `TenantAwareDataSource` 改 `@Deprecated` 子类壳而非删除、新增跨模块 install 构建约束），详见文末「修订记录」。
@@ -243,3 +243,24 @@ v8 遗留两项待复核（落库兜底口径、hook 定序）。本轮补两个
 | P2b hook 定序 | 「顺序靠**注册顺序**，非 order 值，Task 3 装配时注意」 | 加强 P2b 断言：技能 `getOrder()=0, positions=[BEFORE_AGENT]`；HITL `getOrder()=0, positions=[AFTER_MODEL]`。字节码 `ReactAgent.filterHooksByPosition` 先按 position 分组、组内按 `getOrder()` 稳定排序 | **v8 表述有误**。定序主键是 `HookPosition`，两者分属不同阶段，**与 hooks List 注册顺序无关**；Task 3 装配**无需**为定序操心 |
 
 **未变更**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 32 项 / 32 处签名影响 / `ResumeStream` 5 字段 / §5.4.3.2 七处签名表 / B 组 4 个 P0 首绿时点（Task 5 完成后）。**本轮无生产代码改动、无新增依赖**。
+
+### v10 → v11（Task 7 实跑后回写）
+
+Task 7 落地完成，全部窄跑绿 + `bash scripts/verify.sh` **exit=0**。六处与计划原文的偏差/补强：
+
+| 项 | 计划原文 | 实际落地 | 影响 |
+|---|---|---|---|
+| 续跑终态回填 | Task 5 未列，Task 7 只要求「补偿回滚（§7-9）」单测 | `markResumeDone`/`markResumeFailed` 在 Mapper 已定义但**全仓 0 调用点**（Task 5 遗留缺口）→ 本 Task 在 `AgentApprovalResumeService` 补 `markResumeFinished` 回填，并用 `claimed` 标志覆盖「抢占生效后、建流前」的同步异常整批打回 `FAILED` | 不补则续跑成功后单永久停 `RUNNING`，5 分钟后被 `reclaimZombieResume` 打回 `FAILED` **反而放行二次续跑**（高危工具重复执行）。§7-9 是真实缺口，不是仅补测试 |
+| `markResumeDone` 谓词 | 按 `thread_id` 整批置 `EXECUTED` | 加 `status` 条件：`CASE WHEN status IN ('APPROVED','EXECUTED') THEN 'EXECUTED' ELSE status END` | 续跑过程中**再次挂起**会新增 `PENDING` 单，无条件回填会把新单误标 `EXECUTED`，下轮 resume 当 `APPROVED` 自动批准 |
+| 收敛器与续跑流 | 「超时**不跑**续跑流」（`:154`） | 落地同原文：GRAPH 单超时置 `DENIED + resume_state='NONE'`，由前端 `decision` 轮询到 `resumeReady=true` 自行发起续跑，checkpoint 由 `CheckpointReclaimJob` 兜底 | 收敛器是 30s **单线程**调度器，在其中同步跑 `graph.stream` 会阻塞调度、拖垮所有租户 |
+| 租户遍历的上下文写法 | 未指定 | 每租户**同时** `setSchema` + `setTenantId`；schemaName→tenantId 由 `public.sys_tenant` 反查（`ignoreTable` 豁免） | `TenantSchemaInterceptor` 要求 schema 与 tenantId **双非空**才进租户分支，只 `setSchema` 会落 `public` + `tenant_id=null` 致查不到（**静默空跑**，最难查的一类红灯） |
+| Redisson 锁参数 | 只写「Redisson 锁」 | `tryLock(0, 30s)`：waitTime=0 拿不到立即跳过本轮，leaseTime=30s **不启看门狗**；收敛/回收分键（`rag:lock:approval:converge:` / `rag:lock:checkpoint:reclaim:`） | 异常实例不会留下永久锁；两类任务互不阻塞。锁失守（Redis 故障）时仍由条件更新 `WHERE status='PENDING'` 兜住终态不被覆盖 |
+| 僵尸判定基准 | 「按 `resume_started_at` 超 5 分钟」（`:155`） | 落地同原文，另补 `resume-zombie-minutes` 可配 + 注释写明「必须大于续跑流总超时」 | 用 `decided_at` 判定即 §7-22 的误杀路径 → 放行第二条续跑 |
+
+**新增配置**：`ApprovalProperties` +`checkpointRetentionDays`(7)/`resumeZombieMinutes`(5)；`application.yml` 补 `max-resume-attempts`/`checkpoint-retention-days`/`resume-zombie-minutes` 三项环境变量注入。
+
+**§7 七项验收载体**：§7-4 与 §6.6-1 → `ToolApprovalConvergerTest`（11）；§7-8/§7-21/§7-22/§7-23 → `CheckpointReclaimJobTest`（16）；§7-9 → `AgentApprovalResumeServiceTest`（28，含成功回填与补偿回滚）；§7-16 → 新增 `company-rag-bootstrap/.../SchemaMigrationToolApprovalInterruptTest`（4：per-schema 失败不中断 + 汇总 fail-fast + 非法 schema 名跳过 + 逐条执行不拼串）。
+
+**实测**：agent `Tests run: 147`、web `51`、workflow `12`（含 A 组探针 11）、tenant `21`、bootstrap `11`、rag `14`，全 `Failures: 0, Errors: 0`；六模块 `test-compile` 通过；`bash scripts/verify.sh` → **exit=0**。
+
+**未变更**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 32 项 / 32 处签名影响 / `ResumeStream` 5 字段 / §5.4.3.2 七处签名表。**本轮新增依赖仅 `redisson-spring-boot-starter`（版本由根 pom 锁定，与 rag 模块同 starter，风险点 8 已核）**。

@@ -1,6 +1,7 @@
 package com.company.rag.agent.approve;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.List;
 import org.apache.ibatis.annotations.Insert;
@@ -87,11 +88,26 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
                     @Param("startedAt") OffsetDateTime startedAt,
                     @Param("maxAttempts") int maxAttempts);
 
-    /** 续跑成功整批回填：status=EXECUTED、resume_state=DONE。 */
+    /**
+     * 续跑成功整批回填：status=EXECUTED、resume_state=DONE。
+     *
+     * <p><b>比 spec §6.5 的 SQL 多加了 {@code status IN ('APPROVED','EXECUTED')}，是刻意的安全收紧</b>：
+     * <ul>
+     *   <li>{@code toFeedbackResult} 把 {@code EXECUTED} 与 {@code APPROVED} 同等视为「批准」。续跑流
+     *       若以「再次挂起」结束，同一 threadId 会落下新一轮 {@code PENDING} 单，无条件回填会把新单
+     *       直接打成 {@code EXECUTED} —— 等于下一轮续跑<b>自动批准</b>高危工具，审批门被绕过。</li>
+     *   <li>{@code DENIED} 单不进入本条件：被拒绝的工具从未执行，标成 {@code EXECUTED} 会污染审计，
+     *       且同样会被反馈重建逻辑误读为批准。</li>
+     *   <li>{@code EXECUTED} 保留在集合内使回填可幂等重放。</li>
+     * </ul>
+     * {@code resume_state} 仍对整批 GRAPH 单改写（含 DENIED 单）：它表达的是「本轮续跑已终结」，
+     * 与单个工具是否执行无关，也是 {@code resumeReady} 判定所依赖的状态。
+     */
     @Update("""
             UPDATE tool_approval_request
-               SET status = 'EXECUTED',
-                   resume_state = 'DONE'
+               SET resume_state = 'DONE',
+                   status = CASE WHEN status IN ('APPROVED', 'EXECUTED')
+                                 THEN 'EXECUTED' ELSE status END
              WHERE tenant_id = #{tenantId}
                AND thread_id = #{threadId}
                AND approval_mode = 'GRAPH'
@@ -107,4 +123,63 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
                AND approval_mode = 'GRAPH'
             """)
     int markResumeFailed(@Param("tenantId") Long tenantId, @Param("threadId") String threadId);
+
+    /**
+     * 超时收敛的条件更新（替代 {@code updateById}）。
+     *
+     * <p><b>为什么必须带 status 条件</b>：多实例部署下两个收敛器可能同时扫到同一张 PENDING 单，
+     * 无条件的 {@code updateById} 会把期间已被批准并已 {@code EXECUTED} 的终态覆盖回 DENIED，
+     * 或直接重复收敛导致高危工具执行两次。影响 0 行即表示该单已被他人决策，调用方跳过即可。
+     *
+     * <p>{@code approval_mode} 用 {@code COALESCE(...,'SYNC')} 兜住历史行：该列上线前的存量单为 NULL，
+     * 若直接 {@code approval_mode = #{approvalMode}} 会永远匹配不上，使存量 PENDING 单成为孤儿。
+     *
+     * <p>GRAPH 单同时把 {@code resume_state} 复位为 {@code NONE}：超时后前端 {@code decision} 轮询
+     * 需要 {@code resumeReady=true} 才能发起续跑（注入 REJECTED 让 graph 走完并释放线程），
+     * 否则留下永不释放的孤儿 checkpoint。<b>本方法不在收敛线程内跑续跑流</b>——收敛器是 30s
+     * 单线程调度器，同步跑 graph 会拖垮所有租户的收敛。
+     *
+     * @return 影响行数；0 表示该单已被并发决策或模式不符，调用方应跳过
+     */
+    @Update("""
+            UPDATE tool_approval_request
+               SET status = 'DENIED',
+                   result = #{result},
+                   decided_at = #{decidedAt},
+                   resume_state = CASE WHEN approval_mode = 'GRAPH' THEN 'NONE'
+                                       ELSE resume_state END
+             WHERE id = #{id}
+               AND tenant_id = #{tenantId}
+               AND status = 'PENDING'
+               AND COALESCE(approval_mode, 'SYNC') = #{approvalMode}
+            """)
+    int convergeTimeout(@Param("id") Long id,
+                        @Param("tenantId") Long tenantId,
+                        @Param("result") String result,
+                        @Param("decidedAt") LocalDateTime decidedAt,
+                        @Param("approvalMode") String approvalMode);
+
+    /**
+     * 僵尸 {@code RUNNING} 回收：续跑进程崩溃/被 kill 后，把卡在 RUNNING 的 GRAPH 单打回 FAILED，
+     * 使 {@code resumeReady} 恢复（否则前端轮询到超时、该轮审批永久悬挂）。
+     *
+     * <p><b>判定基准只能是 {@code resume_started_at}</b>：{@code decided_at} 是决策时刻，
+     * 「决策后隔很久才续跑」会被误判为僵尸并打回 FAILED，进而放行第二条续跑 —— 高危工具执行两次。
+     *
+     * <p>{@code resume_attempts} 不递增（本次不是真实续跑尝试）；重试上限由 {@link #claimResume}
+     * 的 {@code resume_attempts < maxAttempts} 把关。
+     *
+     * @param threshold 僵尸判定阈值时刻，即 {@code now() - resumeZombieMinutes}
+     * @return 影响行数
+     */
+    @Update("""
+            UPDATE tool_approval_request
+               SET resume_state = 'FAILED'
+             WHERE tenant_id = #{tenantId}
+               AND approval_mode = 'GRAPH'
+               AND resume_state = 'RUNNING'
+               AND resume_started_at < #{threshold}
+            """)
+    int reclaimZombieResume(@Param("tenantId") Long tenantId,
+                            @Param("threshold") OffsetDateTime threshold);
 }

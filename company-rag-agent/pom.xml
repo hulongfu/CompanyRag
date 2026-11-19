@@ -58,6 +58,12 @@
             <groupId>io.github.resilience4j</groupId>
             <artifactId>resilience4j-spring-boot3</artifactId>
         </dependency>
+        <!-- Redisson：审批收敛与 checkpoint 回收任务的多实例互斥锁（版本由根 pom 统一管理，
+             与 company-rag-rag 使用同一 redisson-spring-boot-starter，避免传递冲突） -->
+        <dependency>
+            <groupId>org.redisson</groupId>
+            <artifactId>redisson-spring-boot-starter</artifactId>
+        </dependency>
         <!-- JSqlParser - SQL 语法分析验证 -->
         <!-- 版本必须与 mybatis-plus-jsqlparser 依赖的版本一致 (5.0) -->
         <dependency>
