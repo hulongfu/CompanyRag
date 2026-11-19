@@ -1,0 +1,236 @@
+package com.company.rag.agent.approve;
+
+import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata.ToolFeedback.FeedbackResult;
+import com.company.rag.agent.checkpoint.ResumeInputs;
+import com.company.rag.agent.executor.StreamingAgentExecutor;
+import com.company.rag.agent.service.RagAgentService;
+import com.company.rag.agent.stream.AgentStreamEvent;
+import com.company.rag.agent.stream.TenantStreamContext;
+import com.company.rag.common.tool.ToolCallRecorder;
+import com.company.rag.tenant.context.TenantContext;
+import com.company.rag.tenant.context.TenantContextSnapshot;
+import com.company.rag.tenant.mapper.TenantMapper;
+import com.company.rag.tenant.model.Tenant;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.stereotype.Service;
+import reactor.core.publisher.Flux;
+
+import java.time.OffsetDateTime;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 图挂起后的续跑服务：把 DB 里的审批决策还原成框架 HITL 反馈，复用既有流式链路继续执行。
+ *
+ * <p><b>职责边界（必须守住）</b>：本类只做「鉴权 → 重建租户快照 → 重建 {@code InterruptionMetadata}
+ * → 构造 {@code RunnableConfig}/{@code ResumeInputs} → 调 public {@code executeStream}」。
+ * <b>不读 checkpoint、不碰 graph、不落库</b>：state 重建只发生在
+ * {@code StreamingAgentExecutor.graphStream} 内一次，落库只发生在 {@code ChatController.resume()}
+ * 的 DONE 回调。若在此直接调 graph，会绕过 SSE 事件流、idle/overall 超时与 DONE 事件产出。
+ *
+ * <p><b>为什么鉴权基准要当入参传进来</b>：续跑可能跑在池线程，且 Controller 的 {@code finally}
+ * 会 clear 请求线程上下文，读 {@code TenantContext} 只能读到「请求线程还没被清掉时的残留」；
+ * 从 {@code SecurityContextHolder} 取到的又是审批操作人而非原发起人。故两个基准一律取自
+ * {@link ResumeCommand}，且 {@code tenant_id} 与 {@code requester_user_id} 任一不等都抛
+ * {@link AccessDeniedException}（不区分「不存在」与「无权」，防跨租户探测）。
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class AgentApprovalResumeService {
+
+    /** 与首次链路共用同一个熔断器实例名，保证 resume 与首次请求共享失败率统计。 */
+    private static final String CIRCUIT_BREAKER_NAME = "rag-agent";
+
+    private final CircuitBreakerRegistry circuitBreakerRegistry;
+    private final StreamingAgentExecutor streamingAgentExecutor;
+    private final ToolApprovalRequestMapper mapper;
+    private final ToolApprovalService approvalService;
+    private final RagAgentService ragAgentService;
+    private final TenantMapper tenantMapper;
+    private final ToolCallRecorder recorder;
+
+    /**
+     * 续跑入口（唯一入口，不提供 {@code resume(String)} 重载）。
+     *
+     * @param command 续跑入参载体，含鉴权基准与取消标志
+     * @return 事件流 + 落库元数据
+     * @throws AccessDeniedException    审批单不存在 / 跨租户 / 跨用户（出口 A，HTTP 403）
+     * @throws IllegalStateException    快照重建失败 / 未达续跑条件 / 抢占失败 / {@code query_text} 为空（出口 A，HTTP 500）
+     * @throws CallNotPermittedException 熔断打开（出口 B，由 Controller 降级为 200 + body code）
+     */
+    public ResumeStream resume(ResumeCommand command) {
+        try {
+            List<ToolApprovalRequest> rows = loadAndAuthorize(command);
+            ToolApprovalRequest first = rows.get(0);
+            TenantContextSnapshot snapshot = rebuildSnapshot(first);
+            // 之后所有 Mapper 调用都靠这份快照定位租户 schema，不再依赖请求线程的残留上下文
+            snapshot.apply();
+            requireResumeReady(command.threadId());
+            claimBatch(first);
+            RunnableConfig config = buildConfig(command.threadId(), rows, snapshot);
+            return startStream(command, first, config, snapshot, requireQueryText(rows));
+        } finally {
+            // 与 Controller 的 finally 构成双重清理，实测无害：池线程靠 ctx 自建上下文，
+            // 落库回调自带 snapshot.apply()，两侧都不依赖请求线程 ThreadLocal
+            TenantContext.clear();
+            recorder.clearRecords();
+        }
+    }
+
+    /**
+     * 反查该轮挂起的全部审批单并做归属校验。
+     *
+     * <p>基准全部来自入参：{@code headerTenantId} 来自 {@code X-Tenant-Id}，
+     * {@code currentUserId} 来自登录态，二者都不接受请求体覆盖。
+     */
+    private List<ToolApprovalRequest> loadAndAuthorize(ResumeCommand command) {
+        Long headerTenantId = command.headerTenantId();
+        Long currentUserId = command.currentUserId();
+        if (headerTenantId == null || currentUserId == null || command.threadId() == null) {
+            throw new AccessDeniedException("缺少租户或用户身份，拒绝续跑");
+        }
+        List<ToolApprovalRequest> rows = mapper.selectByThreadId(headerTenantId, command.threadId());
+        if (rows == null || rows.isEmpty()) {
+            throw new AccessDeniedException("审批单不存在或无权访问");
+        }
+        for (ToolApprovalRequest row : rows) {
+            if (!headerTenantId.equals(row.getTenantId()) || !currentUserId.equals(row.getRequesterUserId())) {
+                throw new AccessDeniedException("审批单不存在或无权访问");
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * 用审批单的租户信息重建<b>完整</b>快照。
+     *
+     * <p>{@code userId} 取审批单的 {@code requester_user_id}（原发起人），不是当前操作人——否则续跑
+     * 产生的工具记录与落库对话会归属到审批人。必须走 {@link TenantContextSnapshot#fromMap}：
+     * 7 参构造器是 private，而 {@code of(tenantId, schema)} 只带两个字段，会让后续落库缺 userId/sessionId。
+     */
+    private TenantContextSnapshot rebuildSnapshot(ToolApprovalRequest row) {
+        Tenant tenant = tenantMapper.selectById(row.getTenantId());
+        if (tenant == null || tenant.getSchemaName() == null || tenant.getSchemaName().isBlank()) {
+            throw new IllegalStateException("租户 schema 反查失败，拒绝续跑");
+        }
+        Map<String, Object> snapshotMap = new LinkedHashMap<>();
+        snapshotMap.put("tenantId", row.getTenantId());
+        snapshotMap.put("tenantCode", tenant.getTenantCode());
+        snapshotMap.put("userId", row.getRequesterUserId());
+        snapshotMap.put("schema", tenant.getSchemaName());
+        snapshotMap.put("sessionId", row.getSessionId());
+        // traceId/spanId 只让续跑日志自身可读，不代表跨请求 trace 已串联
+        snapshotMap.put("traceId", MDC.get("traceId"));
+        snapshotMap.put("spanId", MDC.get("spanId"));
+        TenantContextSnapshot snapshot = TenantContextSnapshot.fromMap(snapshotMap);
+        if (snapshot == null) {
+            throw new IllegalStateException("租户快照重建失败，拒绝续跑");
+        }
+        return snapshot;
+    }
+
+    /** 续跑就绪判定（§5.5 唯一判定式）：全部审批单已决策、未被抢占、未超重试上限。 */
+    private void requireResumeReady(String threadId) {
+        if (!approvalService.isResumeReady(threadId)) {
+            throw new IllegalStateException("该轮审批未达到续跑条件：存在未决策单或已在续跑中");
+        }
+    }
+
+    /**
+     * 整批抢占：一条 UPDATE 把该 threadId 的全部 GRAPH 单从 NONE/FAILED 抢到 RUNNING。
+     *
+     * <p>必须整批抢占：逐单抢占会出现「部分抢到、部分没抢到」的半续跑。影响 0 行说明已有实例
+     * 在续跑或已达重试上限，直接放弃本次请求，绝不并发跑第二轮。
+     */
+    private void claimBatch(ToolApprovalRequest row) {
+        int claimed = mapper.claimResume(row.getTenantId(), row.getThreadId(),
+                OffsetDateTime.now(), approvalService.maxResumeAttempts());
+        if (claimed == 0) {
+            throw new IllegalStateException("该轮审批已在续跑中或已达重试上限，本次续跑被拒绝");
+        }
+    }
+
+    /**
+     * 用审批单重建框架的 HITL 反馈：每个需审批 tool_call 一条，一条不缺，否则 graph 无法走完整批工具。
+     *
+     * <p>{@code arguments} 是落库的脱敏副本：HITL 只用它做匹配与日志，工具真实执行读的是
+     * state 里的原始 tool_call，故脱敏不影响执行正确性。
+     */
+    private RunnableConfig buildConfig(String threadId, List<ToolApprovalRequest> rows,
+                                       TenantContextSnapshot snapshot) {
+        InterruptionMetadata.Builder feedback = InterruptionMetadata.builder();
+        for (ToolApprovalRequest row : rows) {
+            feedback.addToolFeedback(InterruptionMetadata.ToolFeedback.builder()
+                    .id(row.getToolCallId())
+                    .name(row.getToolName())
+                    .arguments(row.getArgsJson())
+                    .result(toFeedbackResult(row.getStatus()))
+                    .description(row.getResult())
+                    .build());
+        }
+        // HITL 场景只能用 addHumanFeedback：withResume()/resume() 写入的是字符串 "placeholder"，
+        // hook 的 instanceof InterruptionMetadata 校验必然失败
+        return RunnableConfig.builder()
+                .threadId(threadId)
+                .addHumanFeedback(feedback.build())
+                .addMetadata(TenantContextSnapshot.METADATA_KEY, snapshot)
+                .build();
+    }
+
+    /** DB 词汇 DENIED 映射为框架词汇 REJECTED；APPROVED/EXECUTED 均为 APPROVED。 */
+    private static FeedbackResult toFeedbackResult(String status) {
+        return ToolApprovalStatus.DENIED.equals(status) ? FeedbackResult.REJECTED : FeedbackResult.APPROVED;
+    }
+
+    /** 原始 query 只能来自审批单：不接受请求体与 MDC，否则续跑落库的 user 消息可被伪造。 */
+    private String requireQueryText(List<ToolApprovalRequest> rows) {
+        return rows.stream()
+                .map(ToolApprovalRequest::getQueryText)
+                .filter(text -> text != null && !text.isBlank())
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("审批单缺少原始 query，拒绝续跑以免落库空 query 对话"));
+    }
+
+    /**
+     * 熔断门控 + 建流。与首次链路 {@code RagAgentService.processWithHistoryStream} 完全同构：
+     * <b>建流成功即刻 {@code onSuccess}、建流异常即刻 {@code onError}，都不等流终止</b>。
+     *
+     * <p>把许可挂到流终止回调会让一条流占住许可长达 timeout-minutes，HALF_OPEN 的探测名额被长流占满；
+     * 池满用 {@code onError} 而非 {@code releasePermission}：两者都归还许可，但只有前者计入失败率。
+     */
+    private ResumeStream startStream(ResumeCommand command, ToolApprovalRequest row, RunnableConfig config,
+                                     TenantContextSnapshot snapshot, String queryText) {
+        CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(CIRCUIT_BREAKER_NAME);
+        if (!circuitBreaker.tryAcquirePermission()) {
+            throw CallNotPermittedException.createCallNotPermittedException(circuitBreaker);
+        }
+        long start = System.nanoTime();
+        try {
+            // messages 传空：resume 链路的对话历史只能来自 checkpoint；resumeInputs 非 null 即走续跑分支
+            Flux<AgentStreamEvent> events = streamingAgentExecutor.executeStream(
+                    List.of(), row.getSessionId(), command.threadId(), config, new ResumeInputs(Map.of()),
+                    command.cancelled(), TenantStreamContext.forResume(snapshot),
+                    ragAgentService.getStreamExecutorPool(),
+                    ragAgentService.getStreamIdleTimeoutSeconds(),
+                    ragAgentService.getAgentTimeoutMinutes());
+            circuitBreaker.onSuccess(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+            log.info("[APPROVAL-RESUME] 续跑建流成功 | threadId={} tenantId={}",
+                    command.threadId(), row.getTenantId());
+            return new ResumeStream(events, queryText, snapshot, row.getRequesterUserId(), row.getSessionId());
+        } catch (RuntimeException e) {
+            circuitBreaker.onError(System.nanoTime() - start, TimeUnit.NANOSECONDS, e);
+            throw e;
+        }
+    }
+}

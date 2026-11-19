@@ -1,0 +1,375 @@
+package com.company.rag.agent.approve;
+
+import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata.ToolFeedback;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata.ToolFeedback.FeedbackResult;
+import com.company.rag.agent.checkpoint.ResumeInputs;
+import com.company.rag.agent.executor.StreamingAgentExecutor;
+import com.company.rag.agent.service.RagAgentService;
+import com.company.rag.agent.stream.TenantStreamContext;
+import com.company.rag.common.tool.ToolCallRecorder;
+import com.company.rag.tenant.context.TenantContext;
+import com.company.rag.tenant.context.TenantContextSnapshot;
+import com.company.rag.tenant.mapper.TenantMapper;
+import com.company.rag.tenant.model.Tenant;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.security.access.AccessDeniedException;
+import reactor.core.publisher.Flux;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+/**
+ * {@link AgentApprovalResumeService} 单元测试 —— 覆盖正常 / 边界 / 异常，并钉住 §7-33 的五项断言。
+ *
+ * <p>不依赖 DB 与真实 graph：Mapper、executor、熔断器全为 mock，只验证「Service 侧该做的四件事」
+ * （鉴权、快照重建、反馈重建、建流参数），state 重建与 graph 调用由 B 组探针与 executor 测试覆盖。
+ */
+class AgentApprovalResumeServiceTest {
+
+    private static final String THREAD_ID = "ag:1001:11111111-1111-1111-1111-111111111111";
+    private static final Long TENANT_ID = 1001L;
+    private static final Long REQUESTER_USER_ID = 42L;
+    private static final String SESSION_ID = "sess-1";
+    private static final String QUERY = "帮我执行一下部署脚本";
+
+    private CircuitBreakerRegistry circuitBreakerRegistry;
+    private CircuitBreaker circuitBreaker;
+    private StreamingAgentExecutor streamingAgentExecutor;
+    private ToolApprovalRequestMapper mapper;
+    private ToolApprovalService approvalService;
+    private RagAgentService ragAgentService;
+    private TenantMapper tenantMapper;
+    private AgentApprovalResumeService service;
+
+    @BeforeEach
+    void setUp() {
+        circuitBreakerRegistry = mock(CircuitBreakerRegistry.class);
+        circuitBreaker = mock(CircuitBreaker.class);
+        when(circuitBreakerRegistry.circuitBreaker("rag-agent")).thenReturn(circuitBreaker);
+        when(circuitBreaker.tryAcquirePermission()).thenReturn(true);
+        when(circuitBreaker.getCircuitBreakerConfig()).thenReturn(CircuitBreakerConfig.ofDefaults());
+        when(circuitBreaker.getName()).thenReturn("rag-agent");
+
+        streamingAgentExecutor = mock(StreamingAgentExecutor.class);
+        mapper = mock(ToolApprovalRequestMapper.class);
+        approvalService = mock(ToolApprovalService.class);
+        ragAgentService = mock(RagAgentService.class);
+        tenantMapper = mock(TenantMapper.class);
+        service = new AgentApprovalResumeService(circuitBreakerRegistry, streamingAgentExecutor, mapper,
+                approvalService, ragAgentService, tenantMapper, mock(ToolCallRecorder.class));
+
+        when(approvalService.isResumeReady(THREAD_ID)).thenReturn(true);
+        when(approvalService.maxResumeAttempts()).thenReturn(3);
+        when(mapper.claimResume(any(), anyString(), any(), anyInt())).thenReturn(2);
+        when(tenantMapper.selectById(TENANT_ID)).thenReturn(tenant());
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(approvedRows());
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong())).thenReturn(Flux.empty());
+        when(ragAgentService.getStreamExecutorPool()).thenReturn(mock(ExecutorService.class));
+        when(ragAgentService.getStreamIdleTimeoutSeconds()).thenReturn(180L);
+        when(ragAgentService.getAgentTimeoutMinutes()).thenReturn(5);
+    }
+
+    @AfterEach
+    void tearDown() {
+        TenantContext.clear();
+    }
+
+    private static Tenant tenant() {
+        Tenant tenant = new Tenant();
+        tenant.setId(TENANT_ID);
+        tenant.setTenantCode("acme");
+        tenant.setSchemaName("tenant_acme");
+        return tenant;
+    }
+
+    private static ToolApprovalRequest row(String toolCallId, String status) {
+        ToolApprovalRequest row = new ToolApprovalRequest();
+        row.setTenantId(TENANT_ID);
+        row.setThreadId(THREAD_ID);
+        row.setToolCallId(toolCallId);
+        row.setToolName("execute");
+        row.setArgsJson("{\"command\":\"deploy\"}");
+        row.setSessionId(SESSION_ID);
+        row.setRequesterUserId(REQUESTER_USER_ID);
+        row.setStatus(status);
+        row.setQueryText(QUERY);
+        return row;
+    }
+
+    private static List<ToolApprovalRequest> approvedRows() {
+        return List.of(row("call-1", ToolApprovalStatus.APPROVED),
+                row("call-2", ToolApprovalStatus.DENIED));
+    }
+
+    private static ResumeCommand command() {
+        return new ResumeCommand(THREAD_ID, TENANT_ID, REQUESTER_USER_ID, new AtomicBoolean(false));
+    }
+
+    // ---------- 正常：返回契约与建流参数 ----------
+
+    @Test
+    void resume_whenAllChecksPass_returnsPersistenceMetadata() {
+        ResumeStream stream = service.resume(command());
+
+        assertNotNull(stream.events());
+        assertEquals(QUERY, stream.queryText());
+        assertEquals(SESSION_ID, stream.sessionId());
+        assertEquals(REQUESTER_USER_ID, stream.requesterUserId());
+        assertNotNull(stream.snapshot());
+        // 快照必须完整：of(tenantId, schema) 会丢 userId/sessionId，续跑落库就会缺归属
+        assertEquals(TENANT_ID, stream.snapshot().getTenantId());
+        assertEquals("tenant_acme", stream.snapshot().getSchema());
+        assertEquals("acme", stream.snapshot().getTenantCode());
+        assertEquals(REQUESTER_USER_ID, stream.snapshot().getUserId());
+        assertEquals(SESSION_ID, stream.snapshot().getSessionId());
+    }
+
+    @Test
+    void resume_buildsHumanFeedbackForEveryApprovalRow() {
+        service.resume(command());
+
+        ArgumentCaptor<RunnableConfig> config = ArgumentCaptor.forClass(RunnableConfig.class);
+        verify(streamingAgentExecutor).executeStream(anyList(), eq(SESSION_ID), eq(THREAD_ID), config.capture(),
+                any(ResumeInputs.class), any(), any(), any(), anyLong(), anyLong());
+        InterruptionMetadata feedback =
+                (InterruptionMetadata) config.getValue().metadata(RunnableConfig.HUMAN_FEEDBACK_METADATA_KEY).orElseThrow();
+        List<ToolFeedback> feedbacks = feedback.toolFeedbacks();
+        // 一条审批单对应一条反馈，漏一条 graph 就走不完整批 tool_call
+        assertEquals(2, feedbacks.size());
+        assertEquals("call-1", feedbacks.get(0).getId());
+        assertEquals(FeedbackResult.APPROVED, feedbacks.get(0).getResult());
+        // DB 的 DENIED 必须映射成框架的 REJECTED，否则被拒工具会被当成批准执行
+        assertEquals(FeedbackResult.REJECTED, feedbacks.get(1).getResult());
+        assertEquals("{\"command\":\"deploy\"}", feedbacks.get(1).getArguments());
+        assertEquals(THREAD_ID, config.getValue().threadId().orElseThrow());
+        // 快照必须进 metadata：saver 的 getConnection() 靠它恢复租户上下文
+        assertEquals(TENANT_ID, stream(config.getValue()).getTenantId());
+        assertEquals("tenant_acme", stream(config.getValue()).getSchema());
+    }
+
+    private static TenantContextSnapshot stream(RunnableConfig config) {
+        return (TenantContextSnapshot) config.metadata(TenantContextSnapshot.METADATA_KEY).orElseThrow();
+    }
+
+    @Test
+    void resume_passesControllerCancelledFlagAndForResumeContextUnchanged() {
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+
+        service.resume(new ResumeCommand(THREAD_ID, TENANT_ID, REQUESTER_USER_ID, cancelled));
+
+        ArgumentCaptor<AtomicBoolean> cancelledCaptor = ArgumentCaptor.forClass(AtomicBoolean.class);
+        ArgumentCaptor<TenantStreamContext> ctx = ArgumentCaptor.forClass(TenantStreamContext.class);
+        verify(streamingAgentExecutor).executeStream(anyList(), any(), any(), any(), any(ResumeInputs.class),
+                cancelledCaptor.capture(), ctx.capture(), any(), anyLong(), anyLong());
+        // 必须是同一个对象：换成新建标志后 Controller 的 doOnCancel 置位对执行器不可见，断连无法终止
+        assertSame(cancelled, cancelledCaptor.getValue());
+        // ctx 必须来自 forResume：captureNow() 会把归属写成当前操作人
+        assertEquals(REQUESTER_USER_ID, ctx.getValue().userId());
+        assertEquals(SESSION_ID, ctx.getValue().sessionId());
+        // 续跑三值只能复用首次链路的池与阈值，禁止自建
+        ArgumentCaptor<Executor> pool = ArgumentCaptor.forClass(Executor.class);
+        verify(streamingAgentExecutor).executeStream(anyList(), any(), any(), any(), any(ResumeInputs.class),
+                any(), any(), pool.capture(), eq(180L), eq(5L));
+        assertSame(ragAgentService.getStreamExecutorPool(), pool.getValue());
+    }
+
+    @Test
+    void resume_recordsCircuitSuccessImmediatelyWithoutWaitingForStream() {
+        service.resume(command());
+
+        // 建流返回处即记账：挂到流终止回调会让长流占满 HALF_OPEN 的探测名额
+        verify(circuitBreaker).onSuccess(anyLong(), eq(TimeUnit.NANOSECONDS));
+        verify(circuitBreaker, never()).onError(anyLong(), any(), any());
+        verify(circuitBreaker, never()).releasePermission();
+    }
+
+    // ---------- 边界：拒绝续跑，走出口 A（抛异常，非降级） ----------
+
+    @Test
+    void resume_whenRowsMissing_throwsAccessDenied() {
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(List.of());
+
+        assertThrows(AccessDeniedException.class, () -> service.resume(command()));
+        verifyNoInteractions(streamingAgentExecutor);
+    }
+
+    @Test
+    void resume_whenRowBelongsToOtherTenant_throwsAccessDenied() {
+        ToolApprovalRequest foreign = row("call-1", ToolApprovalStatus.APPROVED);
+        foreign.setTenantId(9999L);
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(List.of(foreign));
+
+        assertThrows(AccessDeniedException.class, () -> service.resume(command()));
+        verifyNoInteractions(streamingAgentExecutor);
+    }
+
+    @Test
+    void resume_whenRequesterIsOtherUser_throwsAccessDenied() {
+        ToolApprovalRequest foreign = row("call-1", ToolApprovalStatus.APPROVED);
+        foreign.setRequesterUserId(777L);
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(List.of(foreign));
+
+        assertThrows(AccessDeniedException.class, () -> service.resume(command()));
+        verifyNoInteractions(streamingAgentExecutor);
+    }
+
+    @Test
+    void resume_whenIdentityMissing_throwsAccessDenied() {
+        assertThrows(AccessDeniedException.class,
+                () -> service.resume(new ResumeCommand(THREAD_ID, null, REQUESTER_USER_ID, new AtomicBoolean(false))));
+        verify(mapper, never()).selectByThreadId(any(), anyString());
+    }
+
+    @Test
+    void resume_whenSchemaLookupFails_throwsIllegalState() {
+        when(tenantMapper.selectById(TENANT_ID)).thenReturn(null);
+
+        assertThrows(IllegalStateException.class, () -> service.resume(command()));
+        verifyNoInteractions(streamingAgentExecutor);
+    }
+
+    @Test
+    void resume_whenNotAllDecided_throwsIllegalState() {
+        when(approvalService.isResumeReady(THREAD_ID)).thenReturn(false);
+
+        assertThrows(IllegalStateException.class, () -> service.resume(command()));
+        verify(mapper, never()).claimResume(any(), anyString(), any(), anyInt());
+    }
+
+    @Test
+    void resume_whenClaimLost_throwsIllegalStateAndDoesNotStartStream() {
+        when(mapper.claimResume(any(), anyString(), any(), anyInt())).thenReturn(0);
+
+        assertThrows(IllegalStateException.class, () -> service.resume(command()));
+        verifyNoInteractions(streamingAgentExecutor);
+    }
+
+    @Test
+    void resume_whenQueryTextBlank_throwsIllegalState() {
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(List.of(
+                rowWithQuery("call-1", ToolApprovalStatus.APPROVED, "  ")));
+
+        assertThrows(IllegalStateException.class, () -> service.resume(command()));
+        verifyNoInteractions(streamingAgentExecutor);
+    }
+
+    @Test
+    void resume_whenQueryTextNull_throwsIllegalState() {
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(List.of(
+                rowWithQuery("call-1", ToolApprovalStatus.APPROVED, null)));
+
+        assertThrows(IllegalStateException.class, () -> service.resume(command()));
+    }
+
+    private static ToolApprovalRequest rowWithQuery(String toolCallId, String status, String query) {
+        ToolApprovalRequest row = row(toolCallId, status);
+        row.setQueryText(query);
+        return row;
+    }
+
+    // ---------- 异常：降级走出口 B（熔断 / 池满） ----------
+
+    @Test
+    void resume_whenCircuitOpen_throwsCallNotPermittedWithoutBuildingStream() {
+        when(circuitBreaker.tryAcquirePermission()).thenReturn(false);
+
+        assertThrows(CallNotPermittedException.class, () -> service.resume(command()));
+        verifyNoInteractions(streamingAgentExecutor);
+    }
+
+    @Test
+    void resume_whenPoolSaturated_recordsFailureInsteadOfReleasingPermission() {
+        doThrow(new RejectedExecutionException("pool saturated")).when(streamingAgentExecutor)
+                .executeStream(anyList(), any(), any(), any(), any(), any(), any(), any(), anyLong(), anyLong());
+
+        assertThrows(RejectedExecutionException.class, () -> service.resume(command()));
+
+        // 只 release 会让失败率恒 0、熔断器永不打开
+        verify(circuitBreaker).onError(anyLong(), eq(TimeUnit.NANOSECONDS), any(RejectedExecutionException.class));
+        verify(circuitBreaker, never()).onSuccess(anyLong(), any());
+        verify(circuitBreaker, never()).releasePermission();
+    }
+
+    // ---------- 上下文清理与源码级守卫 ----------
+
+    @Test
+    void resume_appliesSnapshotForOwnQueriesAndClearsThreadContextOnExit() {
+        TenantContext.setTenantId(2002L);
+        TenantContext.setSchema("other_schema");
+
+        service.resume(command());
+
+        // 抢占用的租户 id 取自审批单本身，不依赖请求线程残留
+        verify(mapper).claimResume(eq(TENANT_ID), eq(THREAD_ID), any(), eq(3));
+        // finally 清理：请求线程上下文不得残留本次快照
+        assertEquals(null, TenantContext.getSchema());
+    }
+
+    @Test
+    void resume_clearsThreadContextEvenWhenAuthorizationFails() {
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(List.of());
+        TenantContext.setSchema("other_schema");
+
+        assertThrows(AccessDeniedException.class, () -> service.resume(command()));
+
+        assertEquals(null, TenantContext.getSchema());
+    }
+
+    @Test
+    void sourceCode_neverWritesCircuitResultFromStreamTermination() throws Exception {
+        String source = Files.readString(Path.of(
+                "src/main/java/com/company/rag/agent/approve/AgentApprovalResumeService.java"));
+        int onSuccessAt = source.indexOf("onSuccess");
+
+        assertTrue(onSuccessAt > 0, "resume 链路必须记账 onSuccess");
+        String before = source.substring(0, onSuccessAt);
+        // 熔断结果只能在建流返回处同步写，挂到流终止回调等于让长流占住许可
+        assertTrue(!before.contains(".doFinally(") && !before.contains(".doOnTerminate(")
+                        && !before.contains(".doOnComplete("),
+                "onSuccess 不得与流终止回调同现");
+    }
+
+    @Test
+    void resume_doesNotMutateSnapshotOfRequesterThreadWhenReused() {
+        ResumeStream first = service.resume(command());
+        ResumeStream second = service.resume(command());
+
+        assertNotSame(first.snapshot(), second.snapshot());
+        assertEquals(first.snapshot().getUserId(), second.snapshot().getUserId());
+    }
+}
