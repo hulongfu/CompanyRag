@@ -1,5 +1,6 @@
 package com.company.rag.web.controller;
 
+import com.company.rag.agent.approve.AgentApprovalResumeService;
 import com.company.rag.agent.service.AgentResult;
 import com.company.rag.agent.service.RagAgentService;
 import com.company.rag.common.model.R;
@@ -51,7 +52,7 @@ class ChatControllerIntegrationTest {
         ragChatMemory = mock(RagChatMemory.class);
 
         controller = new ChatController(ragAgentService, mock(RagSearchService.class),
-                ragSessionService, ragChatMemory);
+                ragSessionService, ragChatMemory, mock(AgentApprovalResumeService.class));
 
         SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
                 new SecurityUser(7L, 1L, List.of(1L), "tester", "x", "user", true),

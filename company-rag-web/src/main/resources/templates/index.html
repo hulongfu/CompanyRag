@@ -469,10 +469,12 @@
                         <!-- 执行轨迹：TOOL_START / TOOL_END 事件逐条展示，与答案文本分层 -->
                         <div v-if="msg.trace && msg.trace.length" class="tool-trace">
                             <div v-for="(t, ti) in msg.trace" :key="ti" class="tool-trace-item"
-                                 :class="{ awaiting: t.running && isPendingApproval(t.name) }">
-                                🔧 {{ t.name }}{{ t.running ? (isPendingApproval(t.name) ? ' 等待审批…' : ' 执行中…') : ' 已完成' }}<span v-if="t.durationMs">（{{ t.durationMs }}ms）</span>
+                                 :class="{ awaiting: t.running && isAwaitingTool(msg, t.name) }">
+                                🔧 {{ t.name }}{{ t.running ? (isAwaitingTool(msg, t.name) ? ' 等待审批' : ' 执行中…') : ' 已完成' }}<span v-if="t.durationMs">（{{ t.durationMs }}ms）</span>
                             </div>
                         </div>
+                        <!-- 挂起/续跑阶段的服务端状态提示（等待审批、正在继续执行），与错误分层 -->
+                        <div v-if="msg.resumeHint" class="stream-error" style="color:#e6a23c;">{{ msg.resumeHint }}</div>
                         <div v-if="msg.error" class="stream-error">{{ msg.error }}</div>
                         <div v-if="msg.sources && msg.sources.length" class="sources">
                             📎 来源: <span v-for="s in msg.sources">{{ s }}</span>
@@ -497,12 +499,18 @@
                     </div>
                 </div>
             </div>
-            <!-- 待审批提示条：Agent 命中审批门后同步阻塞，前端必须把「去审批中心放行」显式告知用户。
-                 数据源是 /api/tool-approval/pending（后端按租户 + 当前用户过滤），因此只会提示本人的单。 -->
-            <div v-if="pendingApprovals.length" class="approval-banner">
+            <!-- 待审批提示条：Agent 命中审批门后本轮立即结束，前端必须把「去审批中心放行」显式告知用户。
+                 数据源是 /api/tool-approval/pending（后端按租户 + 当前用户过滤），因此只会提示本人的单。
+                 挂起轮 SSE 已断开、/pending 轮询也随之停止，提示条继续由「存在待续跑消息」撑起。 -->
+            <div v-if="pendingApprovals.length || awaitingResumeCount" class="approval-banner">
                 <span class="approval-banner-text">
-                    ⛔ 有 {{ pendingApprovals.length }} 个工具调用正在等待你审批（{{ pendingApprovalToolNames }}），
-                    回答已挂起，未审批不会继续执行。
+                    <template v-if="pendingApprovals.length">
+                        ⛔ 有 {{ pendingApprovals.length }} 个工具调用正在等待你审批（{{ pendingApprovalToolNames }}），
+                        回答已挂起，未审批不会继续执行。
+                    </template>
+                    <template v-else>
+                        ⛔ 有 {{ awaitingResumeCount }} 条回答正在等待审批，请前往审批中心放行后自动继续执行。
+                    </template>
                 </span>
                 <el-button type="warning" size="small" @click="goApprovalCenter">前往审批中心处理</el-button>
             </div>
@@ -916,9 +924,15 @@ createApp({
         const pendingApprovalToolNames = computed(() =>
             [...new Set(pendingApprovals.value.map(a => a.toolName).filter(Boolean))].join('、'));
 
-        function isPendingApproval(toolName) {
-            return pendingApprovals.value.some(a => a.toolName === toolName);
+        // 挂起后 /pending 轮询会被停掉（且 GRAPH 单决策完就消失），工具卡状态必须改用
+        // APPROVAL_REQUIRED 帧落在消息上的待审批清单，否则「等待审批」会在停轮询后退回「执行中」。
+        function isAwaitingTool(msg, toolName) {
+            return !!(msg && msg.pendingTools && msg.pendingTools.indexOf(toolName) >= 0);
         }
+
+        // 挂起后等待续跑的消息数：SSE 已断开、/pending 也拿不到单，提示条需要它继续存在
+        const awaitingResumeCount = computed(() =>
+            messages.value.filter(m => m.resumeHint).length);
 
         async function refreshPendingApprovals() {
             try {
@@ -967,6 +981,8 @@ createApp({
 
         // 事件序列约定（见 AgentStreamEventType）：ANSWER_DELTA/TOOL_START/TOOL_END 若干
         // → DONE 正常收尾；异常路径只有一个 ERROR 且不再有 DONE（半截答案不入库）。
+        // 挂起路径：APPROVAL_REQUIRED（脱敏待审批清单）→ SUSPENDED（本轮立即 complete，
+        // 线程已释放，续跑改由新 SSE 请求 POST /api/chat/agent/resume 发起）。
         function applyStreamEvent(msg, ev) {
             if (ev.type === 'ANSWER_DELTA') {
                 msg.content += (ev.text || '');
@@ -984,6 +1000,12 @@ createApp({
                 } else {
                     msg.trace.push({ name: ev.toolName, running: false, durationMs: ev.durationMs || null });
                 }
+            } else if (ev.type === 'APPROVAL_REQUIRED') {
+                // 挂起前最后一帧：待审批工具清单（已脱敏），工具卡据此显示「等待审批」
+                msg.pendingTools = (ev.frames || []).map(f => f.toolName).filter(Boolean);
+            } else if (ev.type === 'SUSPENDED') {
+                // 本轮到此结束且服务端立即 complete，线程已释放；续跑由新 SSE 请求发起
+                msg.suspendedThreadId = ev.threadId || null;
             } else if (ev.type === 'DONE') {
                 // DONE 不重复携带 answer 全文（已逐帧收到），仅补空答案占位
                 if (!msg.content) msg.content = '抱歉，没有找到相关答案。';
@@ -1058,14 +1080,26 @@ createApp({
                 return { ok: false, fallback: false, error: '查询失败：' + ((json && json.msg) || ('HTTP ' + res.status)) };
             }
 
+            return await consumeSseStream(res, msg);
+        }
+
+        /**
+         * 消费一个 SSE 响应流，把增量事件写进 msg。
+         * @returns {{ok:boolean, sawDone:boolean, sawSuspended:boolean}}
+         *          sawSuspended=true 表示本轮以 SUSPENDED 收尾（服务端已 complete，需走续跑）
+         */
+        async function consumeSseStream(res, msg) {
             const reader = res.body.getReader();
             const decoder = new TextDecoder('utf-8');
             let buffer = '';
             let sawDone = false;
+            let sawSuspended = false;
             const drain = (text) => {
                 let sep;
                 while ((sep = text.match(/\r?\n\r?\n/)) !== null) {
-                    if (handleSseFrame(msg, text.slice(0, sep.index)) === 'DONE') sawDone = true;
+                    const type = handleSseFrame(msg, text.slice(0, sep.index));
+                    if (type === 'DONE') sawDone = true;
+                    if (type === 'SUSPENDED') sawSuspended = true;
                     text = text.slice(sep.index + sep[0].length);
                     scrollToBottom();
                 }
@@ -1084,8 +1118,129 @@ createApp({
                 console.warn('SSE 连接在 DONE 后异常关闭，已按正常结束处理', e);
             }
             // 收尾：连接已断但仍有残留帧（末帧缺空行），补处理一次，避免丢掉 DONE 之后的内容
-            if (buffer.trim() && handleSseFrame(msg, buffer) === 'DONE') sawDone = true;
-            return { ok: true, sawDone: sawDone };
+            const tailType = buffer.trim() ? handleSseFrame(msg, buffer) : null;
+            if (tailType === 'DONE') sawDone = true;
+            if (tailType === 'SUSPENDED') sawSuspended = true;
+            // DONE 与 SUSPENDED 都算正常收尾：挂起轮服务端本就 complete，不是「回答中断」
+            return { ok: true, sawDone: sawDone, sawSuspended: sawSuspended };
+        }
+
+        /**
+         * 审批决策齐备后发起续跑：POST /api/chat/agent/resume（SSE），复用同一套事件渲染。
+         * 请求体只带 resumeThreadId —— 租户走请求头、发起人由服务端按审批单校验，客户端无从伪造。
+         */
+        async function requestResumeChat(threadId, msg) {
+            const headers = {
+                'Content-Type': 'application/json',
+                'Accept': 'text/event-stream',
+                'X-Tenant-Id': currentTenantId.value
+            };
+            const token = localStorage.getItem('token');
+            if (token) headers['Authorization'] = 'Bearer ' + token;
+
+            const res = await fetch('/api/chat/agent/resume', {
+                method: 'POST',
+                headers: headers,
+                body: JSON.stringify({ resumeThreadId: threadId })
+            });
+
+            if (res.status === 401) {
+                ElementPlus.ElMessage.error('登录已过期，请重新登录');
+                window.location.href = '/login';
+                return { ok: false, error: '登录已过期' };
+            }
+            const contentType = res.headers.get('Content-Type') || '';
+            if (contentType.indexOf('text/event-stream') < 0) {
+                // 建流前失败（403 越权 / 503 繁忙 / 400 状态不允许）：统一响应体 R<T>，无降级路径
+                const json = await res.json().catch(() => null);
+                if (json && json.code === 401) {
+                    ElementPlus.ElMessage.error('登录已过期，请重新登录');
+                    window.location.href = '/login';
+                    return { ok: false, error: '登录已过期' };
+                }
+                return { ok: false, error: '续跑失败：' + ((json && json.msg) || ('HTTP ' + res.status)) };
+            }
+            return await consumeSseStream(res, msg);
+        }
+
+        // ========== 挂起后的决策轮询与自动续跑 ==========
+        // 审批在「审批中心」页完成，聊天页无跨页通知，只能轮询 GET /api/tool-approval/decision。
+        // resumeReady 由服务端唯一实现（ToolApprovalService.isResumeReady）计算，前端不自己拼条件。
+        const DECISION_POLL_INTERVAL_MS = 3000;
+        const DECISION_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+        const MAX_RESUME_ATTEMPTS = 3;
+        // 按 threadId 各存一个定时器：一个会话可能同时有多条消息处于挂起等待审批，
+        // 单例定时器会让后一条把前一条的轮询停掉，导致前一条永远等不到续跑。
+        const decisionTimers = new Map();
+
+        function stopDecisionPollingFor(threadId) {
+            const timer = decisionTimers.get(threadId);
+            if (timer) {
+                clearInterval(timer);
+                decisionTimers.delete(threadId);
+            }
+        }
+
+        function stopDecisionPolling() {
+            decisionTimers.forEach(timer => clearInterval(timer));
+            decisionTimers.clear();
+        }
+
+        /** 挂起轮结束后：轮询决策状态，齐备即自动续跑（spec §5.5 聊天页逻辑 1~6 步）。 */
+        function startDecisionPolling(msg, threadId) {
+            stopDecisionPollingFor(threadId);
+            const deadline = Date.now() + DECISION_POLL_TIMEOUT_MS;
+            msg.resumeHint = '等待审批中…';
+            decisionTimers.set(threadId, setInterval(async () => {
+                try {
+                    if (Date.now() > deadline) {
+                        stopDecisionPollingFor(threadId);
+                        msg.resumeHint = '';
+                        msg.error = '审批已超时，请重新提问';
+                        return;
+                    }
+                    const json = await apiRequest('/api/tool-approval/decision?threadId='
+                        + encodeURIComponent(threadId));
+                    if (!json || json.code !== 200 || !json.data) return;
+                    const d = json.data;
+                    if (d.resumeAttempts >= MAX_RESUME_ATTEMPTS) {
+                        stopDecisionPollingFor(threadId);
+                        msg.resumeHint = '';
+                        msg.error = '续跑多次失败（已尝试 ' + d.resumeAttempts + ' 次），请联系管理员';
+                        return;
+                    }
+                    if (d.resumeState === 'RUNNING') {
+                        msg.resumeHint = '正在继续执行…';
+                        return;
+                    }
+                    if (d.resumeState === 'DONE') {
+                        // 答案已由服务端续跑落库，本页无需再动
+                        stopDecisionPollingFor(threadId);
+                        msg.resumeHint = '';
+                        return;
+                    }
+                    if (d.resumeReady !== true) return;
+
+                    // 决策齐备：停掉决策轮询后由本请求接管渲染，避免并发重复续跑
+                    stopDecisionPollingFor(threadId);
+                    msg.resumeHint = '审批已完成，正在继续执行…';
+                    const outcome = await requestResumeChat(threadId, msg);
+                    msg.resumeHint = '';
+                    if (!outcome.ok) {
+                        msg.error = outcome.error || '续跑失败，请稍后重试';
+                    } else if (outcome.sawDone === false && outcome.sawSuspended === false && !msg.error) {
+                        msg.error = '续跑中断，未生成完整结果，请重试';
+                    } else if (outcome.sawSuspended === true) {
+                        // 续跑后再次挂起（graph 会为新 tool_call 再落一批单）：继续轮询
+                        startDecisionPolling(msg, threadId);
+                    } else if (!msg.error) {
+                        await refreshLastRowId(msg);
+                    }
+                } catch (e) {
+                    // 轮询属于辅助链路，异常只记日志，等下一轮
+                    console.error('查询审批决策状态失败', e);
+                }
+            }, DECISION_POLL_INTERVAL_MS));
         }
 
         // 阻塞端点兜底：保持流式不可用时的原有问答体验
@@ -1146,7 +1301,7 @@ createApp({
             startApprovalPolling();
 
             // 先占位一条流式 assistant 消息，增量事件直接写入该对象实现逐帧渲染
-            const msg = reactive({ role: 'assistant', content: '', trace: [], streaming: true, rowId: null, feedback: 0, error: '', sources: [] });
+            const msg = reactive({ role: 'assistant', content: '', trace: [], streaming: true, rowId: null, feedback: 0, error: '', sources: [], pendingTools: [], suspendedThreadId: null, resumeHint: '' });
             messages.value.push(msg);
             try {
                 const outcome = await requestStreamChat(text, msg);
@@ -1156,21 +1311,31 @@ createApp({
                     } else if (outcome.error) {
                         msg.error = outcome.error;
                     }
+                } else if (outcome.sawSuspended === true) {
+                    // 挂起轮：服务端已 complete，答案尚未产生。改由决策轮询驱动自动续跑，
+                    // 不能按「回答中断」报错，也不能补「没有找到相关答案」的空占位。
+                    if (msg.suspendedThreadId) {
+                        startDecisionPolling(msg, msg.suspendedThreadId);
+                    } else {
+                        msg.error = '挂起状态异常：未返回 threadId，请重新提问';
+                    }
                 } else if (outcome.sawDone === false && !msg.error) {
                     // 未见 DONE：服务端不落库，半截答案不入库，此处同样不伪装成完整回答
                     msg.error = '回答中断，未生成完整结果，请重试';
                 } else if (!msg.error) {
                     await refreshLastRowId(msg);
                 }
-                if (!msg.content && !msg.error) msg.content = '抱歉，没有找到相关答案。';
+                if (!msg.content && !msg.error && !msg.suspendedThreadId && !msg.resumeHint) {
+                    msg.content = '抱歉，没有找到相关答案。';
+                }
             } catch (e) {
                 console.error('流式对话失败', e);
                 msg.error = '网络错误，请检查后端服务是否启动';
             } finally {
                 msg.streaming = false;
                 isLoading.value = false;
-                // 回答已收尾：待审批单随本次请求结束而终结（批准则继续执行、拒绝/超时转 DENIED），
-                // 继续轮询只会留下过期提示，故停止并清空
+                // 本轮 SSE 已结束：/pending 轮询停止（GRAPH 单决策完就消失，继续轮询只会留下过期提示）。
+                // 挂起轮改由 /decision 轮询接管，工具卡的「等待审批」改用 msg.pendingTools 判定。
                 stopApprovalPolling();
                 scrollToBottom();
             }
@@ -1552,6 +1717,7 @@ createApp({
 
         onUnmounted(() => {
             stopApprovalPolling();
+            stopDecisionPolling();
         });
 
         return {
@@ -1575,7 +1741,7 @@ createApp({
             // 认证
             handleLogout, goAuditLog, goEval, goMcpStatus, goApprovalCenter, goWorkflowDefinitions,
             // 工具审批待办提示
-            pendingApprovals, pendingApprovalToolNames, isPendingApproval
+            pendingApprovals, pendingApprovalToolNames, isAwaitingTool, awaitingResumeCount
         };
     }
 }).use(ElementPlus).mount('#app');

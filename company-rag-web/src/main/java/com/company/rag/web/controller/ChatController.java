@@ -16,9 +16,14 @@ import com.company.rag.rag.response.ChatResponse;
 import com.company.rag.rag.service.RagSearchService;
 import com.company.rag.rag.service.RagSessionService;
 import com.company.rag.rag.service.support.RagResultContextBuilder;
+import com.company.rag.agent.approve.AgentApprovalResumeService;
+import com.company.rag.agent.approve.ResumeCommand;
+import com.company.rag.agent.approve.ResumeStream;
 import com.company.rag.tenant.context.TenantContextSnapshot;
 import com.company.rag.tenant.context.TenantContext;
+import com.company.rag.web.controller.dto.ResumeRequest;
 import jakarta.annotation.PreDestroy;
+import jakarta.servlet.http.HttpServletResponse;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -38,6 +43,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 
@@ -56,6 +62,8 @@ public class ChatController {
     private final RagSessionService ragSessionService;
     // 只读会话历史：Controller 层唯一读取入口，身份取自 TenantContext（可信）
     private final RagChatMemory ragChatMemory;
+    // 挂起审批后的续跑入口：建流点在 Service 内，Controller 只做「订阅 + 落库」
+    private final AgentApprovalResumeService approvalResumeService;
 
     // 在线评估服务：可选注入（enabled=false 时为 null），主链路不得因评估 bean 缺失而启动失败
     @Autowired(required = false)
@@ -106,7 +114,7 @@ public class ChatController {
      */
     @PostMapping("/chat")
     @PreAuthorize("isAuthenticated()")
-    public R<ChatResponse> chat(@RequestBody ChatRequest request,
+    public R<ChatResponse> chat(@RequestBody @Validated ChatRequest request,
                                 @RequestHeader(value = "X-Tenant-Id", required = false) Long headerTenantId) {
         log.info("收到聊天请求：query={}, sessionId={}, headerTenantId={}", 
                 request.getQuery(), request.getSessionId(), headerTenantId);
@@ -267,7 +275,7 @@ public class ChatController {
     // 映射阶段把响应类型预设为 SSE，导致 R 找不到 SSE 转换器而抛 HttpMessageNotWritableException → 500。
     @PostMapping("/chat/stream")
     @PreAuthorize("isAuthenticated()")
-    public Object chatStream(@RequestBody ChatRequest request,
+    public Object chatStream(@RequestBody @Validated ChatRequest request,
                              @RequestHeader(value = "X-Tenant-Id", required = false) Long headerTenantId) {
         // 1. 灰度开关最先判断：未开启时不读历史、不占线程池
         if (!streamEnabled) {
@@ -354,6 +362,99 @@ public class ChatController {
             // 不能挂到流的 doFinally 上——终止信号可能落在池线程，会误清池线程自身的上下文。
             TenantContext.clear();
         }
+    }
+
+    /**
+     * 审批完成后的续跑入口（SSE）。
+     *
+     * <p><b>请求体只允许携带 {@code resumeThreadId}</b>：租户取自 {@code X-Tenant-Id}、用户取自登录态，
+     * 两者作为鉴权基准传给 Service。若允许请求体携带，客户端即可伪造身份续跑他人 checkpoint。
+     *
+     * <p>落库元数据（快照/发起人/会话/原始 query）全部来自 {@link ResumeStream}，其值源自审批单与
+     * DB 重建的租户快照；<b>禁止</b> {@code TenantContextSnapshot.captureNow()}——那会把 userId
+     * 记成审批操作人而非原发起人。
+     *
+     * <p>两条错误出口：鉴权/就绪校验失败由 Service 抛异常走 GlobalExceptionHandler（403/500）；
+     * 线程池满或熔断打开降级为 {@code streamFailBody(503)}（HTTP 200 + body code），与
+     * {@code chatStream()} 的分工一致。
+     *
+     * <p>Service 内部 {@code snapshot.apply()} 会在请求线程留下租户上下文，故本方法末尾必须与
+     * {@code chatStream()} 一样在 {@code finally} 里清理；不能挂到流的 {@code doFinally} 上，
+     * 终止信号可能落在池线程，会误清池线程自身的上下文。
+     */
+    @PostMapping("/chat/agent/resume")
+    @PreAuthorize("isAuthenticated()")
+    public Object resume(@RequestBody @Validated ResumeRequest request,
+                         @RequestHeader(value = "X-Tenant-Id", required = false) Long headerTenantId,
+                         HttpServletResponse response) {
+        // response 仅按端点签名保留：SSE 响应头由返回类型 Flux 自动决定，与 chatStream() 一致，无需额外设置
+        String resumeThreadId = request.resumeThreadId();
+        try {
+            // fail-closed：缺租户头不得回退到任何默认租户
+            if (headerTenantId == null) {
+                log.error("续跑缺少租户 ID：resumeThreadId={}", resumeThreadId);
+                throw new IllegalArgumentException("租户 ID 不能为空，请确认请求头 X-Tenant-Id 已设置");
+            }
+
+            // 用户 ID 只信已认证的安全上下文（与 chatStream() 同源）
+            Object principal = SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+            Long currentUserId = principal instanceof SecurityUser ? ((SecurityUser) principal).getUserId() : null;
+            if (currentUserId == null) {
+                log.error("续跑缺少用户 ID：principal={}, tenantId={}",
+                        principal != null ? principal.getClass().getSimpleName() : "null", headerTenantId);
+                throw new IllegalStateException("用户 ID 不能为空，请确认用户已正确登录");
+            }
+
+            // cancelled 必须由 Controller 构造并透传：doOnCancel 置位的必须是 Service 传下去的同一对象，
+            // 否则客户端断开后池线程仍会跑完并发 DONE 落库半截答案。
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            ResumeCommand command = new ResumeCommand(resumeThreadId, headerTenantId, currentUserId, cancelled);
+
+            ResumeStream resumeStream;
+            try {
+                // 建流点在 Service 内：此刻尚未返回 Flux，异常仍可正常转统一响应体
+                resumeStream = approvalResumeService.resume(command);
+            } catch (RejectedExecutionException | CallNotPermittedException e) {
+                // 线程池满或熔断打开：降级为繁忙响应，不抛到全局异常处理器（I5）
+                log.warn("续跑建流被拒绝，降级为繁忙响应：resumeThreadId={}, cause={}", resumeThreadId, e.getMessage());
+                return streamFailBody(503, "系统繁忙，请稍后重试");
+            }
+
+            return resumeStreamWithPersist(resumeStream, cancelled, resumeThreadId);
+        } finally {
+            TenantContext.clear();
+        }
+    }
+
+    /**
+     * 续跑流的落库与三兜底装配，与 {@code chatStream()} 的 {@code :335-348} 逐项对齐。
+     *
+     * <p>四个落库元数据一律取自 {@link ResumeStream}（源自审批单与 DB 重建快照），不接受请求体覆盖。
+     */
+    private Flux<AgentStreamEvent> resumeStreamWithPersist(ResumeStream resumeStream,
+                                                           AtomicBoolean cancelled,
+                                                           String resumeThreadId) {
+        TenantContextSnapshot snapshot = resumeStream.snapshot();
+        Long requesterUserId = resumeStream.requesterUserId();
+        String sessionId = resumeStream.sessionId();
+        String queryText = resumeStream.queryText();
+
+        return resumeStream.events()
+                .doOnCancel(() -> cancelled.set(true))
+                .doOnNext(event -> {
+                    if (event.type() == AgentStreamEventType.DONE) {
+                        persistAndEvaluateStreamResult(event.result(), snapshot,
+                                snapshot.getTenantId(), requesterUserId, sessionId, queryText);
+                    } else if (event.type() == AgentStreamEventType.SUSPENDED) {
+                        // 再次挂起说明仍有待审批单，前端按原流程继续决策后续跑
+                        log.warn("续跑后再次挂起待审批：resumeThreadId={}", resumeThreadId);
+                    }
+                })
+                // 铁律：SSE 已开写后不得让异常穿透到 GlobalExceptionHandler（I4）
+                .onErrorResume(e -> {
+                    log.error("续跑流式响应异常，结束 SSE 流：resumeThreadId={}", resumeThreadId, e);
+                    return Flux.empty();
+                });
     }
 
     /**

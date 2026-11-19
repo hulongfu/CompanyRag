@@ -1,5 +1,8 @@
 package com.company.rag.web.controller;
 
+import com.company.rag.agent.approve.AgentApprovalResumeService;
+import com.company.rag.agent.approve.ResumeCommand;
+import com.company.rag.agent.approve.ResumeStream;
 import com.company.rag.agent.service.AgentResult;
 import com.company.rag.agent.service.RagAgentService;
 import com.company.rag.agent.stream.AgentStreamEvent;
@@ -12,6 +15,8 @@ import com.company.rag.rag.response.ChatRequest;
 import com.company.rag.rag.service.RagSearchService;
 import com.company.rag.rag.service.RagSessionService;
 import com.company.rag.tenant.context.TenantContext;
+import com.company.rag.tenant.context.TenantContextSnapshot;
+import com.company.rag.web.controller.dto.ResumeRequest;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
@@ -59,6 +64,7 @@ class ChatControllerStreamTest {
     private RagSessionService ragSessionService;
     private RagChatMemory ragChatMemory;
     private AnswerEvaluationService answerEvaluationService;
+    private AgentApprovalResumeService approvalResumeService;
     private ChatController controller;
 
     @BeforeEach
@@ -67,9 +73,10 @@ class ChatControllerStreamTest {
         ragSessionService = mock(RagSessionService.class);
         ragChatMemory = mock(RagChatMemory.class);
         answerEvaluationService = mock(AnswerEvaluationService.class);
+        approvalResumeService = mock(AgentApprovalResumeService.class);
 
         controller = new ChatController(ragAgentService, mock(RagSearchService.class),
-                ragSessionService, ragChatMemory);
+                ragSessionService, ragChatMemory, approvalResumeService);
         // @Value 与 @Autowired(required=false) 字段在纯单测下不会被注入，需手工赋值
         ReflectionTestUtils.setField(controller, "answerEvaluationService", answerEvaluationService);
         ReflectionTestUtils.setField(controller, "streamEnabled", true);
@@ -329,6 +336,119 @@ class ChatControllerStreamTest {
         // 再钉一次隔离语义本身：租户来自请求头、用户来自 JWT，请求体假值一律不落库
         assertThat(saved.get(1)[0]).isEqualTo(3L);
         assertThat(saved.get(1)[2]).isEqualTo(7L);
+    }
+
+    /**
+     * 续跑链路的落库元数据只能来自 {@link ResumeStream}（审批单 + DB 重建快照）：
+     * 租户取快照、用户取<b>原发起人</b>而非审批操作人（操作人是 7L，发起人刻意用 55L）。
+     */
+    @Test
+    void resume_doneEvent_persistsWithResumeStreamMetadata() {
+        when(ragSessionService.saveConversation(any(), anyString(), any(), any(), any(), any(),
+                isNull(), isNull(), isNull())).thenReturn(123L);
+        when(approvalResumeService.resume(any())).thenReturn(new ResumeStream(
+                Flux.just(AgentStreamEvent.done(result(false))),
+                "原始问题", TenantContextSnapshot.of(3L, "tenant_3"), 55L, "s-resume"));
+
+        Flux<AgentStreamEvent> flux =
+                (Flux<AgentStreamEvent>) controller.resume(resumeRequest(), 3L, null);
+        StepVerifier.create(flux).expectNextCount(1).verifyComplete();
+
+        verify(ragSessionService).saveConversation(eq(3L), eq("s-resume"), eq(55L),
+                eq("原始问题"), eq("答案"), eq("轨迹"), isNull(), isNull(), isNull());
+    }
+
+    @Test
+    void resume_missingTenantHeader_throwsIllegalArgument_beforeBuildingStream() {
+        assertThatThrownBy(() -> controller.resume(resumeRequest(), null, null))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        verify(approvalResumeService, never()).resume(any());
+    }
+
+    @Test
+    void resume_nonSecurityUserPrincipal_throwsIllegalState() {
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "anonymousUser", null, List.of()));
+
+        assertThatThrownBy(() -> controller.resume(resumeRequest(), 1L, null))
+                .isInstanceOf(IllegalStateException.class);
+
+        verify(approvalResumeService, never()).resume(any());
+    }
+
+    @Test
+    void resume_saturatedExecutor_returnsFail503() {
+        when(approvalResumeService.resume(any())).thenThrow(new RejectedExecutionException("pool saturated"));
+
+        Object outcome = controller.resume(resumeRequest(), 1L, null);
+
+        assertThat(failBody(outcome).getCode()).isEqualTo(503);
+    }
+
+    @Test
+    void resume_circuitOpen_returnsFail503() {
+        CircuitBreaker cb = mock(CircuitBreaker.class);
+        when(cb.getCircuitBreakerConfig()).thenReturn(CircuitBreakerConfig.ofDefaults());
+        when(cb.getName()).thenReturn("rag-agent");
+        CallNotPermittedException open = CallNotPermittedException.createCallNotPermittedException(cb);
+        when(approvalResumeService.resume(any())).thenThrow(open);
+
+        Object outcome = controller.resume(resumeRequest(), 1L, null);
+
+        assertThat(failBody(outcome).getCode()).isEqualTo(503);
+    }
+
+    @Test
+    void resume_errorMidStream_endedWithoutError() {
+        when(approvalResumeService.resume(any())).thenReturn(new ResumeStream(
+                Flux.concat(Flux.just(AgentStreamEvent.answerDelta("半")),
+                        Flux.error(new IllegalStateException("graph boom"))),
+                "原始问题", TenantContextSnapshot.of(1L, "tenant_1"), 7L, "s-resume"));
+
+        Flux<AgentStreamEvent> flux =
+                (Flux<AgentStreamEvent>) controller.resume(resumeRequest(), 1L, null);
+
+        // SSE 已开写，异常不得穿透（I4）：以正常结束收尾
+        StepVerifier.create(flux).expectNextCount(1).verifyComplete();
+        verify(ragSessionService, never()).saveConversation(any(), anyString(), any(), any(), any(),
+                any(), any(), any(), any());
+    }
+
+    @Test
+    void resume_cancel_setsFlagSharedWithService() {
+        AtomicReference<AtomicBoolean> shared = new AtomicReference<>();
+        when(approvalResumeService.resume(any())).thenAnswer(invocation -> {
+            ResumeCommand command = invocation.getArgument(0);
+            shared.set(command.cancelled());
+            return new ResumeStream(
+                    Flux.<AgentStreamEvent>never().doOnCancel(() -> command.cancelled().set(true)),
+                    "原始问题", TenantContextSnapshot.of(1L, "tenant_1"), 7L, "s-resume");
+        });
+
+        Flux<AgentStreamEvent> flux =
+                (Flux<AgentStreamEvent>) controller.resume(resumeRequest(), 1L, null);
+        StepVerifier.create(flux).thenCancel().verify();
+
+        assertThat(shared.get()).isNotNull();
+        assertThat(shared.get().get()).isTrue();
+    }
+
+    @Test
+    void resume_requestThreadContextClearedBeforeReturningFlux() {
+        when(approvalResumeService.resume(any())).thenReturn(new ResumeStream(
+                Flux.just(AgentStreamEvent.done(result(false))),
+                "原始问题", TenantContextSnapshot.of(1L, "tenant_1"), 7L, "s-resume"));
+
+        Object outcome = controller.resume(resumeRequest(), 1L, null);
+
+        // Service 内 snapshot.apply() 会在请求线程留下上下文，返回前必须清理
+        assertThat(outcome).isInstanceOf(Flux.class);
+        assertThat(TenantContext.getTenantId()).isNull();
+    }
+
+    private ResumeRequest resumeRequest() {
+        return new ResumeRequest("ag:1:11111111-2222-3333-4444-555555555555");
     }
 
     /** 建流前失败统一走 ResponseEntity 包装（见 controller 的 streamFailBody），此处取出 R 供断言。 */

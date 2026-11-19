@@ -40,13 +40,18 @@
                 <template #label>🛡️ 工具审批<span class="muted" v-if="tool.list.length">（{{ tool.list.length }}）</span></template>
                 <div class="card">
                     <h3>
-                        📋 待审批的工具调用
-                        <span class="muted">（每 5s 自动刷新，共 {{ tool.list.length }} 条）</span>
+                        📋 待审批的工具调用（同步通道）
+                        <span class="muted">（每 5s 自动刷新，共 {{ tool.list.length }} 条。批准后原请求线程立即继续执行）</span>
                     </h3>
                     <el-table :data="tool.list" v-loading="tool.loading" border stripe>
                         <el-table-column prop="id" label="ID" width="70"></el-table-column>
                         <el-table-column label="工具" width="120">
                             <template #default="{ row }"><el-tag type="warning" size="small">{{ row.toolName }}</el-tag></template>
+                        </el-table-column>
+                        <el-table-column label="状态" width="110">
+                            <template #default="{ row }">
+                                <el-tag :type="toolStatusTagType(row)" size="small">{{ toolStatusText(row) }}</el-tag>
+                            </template>
                         </el-table-column>
                         <el-table-column label="参数快照" min-width="260">
                             <template #default="{ row }">
@@ -64,14 +69,57 @@
                         </el-table-column>
                         <el-table-column label="操作" width="200" fixed="right">
                             <template #default="{ row }">
-                                <el-button type="success" size="small" @click="toolApprove(row)">批准</el-button>
-                                <el-button type="danger" size="small" @click="toolDeny(row)">拒绝</el-button>
+                                <!-- GRAPH 单必须整批决策，逐单 approve/deny 会被后端 400 拒绝，故只保留详情 -->
+                                <template v-if="isSyncTool(row)">
+                                    <el-button type="success" size="small" @click="toolApprove(row)">批准</el-button>
+                                    <el-button type="danger" size="small" @click="toolDeny(row)">拒绝</el-button>
+                                </template>
                                 <el-button size="small" @click="showToolDetail(row)">详情</el-button>
                             </template>
                         </el-table-column>
                     </el-table>
                     <el-alert v-if="!tool.loading && tool.list.length === 0" type="success" :closable="false" show-icon
-                        title="暂无待审批的工具调用。" style="margin-top:16px;"></el-alert>
+                        title="暂无待审批的同步通道工具调用。" style="margin-top:16px;"></el-alert>
+                </div>
+            </el-tab-pane>
+
+            <!-- Agent（GRAPH 通道）审批：框架 validateFeedback 要求整批反馈齐备，逐单决策会无限重复挂起，
+                 因此这里按 threadId 分组、一次提交整批决策，决策完由对话页自动续跑。 -->
+            <el-tab-pane name="toolGraph">
+                <template #label>🕘 Agent 工具审批<span class="muted" v-if="toolGraph.groups.length">（{{ toolGraph.total }}）</span></template>
+                <div class="card">
+                    <h3>
+                        📋 待审批的 Agent 工具调用
+                        <span class="muted">（每 5s 自动刷新，共 {{ toolGraph.total }} 条、{{ toolGraph.groups.length }} 轮挂起。整批决策后由对话页自动继续执行）</span>
+                    </h3>
+                    <el-table :data="toolGraph.groups" v-loading="toolGraph.loading" border stripe>
+                        <el-table-column label="轮次标识" min-width="220">
+                            <template #default="{ row }"><span class="muted">{{ row.threadId }}</span></template>
+                        </el-table-column>
+                        <el-table-column label="工具数" width="90">
+                            <template #default="{ row }">{{ row.rows.length }}</template>
+                        </el-table-column>
+                        <el-table-column label="涉及工具" min-width="200">
+                            <template #default="{ row }">
+                                <el-tag v-for="name in row.toolNames" :key="name" type="warning" size="small" style="margin-right:6px;">{{ name }}</el-tag>
+                            </template>
+                        </el-table-column>
+                        <el-table-column label="状态" width="110">
+                            <template #default="{ row }">
+                                <el-tag :type="toolStatusTagType(row.rows[0])" size="small">{{ toolStatusText(row.rows[0]) }}</el-tag>
+                            </template>
+                        </el-table-column>
+                        <el-table-column label="申请时间" width="170">
+                            <template #default="{ row }">{{ formatTime(row.requestedAt) }}</template>
+                        </el-table-column>
+                        <el-table-column label="操作" width="200" fixed="right">
+                            <template #default="{ row }">
+                                <el-button type="primary" size="small" :disabled="!row.canDecide" @click="openGraphDecide(row)">整批决策</el-button>
+                            </template>
+                        </el-table-column>
+                    </el-table>
+                    <el-alert v-if="!toolGraph.loading && toolGraph.groups.length === 0" type="success" :closable="false" show-icon
+                        title="暂无待审批的 Agent 工具调用。" style="margin-top:16px;"></el-alert>
                 </div>
             </el-tab-pane>
 
@@ -207,9 +255,46 @@
             <div class="c">{{ formatTime(tool.detail.requestedAt) }}</div>
         </div>
         <template #footer>
-            <el-button type="success" @click="tool.detail && toolApprove(tool.detail)">批准</el-button>
-            <el-button type="danger" @click="tool.detail && toolDeny(tool.detail)">拒绝</el-button>
+            <!-- GRAPH 单只能整批决策，弹窗内同样不暴露逐单按钮 -->
+            <template v-if="tool.detail && isSyncTool(tool.detail)">
+                <el-button type="success" @click="toolApprove(tool.detail)">批准</el-button>
+                <el-button type="danger" @click="toolDeny(tool.detail)">拒绝</el-button>
+            </template>
             <el-button @click="tool.detailVisible = false">关闭</el-button>
+        </template>
+    </el-dialog>
+
+    <!-- Agent 工具审批整批决策弹窗：框架要求一轮挂起的全部 tool_call 都要有反馈，
+         缺一即重新挂起并重复落单，因此这里必须一次提交整批。 -->
+    <el-dialog v-model="toolGraph.decideVisible" title="整批决策（Agent 工具审批）" width="70%" top="6vh">
+        <el-alert type="warning" :closable="false" show-icon style="margin-bottom:12px;"
+            title="必须为本轮全部工具调用给出结论，缺一即会被框架重新挂起。全部拒绝同样会触发续跑（由模型收到拒绝结果后收尾）。"></el-alert>
+        <div class="muted" style="margin-bottom:10px;">轮次标识：{{ toolGraph.decideThreadId }}</div>
+        <el-table :data="toolGraph.decideRows" border stripe size="small">
+            <el-table-column label="工具" width="140">
+                <template #default="{ row }"><el-tag type="warning" size="small">{{ row.toolName }}</el-tag></template>
+            </el-table-column>
+            <el-table-column label="参数快照" min-width="240">
+                <template #default="{ row }"><span class="args-cell" :title="row.argsJson">{{ row.argsJson }}</span></template>
+            </el-table-column>
+            <el-table-column label="决策" width="200">
+                <template #default="{ row }">
+                    <el-radio-group v-model="row.decision" size="small">
+                        <el-radio-button value="APPROVED">批准</el-radio-button>
+                        <el-radio-button value="REJECTED">拒绝</el-radio-button>
+                    </el-radio-group>
+                </template>
+            </el-table-column>
+            <el-table-column label="拒绝原因" min-width="180">
+                <template #default="{ row }">
+                    <el-input v-model="row.reason" size="small" :disabled="row.decision !== 'REJECTED'"
+                              placeholder="拒绝原因（可空）"></el-input>
+                </template>
+            </el-table-column>
+        </el-table>
+        <template #footer>
+            <el-button type="primary" :loading="toolGraph.deciding" @click="submitGraphDecide">提交整批决策</el-button>
+            <el-button @click="toolGraph.decideVisible = false">取消</el-button>
         </template>
     </el-dialog>
 
@@ -281,6 +366,11 @@ createApp({
         const activeTab = ref('tool');
 
         const tool = reactive({ list: [], loading: false, detailVisible: false, detail: null });
+        // GRAPH 通道（Agent）审批：/pending 用 mode=GRAPH 单独拉取，按 threadId 分组成「一轮挂起」
+        const toolGraph = reactive({
+            list: [], groups: [], total: 0, loading: false,
+            decideVisible: false, deciding: false, decideThreadId: '', decideRows: []
+        });
         const doc = reactive({ list: [], loading: false, detailVisible: false, detailLoading: false, detail: null, detailId: null });
         const flow = reactive({ list: [], loading: false, detailVisible: false, detailLoading: false, detail: null, detailStatus: null });
         // instanceId -> graphId、graphId -> 定义名：待办列表只有 graphId，流程中文名靠定义列表补齐
@@ -329,16 +419,114 @@ createApp({
         async function loadToolPending() {
             tool.loading = true;
             try {
-                const json = await toolRequest('/api/tool-approval/pending');
+                // 显式传 mode=SYNC：/pending 不传 mode 时不过滤（向后兼容聊天页轮询），
+                // 本 Tab 只服务可逐单决策的同步通道单
+                const json = await toolRequest('/api/tool-approval/pending?mode=SYNC');
                 if (json && json.code === 200) tool.list = json.data || [];
             } catch (e) { console.error('加载待审批列表失败', e); }
             finally { tool.loading = false; }
         }
 
+        /** 工具审批状态文案：按 approval_mode 分流，GRAPH 单批准后还要等续跑，不能显示成「已通过」。 */
+        function toolStatusText(row) {
+            const s = row && row.status;
+            const graph = row && row.approvalMode === 'GRAPH';
+            if (s === 'PENDING') return '待审批';
+            if (s === 'APPROVED') return graph ? '已批准，等待续跑' : '已批准';
+            if (s === 'EXECUTED') return '已执行';
+            if (s === 'DENIED') return '已拒绝';
+            return s || '-';
+        }
+
+        function toolStatusTagType(row) {
+            const s = row && row.status;
+            if (s === 'EXECUTED') return 'success';
+            if (s === 'APPROVED') return row.approvalMode === 'GRAPH' ? 'primary' : 'success';
+            if (s === 'DENIED') return 'danger';
+            return 'warning';
+        }
+
+        /** 只有 SYNC 单能走逐单 approve/deny；GRAPH 单必须整批决策，否则后端必然 400。 */
+        function isSyncTool(row) {
+            return !row || row.approvalMode !== 'GRAPH';
+        }
+
+        async function loadToolGraphPending() {
+            toolGraph.loading = true;
+            try {
+                const json = await toolRequest('/api/tool-approval/pending?mode=GRAPH');
+                if (!json || json.code !== 200) return;
+                const rows = json.data || [];
+                toolGraph.list = rows;
+                toolGraph.total = rows.length;
+                // 按 threadId 分组：一轮挂起的多个 tool_call 必须一次决策完，列表也按轮次展示
+                const byThread = new Map();
+                rows.forEach(r => {
+                    const key = r.threadId || '-';
+                    if (!byThread.has(key)) byThread.set(key, []);
+                    byThread.get(key).push(r);
+                });
+                toolGraph.groups = [...byThread.entries()].map(([threadId, groupRows]) => ({
+                    threadId,
+                    rows: groupRows,
+                    // 整批决策要按 toolCallId 定位审批单，缺任一条就无法提交
+                    canDecide: threadId !== '-' && groupRows.every(r => !!r.toolCallId),
+                    toolNames: [...new Set(groupRows.map(r => r.toolName).filter(Boolean))],
+                    requestedAt: groupRows.reduce((min, r) =>
+                        (!min || (r.requestedAt && r.requestedAt < min)) ? r.requestedAt : min, null)
+                }));
+            } catch (e) { console.error('加载 Agent 待审批列表失败', e); }
+            finally { toolGraph.loading = false; }
+        }
+
+        function openGraphDecide(group) {
+            toolGraph.decideThreadId = group.threadId;
+            toolGraph.decideRows = group.rows.map(r => ({
+                toolCallId: r.toolCallId,
+                toolName: r.toolName,
+                argsJson: r.argsJson,
+                decision: 'APPROVED',
+                reason: ''
+            }));
+            toolGraph.decideVisible = true;
+        }
+
+        async function submitGraphDecide() {
+            if (!toolGraph.decideThreadId || !toolGraph.decideRows.length) return;
+            toolGraph.deciding = true;
+            try {
+                const json = await toolRequest('/api/tool-approval/decide', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        threadId: toolGraph.decideThreadId,
+                        decisions: toolGraph.decideRows.map(r => ({
+                            toolCallId: r.toolCallId,
+                            decision: r.decision,
+                            reason: r.decision === 'REJECTED' ? (r.reason || '人工拒绝') : null
+                        }))
+                    })
+                });
+                if (json && json.code === 200) {
+                    const d = json.data || {};
+                    ElementPlus.ElMessage.success(
+                        '整批决策完成：批准 ' + (d.approvedCount || 0) + ' 条、拒绝 ' + (d.rejectedCount || 0)
+                        + ' 条。已批准，请在对话页继续');
+                    toolGraph.decideVisible = false;
+                    loadToolGraphPending();
+                } else if (json) {
+                    ElementPlus.ElMessage.error('决策失败：' + (json.msg || ''));
+                }
+            } finally { toolGraph.deciding = false; }
+        }
+
         async function toolApprove(row) {
             const json = await toolRequest('/api/tool-approval/' + row.id + '/approve', { method: 'POST' });
             if (json && json.code === 200) {
-                ElementPlus.ElMessage.success('已批准 #' + row.id + '，等待线程继续执行');
+                // 按通道分流文案：SYNC 单批准后原请求线程立即继续执行；
+                // GRAPH 单走整批决策（新链路下原线程已释放），提示去对话页看续跑结果
+                ElementPlus.ElMessage.success('已批准 #' + row.id
+                    + (isSyncTool(row) ? '，工具将继续执行' : '，请在对话页继续'));
                 tool.detailVisible = false;
                 loadToolPending();
             } else if (json) {
@@ -627,6 +815,8 @@ createApp({
         function refreshActive() {
             if (activeTab.value === 'doc' || activeTab.value === 'flow') {
                 loadDocPending();
+            } else if (activeTab.value === 'toolGraph') {
+                loadToolGraphPending();
             } else {
                 loadToolPending();
             }
@@ -639,6 +829,8 @@ createApp({
                     historyLoaded = true;
                     loadHistory(1);
                 }
+            } else if (name === 'toolGraph') {
+                loadToolGraphPending();
             } else {
                 loadToolPending();
             }
@@ -654,10 +846,12 @@ createApp({
         onUnmounted(() => { if (timer) clearInterval(timer); });
 
         return {
-            activeTab, canApproveDoc, isAdmin, tool, doc, flow,
+            activeTab, canApproveDoc, isAdmin, tool, toolGraph, doc, flow,
             history, historyStatus, historyDocId, historyLoading,
             formatTime, onTabChange,
             toolApprove, toolDeny, showToolDetail,
+            toolStatusText, toolStatusTagType, isSyncTool,
+            openGraphDecide, submitGraphDecide,
             docApprove, docReject, docResumeRetry, loadHistory, historyText, historyTagType,
             docName, showDocDetail, formatSize,
             flowBrief, flowApprove, flowReject, showFlowDetail, instName,

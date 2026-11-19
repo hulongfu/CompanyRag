@@ -1,5 +1,6 @@
 package com.company.rag.web.controller;
 
+import com.company.rag.agent.approve.AgentApprovalResumeService;
 import com.company.rag.agent.service.AgentResult;
 import com.company.rag.agent.service.RagAgentService;
 import com.company.rag.common.model.R;
@@ -51,7 +52,7 @@ class ChatControllerTest {
         ragChatMemory = mock(RagChatMemory.class);
 
         controller = new ChatController(ragAgentService, mock(RagSearchService.class),
-                ragSessionService, ragChatMemory);
+                ragSessionService, ragChatMemory, mock(AgentApprovalResumeService.class));
 
         // 模拟已认证用户（JwtAuthenticationFilter 的产物）；userId 是审计底线
         SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(

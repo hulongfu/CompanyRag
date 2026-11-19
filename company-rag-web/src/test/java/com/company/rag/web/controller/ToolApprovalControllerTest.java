@@ -1,9 +1,12 @@
 package com.company.rag.web.controller;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -12,13 +15,18 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalRequestMapper;
 import com.company.rag.agent.approve.ToolApprovalService;
+import com.company.rag.agent.approve.ToolApprovalStatus;
 import com.company.rag.common.model.R;
 import com.company.rag.common.security.SecurityUser;
+import com.company.rag.web.controller.dto.DecideRequest;
+import com.company.rag.web.controller.dto.DecideResult;
+import com.company.rag.web.controller.dto.ThreadDecision;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -28,13 +36,17 @@ import org.springframework.security.core.context.SecurityContextHolder;
 /**
  * 工具审批 Controller 单元测试。
  * 覆盖方案①（租户 + 发起用户双过滤）：待审批列表仅展示当前用户自己的单；
- * approve/deny 仅允许当前租户 schema 内、由当前用户发起的单，防越权盲操作。
+ * approve/deny 仅允许当前租户 schema 内、由当前用户发起的 <b>SYNC</b> 单，防越权盲操作。
+ * 另覆盖 GRAPH 通道的整批决策 /decide 与视图 /decision。
  */
 @ExtendWith(MockitoExtension.class)
 class ToolApprovalControllerTest {
 
     /** 当前登录用户（SecurityContext 注入） */
     private static final Long CURRENT_USER_ID = 42L;
+
+    /** 合法 threadId（白名单格式 ag:{tenantId}:{UUID}） */
+    private static final String THREAD_ID = "ag:7:11111111-2222-3333-4444-555555555555";
 
     @Mock
     ToolApprovalService toolApprovalService;
@@ -59,9 +71,32 @@ class ToolApprovalControllerTest {
         SecurityContextHolder.clearContext();
     }
 
+    private ToolApprovalRequest syncRow(Long id) {
+        ToolApprovalRequest req = new ToolApprovalRequest();
+        req.setId(id);
+        req.setTenantId(7L);
+        req.setRequesterUserId(CURRENT_USER_ID);
+        req.setApprovalMode(ToolApprovalService.MODE_SYNC);
+        return req;
+    }
+
+    private ToolApprovalRequest graphRow(Long id, String toolCallId, String status) {
+        ToolApprovalRequest req = new ToolApprovalRequest();
+        req.setId(id);
+        req.setTenantId(7L);
+        req.setRequesterUserId(CURRENT_USER_ID);
+        req.setApprovalMode(ToolApprovalService.MODE_GRAPH);
+        req.setThreadId(THREAD_ID);
+        req.setToolCallId(toolCallId);
+        req.setStatus(status);
+        req.setResumeState(ToolApprovalService.RESUME_STATE_NONE);
+        req.setResumeAttempts(0);
+        return req;
+    }
+
     @Test
     void pending_rejectsWithoutTenantHeader() {
-        assertThrows(IllegalArgumentException.class, () -> controller.pending(null));
+        assertThrows(IllegalArgumentException.class, () -> controller.pending(null, null));
     }
 
     @Test
@@ -72,12 +107,17 @@ class ToolApprovalControllerTest {
         req.setRequesterUserId(CURRENT_USER_ID);
         when(mapper.selectList(org.mockito.ArgumentMatchers.any())).thenReturn(List.of(req));
 
-        R<List<ToolApprovalRequest>> r = controller.pending(7L);
+        R<List<ToolApprovalRequest>> r = controller.pending(null, 7L);
 
         verify(mapper).selectList(org.mockito.ArgumentMatchers.any(LambdaQueryWrapper.class));
         assertNotNull(r);
         assertEquals(1, r.getData().size());
         assertEquals("execute", r.getData().get(0).getToolName());
+    }
+
+    @Test
+    void pending_rejectsUnknownMode() {
+        assertThrows(IllegalArgumentException.class, () -> controller.pending("BOGUS", 7L));
     }
 
     @Test
@@ -87,11 +127,7 @@ class ToolApprovalControllerTest {
 
     @Test
     void approve_delegatesAndReturnsOk_whenOwnedByCurrentUser() {
-        ToolApprovalRequest req = new ToolApprovalRequest();
-        req.setId(1L);
-        req.setTenantId(7L);
-        req.setRequesterUserId(CURRENT_USER_ID);
-        when(mapper.selectById(1L)).thenReturn(req);
+        when(mapper.selectById(1L)).thenReturn(syncRow(1L));
         when(toolApprovalService.approve(anyLong())).thenReturn(true);
 
         R<Void> r = controller.approve(1L, 7L);
@@ -101,10 +137,20 @@ class ToolApprovalControllerTest {
     }
 
     @Test
+    void approve_rejectsGraphModeRequest() {
+        ToolApprovalRequest req = graphRow(1L, "call-1", ToolApprovalStatus.PENDING);
+        when(mapper.selectById(1L)).thenReturn(req);
+
+        R<Void> r = controller.approve(1L, 7L);
+
+        // GRAPH 单只能整批决策，逐单 approve 会让该轮其它单留在 PENDING 而反复重新挂起
+        verify(toolApprovalService, never()).approve(anyLong());
+        assertEquals(400, r.getCode());
+    }
+
+    @Test
     void approve_rejectsWhenNotOwnedByCurrentUser() {
-        ToolApprovalRequest req = new ToolApprovalRequest();
-        req.setId(1L);
-        req.setTenantId(7L);
+        ToolApprovalRequest req = syncRow(1L);
         req.setRequesterUserId(999L); // 其他用户发起的单
         when(mapper.selectById(1L)).thenReturn(req);
 
@@ -116,10 +162,8 @@ class ToolApprovalControllerTest {
 
     @Test
     void approve_rejectsWhenTenantMismatch() {
-        ToolApprovalRequest req = new ToolApprovalRequest();
-        req.setId(1L);
+        ToolApprovalRequest req = syncRow(1L);
         req.setTenantId(999L); // 其他租户的单
-        req.setRequesterUserId(CURRENT_USER_ID);
         when(mapper.selectById(1L)).thenReturn(req);
 
         R<Void> r = controller.approve(1L, 7L);
@@ -140,11 +184,7 @@ class ToolApprovalControllerTest {
 
     @Test
     void approve_delegatesAndReturnsFail_whenNotPending() {
-        ToolApprovalRequest req = new ToolApprovalRequest();
-        req.setId(1L);
-        req.setTenantId(7L);
-        req.setRequesterUserId(CURRENT_USER_ID);
-        when(mapper.selectById(1L)).thenReturn(req);
+        when(mapper.selectById(1L)).thenReturn(syncRow(1L));
         when(toolApprovalService.approve(anyLong())).thenReturn(false);
 
         R<Void> r = controller.approve(1L, 7L);
@@ -159,12 +199,8 @@ class ToolApprovalControllerTest {
 
     @Test
     void deny_delegatesAndReturnsOk_whenOwnedByCurrentUser() {
-        ToolApprovalRequest req = new ToolApprovalRequest();
-        req.setId(1L);
-        req.setTenantId(7L);
-        req.setRequesterUserId(CURRENT_USER_ID);
-        when(mapper.selectById(1L)).thenReturn(req);
-        when(toolApprovalService.deny(anyLong(), org.mockito.ArgumentMatchers.any(String.class))).thenReturn(true);
+        when(mapper.selectById(1L)).thenReturn(syncRow(1L));
+        when(toolApprovalService.deny(anyLong(), anyString())).thenReturn(true);
 
         R<Void> r = controller.deny(1L, "原因", 7L);
 
@@ -174,11 +210,7 @@ class ToolApprovalControllerTest {
 
     @Test
     void deny_usesDefaultReason_whenBlank() {
-        ToolApprovalRequest req = new ToolApprovalRequest();
-        req.setId(1L);
-        req.setTenantId(7L);
-        req.setRequesterUserId(CURRENT_USER_ID);
-        when(mapper.selectById(1L)).thenReturn(req);
+        when(mapper.selectById(1L)).thenReturn(syncRow(1L));
         when(toolApprovalService.deny(1L, "人工拒绝")).thenReturn(true);
 
         R<Void> r = controller.deny(1L, "   ", 7L);
@@ -188,30 +220,168 @@ class ToolApprovalControllerTest {
     }
 
     @Test
+    void deny_rejectsGraphModeRequest() {
+        when(mapper.selectById(1L)).thenReturn(graphRow(1L, "call-1", ToolApprovalStatus.PENDING));
+
+        R<Void> r = controller.deny(1L, "原因", 7L);
+
+        verify(toolApprovalService, never()).deny(anyLong(), anyString());
+        assertEquals(400, r.getCode());
+    }
+
+    @Test
     void deny_rejectsWhenNotOwnedByCurrentUser() {
-        ToolApprovalRequest req = new ToolApprovalRequest();
-        req.setId(1L);
-        req.setTenantId(7L);
+        ToolApprovalRequest req = syncRow(1L);
         req.setRequesterUserId(999L); // 其他用户发起的单
         when(mapper.selectById(1L)).thenReturn(req);
 
         R<Void> r = controller.deny(1L, "原因", 7L);
 
-        verify(toolApprovalService, never()).deny(anyLong(), org.mockito.ArgumentMatchers.any(String.class));
+        verify(toolApprovalService, never()).deny(anyLong(), anyString());
         assertEquals(400, r.getCode());
     }
 
     @Test
     void deny_delegatesAndReturnsFail_whenNotPending() {
-        ToolApprovalRequest req = new ToolApprovalRequest();
-        req.setId(1L);
-        req.setTenantId(7L);
-        req.setRequesterUserId(CURRENT_USER_ID);
-        when(mapper.selectById(1L)).thenReturn(req);
-        when(toolApprovalService.deny(anyLong(), org.mockito.ArgumentMatchers.any(String.class))).thenReturn(false);
+        when(mapper.selectById(1L)).thenReturn(syncRow(1L));
+        when(toolApprovalService.deny(anyLong(), anyString())).thenReturn(false);
 
         R<Void> r = controller.deny(1L, "原因", 7L);
 
         assertEquals(400, r.getCode());
+    }
+
+    // ---------- GRAPH 整批决策 ----------
+
+    @Test
+    void decide_mapsApiVocabularyToDbVocabulary() {
+        // 两张 PENDING 单：一条批准、一条拒绝。API 用 REJECTED，落库必须是 DENIED
+        List<ToolApprovalRequest> pending = List.of(
+                graphRow(1L, "call-1", ToolApprovalStatus.PENDING),
+                graphRow(2L, "call-2", ToolApprovalStatus.PENDING));
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(pending);
+        when(toolApprovalService.isResumeReady(THREAD_ID)).thenReturn(true);
+
+        R<DecideResult> r = controller.decide(new DecideRequest(THREAD_ID, List.of(
+                new DecideRequest.DecisionItem("call-1", "APPROVED", null),
+                new DecideRequest.DecisionItem("call-2", "REJECTED", "高危"))), 7L);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ToolApprovalService.GraphDecision>> captor =
+                ArgumentCaptor.forClass(List.class);
+        verify(toolApprovalService).decideGraphBatch(org.mockito.ArgumentMatchers.eq(7L),
+                org.mockito.ArgumentMatchers.eq(THREAD_ID), captor.capture());
+        List<ToolApprovalService.GraphDecision> decisions = captor.getValue();
+        assertEquals(2, decisions.size());
+        assertTrue(decisions.get(0).approved());
+        assertFalse(decisions.get(1).approved());
+        assertEquals("高危", decisions.get(1).reason());
+        assertEquals(200, r.getCode());
+    }
+
+    @Test
+    void decide_rejectsPartialCoverage_ofPendingBatch() {
+        List<ToolApprovalRequest> pending = List.of(
+                graphRow(1L, "call-1", ToolApprovalStatus.PENDING),
+                graphRow(2L, "call-2", ToolApprovalStatus.PENDING));
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(pending);
+
+        // 缺 call-2：框架 validateFeedback 拿不到反馈会重新挂起，必须拒绝部分提交
+        assertThrows(IllegalArgumentException.class, () -> controller.decide(
+                new DecideRequest(THREAD_ID, List.of(
+                        new DecideRequest.DecisionItem("call-1", "APPROVED", null))), 7L));
+
+        verify(toolApprovalService, never()).decideGraphBatch(anyLong(), anyString(),
+                org.mockito.ArgumentMatchers.anyList());
+    }
+
+    @Test
+    void decide_rejectsDuplicatedToolCallId() {
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of(
+                graphRow(1L, "call-1", ToolApprovalStatus.PENDING)));
+
+        assertThrows(IllegalArgumentException.class, () -> controller.decide(
+                new DecideRequest(THREAD_ID, List.of(
+                        new DecideRequest.DecisionItem("call-1", "APPROVED", null),
+                        new DecideRequest.DecisionItem("call-1", "REJECTED", null))), 7L));
+    }
+
+    @Test
+    void decide_rejectsUnknownDecisionVocabulary() {
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of(
+                graphRow(1L, "call-1", ToolApprovalStatus.PENDING)));
+
+        // DENIED 是 DB 词汇，不接受它作为 API 入参，避免两套词汇混用
+        assertThrows(IllegalArgumentException.class, () -> controller.decide(
+                new DecideRequest(THREAD_ID, List.of(
+                        new DecideRequest.DecisionItem("call-1", "DENIED", null))), 7L));
+    }
+
+    @Test
+    void decide_rejectsMalformedThreadId() {
+        // 路径穿越式 threadId 不得进入查询
+        assertThrows(IllegalArgumentException.class, () -> controller.decide(
+                new DecideRequest("ag:7:../../etc/passwd", List.of(
+                        new DecideRequest.DecisionItem("call-1", "APPROVED", null))), 7L));
+    }
+
+    @Test
+    void decide_rejectsWhenThreadOwnedByOtherUser() {
+        ToolApprovalRequest other = graphRow(1L, "call-1", ToolApprovalStatus.PENDING);
+        other.setRequesterUserId(999L);
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of(other));
+
+        assertThrows(IllegalArgumentException.class, () -> controller.decide(
+                new DecideRequest(THREAD_ID, List.of(
+                        new DecideRequest.DecisionItem("call-1", "APPROVED", null))), 7L));
+
+        verify(toolApprovalService, never()).decideGraphBatch(anyLong(), anyString(),
+                org.mockito.ArgumentMatchers.anyList());
+    }
+
+    @Test
+    void decide_resumeReadyComesFromDb_notFromSubmittedDecisions() {
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of(
+                graphRow(1L, "call-1", ToolApprovalStatus.PENDING)));
+        // 决策全部提交成功，但 DB 侧判定仍不可续跑（例：另一实例正在续跑，resume_state=RUNNING）
+        when(toolApprovalService.isResumeReady(THREAD_ID)).thenReturn(false);
+
+        R<DecideResult> r = controller.decide(new DecideRequest(THREAD_ID, List.of(
+                new DecideRequest.DecisionItem("call-1", "APPROVED", null))), 7L);
+
+        assertFalse(r.getData().resumeReady());
+        verify(toolApprovalService).isResumeReady(THREAD_ID);
+    }
+
+    @Test
+    void decision_countsStatuses_withExecutedAlsoCountedAsApproved() {
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of(
+                graphRow(1L, "call-1", ToolApprovalStatus.PENDING),
+                graphRow(2L, "call-2", ToolApprovalStatus.APPROVED),
+                graphRow(3L, "call-3", ToolApprovalStatus.DENIED),
+                graphRow(4L, "call-4", ToolApprovalStatus.EXECUTED)));
+        when(toolApprovalService.isResumeReady(THREAD_ID)).thenReturn(false);
+
+        R<ThreadDecision> r = controller.decision(THREAD_ID, 7L);
+
+        ThreadDecision data = r.getData();
+        assertEquals(THREAD_ID, data.threadId());
+        assertEquals(ToolApprovalService.MODE_GRAPH, data.approvalMode());
+        assertEquals(4, data.total());
+        assertEquals(1, data.pending());
+        // EXECUTED 既算已批准也算已执行
+        assertEquals(2, data.approved());
+        assertEquals(1, data.rejected());
+        assertEquals(1, data.executed());
+        assertEquals(ToolApprovalService.RESUME_STATE_NONE, data.resumeState());
+        assertEquals(0, data.resumeAttempts());
+        assertFalse(data.resumeReady());
+    }
+
+    @Test
+    void decision_rejectsWhenThreadMissing() {
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of());
+
+        assertThrows(IllegalArgumentException.class, () -> controller.decision(THREAD_ID, 7L));
     }
 }

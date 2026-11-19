@@ -9,6 +9,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.Arrays;
@@ -339,6 +340,49 @@ public class ToolApprovalService {
             }
         }
         return pending == 0 && decided == total;
+    }
+
+    /**
+     * GRAPH 通道整批决策：事务内逐单原子更新。
+     *
+     * <p><b>为什么必须整批</b>：框架 {@code validateFeedback} 要求每个待审批 tool_call 都能匹配到反馈，
+     * 缺一即重新挂起并重复落 PENDING 单，逐单审批会陷入「挂起→落单→挂起」的死循环。
+     *
+     * <p>更新条件带 {@code approval_mode='GRAPH'}：与 SYNC 通道的 {@link #approve}/{@link #deny} 互斥，
+     * 即使调用方传入 SYNC 单 id 也不会被本方法改写。
+     *
+     * @param tenantId  租户 ID（取自请求头，仅作日志与越权兜底）
+     * @param threadId  业务键，仅用于日志定位
+     * @param decisions 整批决策项，状态用 DB 词汇（{@code APPROVED} / {@code DENIED}）
+     * @return 实际更新行数；小于 decisions 数量说明有单已被并发决策，调用方需回查 DB 取真实计数
+     */
+    @Transactional
+    public int decideGraphBatch(Long tenantId, String threadId, List<GraphDecision> decisions) {
+        int updated = 0;
+        for (GraphDecision decision : decisions) {
+            LambdaUpdateWrapper<ToolApprovalRequest> wrapper = new LambdaUpdateWrapper<ToolApprovalRequest>()
+                    .eq(ToolApprovalRequest::getId, decision.id())
+                    .eq(ToolApprovalRequest::getStatus, ToolApprovalStatus.PENDING)
+                    .eq(ToolApprovalRequest::getApprovalMode, MODE_GRAPH);
+            ToolApprovalRequest update = new ToolApprovalRequest();
+            update.setStatus(decision.approved() ? ToolApprovalStatus.APPROVED : ToolApprovalStatus.DENIED);
+            update.setResult(decision.approved() ? null : decision.reason());
+            update.setDecidedAt(LocalDateTime.now());
+            updated += mapper.update(update, wrapper);
+        }
+        log.info("[APPROVAL] GRAPH 整批决策完成 tenantId={} threadId={} 提交={} 更新={}",
+                tenantId, threadId, decisions.size(), updated);
+        return updated;
+    }
+
+    /**
+     * 整批决策项。
+     *
+     * @param id       审批单主键
+     * @param approved true=批准，false=拒绝
+     * @param reason   拒绝原因（批准时忽略）
+     */
+    public record GraphDecision(Long id, boolean approved, String reason) {
     }
 
     /** 续跑重试上限（配置项 {@code approval.max-resume-attempts}，默认 {@link #MAX_RESUME_ATTEMPTS}）。 */
