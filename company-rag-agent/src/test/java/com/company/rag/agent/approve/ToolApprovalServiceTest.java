@@ -1,6 +1,7 @@
 package com.company.rag.agent.approve;
 
 import com.company.rag.agent.config.ApprovalProperties;
+import com.company.rag.agent.stream.ApprovalFrame;
 import com.company.rag.agent.tool.AgentTool;
 import com.company.rag.tenant.context.TenantContext;
 import org.junit.jupiter.api.AfterEach;
@@ -11,7 +12,9 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -22,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -420,6 +424,84 @@ class ToolApprovalServiceTest {
 
         assertThrows(IllegalStateException.class, () -> service.createGraphRequest("execute", Map.of(),
                 "sess-1", "call-1", "ag:1001:t-1", "q"));
+    }
+
+    // ---------- createGraphRequests（整批落单） ----------
+
+    /**
+     * 整批落单必须保持与挂起帧同序：前端按下标把 requestIds 绑到审批卡片，
+     * 顺序错位会把「批准」打到另一个工具上。
+     */
+    @Test
+    void createGraphRequests_persistsEveryFrameInOrder() {
+        AtomicLong seq = new AtomicLong(20);
+        when(mapper.insertIgnoreConflict(any(ToolApprovalRequest.class))).thenAnswer(inv -> {
+            ((ToolApprovalRequest) inv.getArgument(0)).setId(seq.incrementAndGet());
+            return 1;
+        });
+
+        List<ToolApprovalRequest> saved = service.createGraphRequests(List.of(
+                new ApprovalFrame("call-1", "execute", "{\"command\":\"ls\"}"),
+                new ApprovalFrame("call-2", "deleteDocument", "{\"docId\":\"7\"}")),
+                "sess-1", "ag:1001:t-1", "帮我看看磁盘");
+
+        assertThat(saved).extracting(ToolApprovalRequest::getId).containsExactly(21L, 22L);
+        ArgumentCaptor<ToolApprovalRequest> captor = ArgumentCaptor.forClass(ToolApprovalRequest.class);
+        verify(mapper, times(2)).insertIgnoreConflict(captor.capture());
+        assertThat(captor.getAllValues()).extracting(ToolApprovalRequest::getToolCallId)
+                .containsExactly("call-1", "call-2");
+        assertThat(captor.getAllValues()).allSatisfy(row -> {
+            assertSame(ToolApprovalService.MODE_GRAPH, row.getApprovalMode());
+            assertSame(ToolApprovalStatus.PENDING, row.getStatus());
+            assertEquals("ag:1001:t-1", row.getThreadId());
+            assertEquals("帮我看看磁盘", row.getQueryText());
+        });
+        assertTrue(waitersMap().isEmpty(), "GRAPH 通道不得注册 latch");
+    }
+
+    /**
+     * 帧里的 argsJson 已由 {@code NodeOutputMapper} 脱敏，落单时不得二次脱敏：
+     * 二次处理会把已脱敏的 {@code ***} 当作明文再走一遍规则，正常字段值一旦被误伤就无法还原。
+     */
+    @Test
+    void createGraphRequests_doesNotReMaskAlreadyRedactedArguments() {
+        when(mapper.insertIgnoreConflict(any(ToolApprovalRequest.class))).thenAnswer(inv -> {
+            ((ToolApprovalRequest) inv.getArgument(0)).setId(21L);
+            return 1;
+        });
+
+        service.createGraphRequests(List.of(new ApprovalFrame("call-1", "execute",
+                "{\"password\":\"***\",\"keep\":\"a***b\"}")), "sess-1", "ag:1001:t-1", "q");
+
+        ArgumentCaptor<ToolApprovalRequest> captor = ArgumentCaptor.forClass(ToolApprovalRequest.class);
+        verify(mapper).insertIgnoreConflict(captor.capture());
+        assertEquals("{\"password\":\"***\",\"keep\":\"a***b\"}", captor.getValue().getArgsJson());
+    }
+
+    /** 边界：空批次不应触库，返回空列表（调用方已在更早处拦截，此处守住服务自身契约）。 */
+    @Test
+    void createGraphRequests_emptyBatch_touchesNoDatabase() {
+        assertThat(service.createGraphRequests(List.of(), "sess-1", "ag:1001:t-1", "q")).isEmpty();
+        verify(mapper, never()).insertIgnoreConflict(any());
+    }
+
+    /**
+     * 异常：批次内任一条落单失败必须整体抛出。
+     * 若吞掉继续，前端会收到「卡片数 &gt; 审批单数」的半批状态，缺单那张卡永远决策不了。
+     */
+    @Test
+    void createGraphRequests_whenAnyRowFails_throwsAndDoesNotReturnPartialBatch() {
+        when(mapper.insertIgnoreConflict(any(ToolApprovalRequest.class)))
+                .thenAnswer(inv -> {
+                    ((ToolApprovalRequest) inv.getArgument(0)).setId(21L);
+                    return 1;
+                })
+                .thenThrow(new IllegalStateException("db down"));
+
+        assertThrows(IllegalStateException.class, () -> service.createGraphRequests(List.of(
+                new ApprovalFrame("call-1", "execute", "{}"),
+                new ApprovalFrame("call-2", "deleteDocument", "{}")),
+                "sess-1", "ag:1001:t-1", "q"));
     }
 
     // ---------- isResumeReady（唯一判定式实现点） ----------

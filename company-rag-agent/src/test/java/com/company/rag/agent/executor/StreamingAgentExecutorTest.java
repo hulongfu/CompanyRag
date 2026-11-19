@@ -38,7 +38,8 @@ class StreamingAgentExecutorTest {
         recorder = new ToolCallRecorder();
         executor = new StreamingAgentExecutor(tenantReactAgentProvider, recorder,
                 new com.company.rag.agent.stream.NodeOutputMapper(),
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
+                mock(com.company.rag.agent.approve.ToolApprovalService.class));
     }
 
     @Test

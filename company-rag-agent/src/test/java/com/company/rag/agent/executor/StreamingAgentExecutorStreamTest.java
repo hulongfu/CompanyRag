@@ -4,11 +4,15 @@ import com.alibaba.cloud.ai.graph.CompiledGraph;
 import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
 import com.alibaba.cloud.ai.graph.streaming.OutputType;
 import com.alibaba.cloud.ai.graph.streaming.StreamingOutput;
+import com.company.rag.agent.approve.ToolApprovalRequest;
+import com.company.rag.agent.approve.ToolApprovalService;
 import com.company.rag.agent.stream.AgentStreamEvent;
 import com.company.rag.agent.stream.AgentStreamEventType;
+import com.company.rag.agent.stream.ApprovalFrame;
 import com.company.rag.agent.stream.NodeOutputMapper;
 import com.company.rag.agent.stream.TenantStreamContext;
 import com.company.rag.common.tool.ToolCallRecorder;
@@ -34,9 +38,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -60,6 +66,7 @@ class StreamingAgentExecutorStreamTest {
     private CompiledGraph compiledGraph;
     private ToolCallRecorder recorder;
     private SimpleMeterRegistry meterRegistry;
+    private ToolApprovalService toolApprovalService;
     private StreamingAgentExecutor executor;
 
     private final Executor directExecutor = Runnable::run;
@@ -73,7 +80,9 @@ class StreamingAgentExecutorStreamTest {
         compiledGraph = mock(CompiledGraph.class);
         recorder = mock(ToolCallRecorder.class);
         meterRegistry = new SimpleMeterRegistry();
-        executor = new StreamingAgentExecutor(tenantReactAgentProvider, recorder, new NodeOutputMapper(), meterRegistry);
+        toolApprovalService = mock(ToolApprovalService.class);
+        executor = new StreamingAgentExecutor(tenantReactAgentProvider, recorder, new NodeOutputMapper(),
+                meterRegistry, toolApprovalService);
         when(reactAgent.getAndCompileGraph()).thenReturn(compiledGraph);
         when(recorder.captureToolContext()).thenReturn("ctx");
         when(recorder.usedTool(anyString())).thenReturn(true);
@@ -336,5 +345,136 @@ class StreamingAgentExecutorStreamTest {
                                            List<Message> messages) {
         return executor.executeStream(messages, SESSION_ID, THREAD_ID, null, null,
                 cancelled, ctx, directExecutor, 60, 5).collectList().block();
+    }
+
+    // ---------------- 挂起（审批门）链路 ----------------
+
+    /** 构造框架挂起帧，参数为 LLM 原始明文。 */
+    private static InterruptionMetadata interruption(String id, String tool, String rawArgs) {
+        return interruption(new String[][]{{id, tool, rawArgs}});
+    }
+
+    /** 一轮挂起 = 一帧多个 ToolFeedback（框架把整批待审批工具放在同一帧里）。 */
+    private static InterruptionMetadata interruption(String[][] feedbacks) {
+        InterruptionMetadata.Builder builder = InterruptionMetadata.builder()
+                .nodeId(RunnableConfig.AGENT_TOOL_NAME);
+        for (String[] f : feedbacks) {
+            builder.addToolFeedback(InterruptionMetadata.ToolFeedback.builder()
+                    .id(f[0]).name(f[1]).arguments(f[2]).build());
+        }
+        return builder.build();
+    }
+
+    /** 桩：落单返回指定 id 的审批单。 */
+    private void givenPersistedRequestIds(Long... ids) {
+        List<ToolApprovalRequest> saved = new java.util.ArrayList<>();
+        for (Long id : ids) {
+            ToolApprovalRequest req = new ToolApprovalRequest();
+            req.setId(id);
+            saved.add(req);
+        }
+        when(toolApprovalService.createGraphRequests(anyList(), anyString(), anyString(), anyString()))
+                .thenReturn(saved);
+    }
+
+    /**
+     * spec §7-19①：挂起轮必须以 SUSPENDED 收尾，不得静默发 DONE。
+     * DONE 是「本轮结束、可落库」的信号，误发会把「我要调用某工具」这类半截答案写进会话历史。
+     */
+    @Test
+    void executeStream_interruptionFrame_finishesWithSuspendedAndNoDone() {
+        givenGraphStream(Flux.just(modelChunk("我"), interruption("c1", "queryDatabase", "{\"sql\":\"select 1\"}")));
+        givenPersistedRequestIds(101L);
+
+        List<AgentStreamEvent> events = collect(contextOf("tenant_a"), new AtomicBoolean(false));
+
+        assertThat(events.get(events.size() - 1).type()).isEqualTo(AgentStreamEventType.SUSPENDED);
+        assertThat(events).noneMatch(e -> e.type() == AgentStreamEventType.DONE);
+        assertThat(events).noneMatch(e -> e.type() == AgentStreamEventType.ERROR);
+        assertThat(events.get(events.size() - 1).threadId()).isEqualTo(THREAD_ID);
+    }
+
+    /**
+     * spec §7-19③：APPROVAL_REQUIRED 恰好一条，且 requestIds 与 frames 同序等长 ——
+     * 前端按下标把审批单 id 绑到卡片，错位会把批准打到别的工具上。
+     */
+    @Test
+    void executeStream_interruptionFrame_emitsSingleApprovalRequiredWithAlignedRequestIds() {
+        givenGraphStream(Flux.just(interruption(new String[][]{
+                {"c1", "queryDatabase", "{\"sql\":\"select 1\"}"},
+                {"c2", "deleteDocument", "{\"docId\":\"7\"}"}})));
+        givenPersistedRequestIds(101L, 102L);
+
+        List<AgentStreamEvent> events = collect(contextOf("tenant_a"), new AtomicBoolean(false));
+
+        List<AgentStreamEvent> approvals = events.stream()
+                .filter(e -> e.type() == AgentStreamEventType.APPROVAL_REQUIRED)
+                .toList();
+        assertThat(approvals).hasSize(1);
+        assertThat(approvals.get(0).requestIds()).containsExactly("101", "102");
+        assertThat(approvals.get(0).frames()).hasSize(approvals.get(0).requestIds().size());
+        assertThat(approvals.get(0).threadId()).isEqualTo(THREAD_ID);
+    }
+
+    /** 落单必须带 threadId 与本轮原始 query，否则续跑找不到 checkpoint、也拿不到用户原话。 */
+    @Test
+    void executeStream_interruptionFrame_persistsWithThreadIdAndOriginalQuery() {
+        givenGraphStream(Flux.just(interruption("c1", "queryDatabase", "{\"sql\":\"select 1\"}")));
+        givenPersistedRequestIds(101L);
+
+        collect(contextOf("tenant_a"), new AtomicBoolean(false), List.of(new UserMessage("帮我查订单")));
+
+        ArgumentCaptor<List<ApprovalFrame>> frames = ArgumentCaptor.forClass(List.class);
+        verify(toolApprovalService).createGraphRequests(frames.capture(),
+                org.mockito.ArgumentMatchers.eq(SESSION_ID),
+                org.mockito.ArgumentMatchers.eq(THREAD_ID),
+                org.mockito.ArgumentMatchers.eq("帮我查订单"));
+        assertThat(frames.getValue()).extracting(ApprovalFrame::toolCallId).containsExactly("c1");
+    }
+
+    /**
+     * 边界：挂起帧没有待审批项（框架契约被破坏）时必须以 ERROR 收场。
+     * 若放过，前端会收到一条空白审批卡 + SUSPENDED，该轮永远等不到决策。
+     */
+    @Test
+    void executeStream_interruptionFrameWithoutFrames_emitsErrorAndNoSuspended() {
+        givenGraphStream(Flux.just(InterruptionMetadata.builder()
+                .nodeId(RunnableConfig.AGENT_TOOL_NAME).build()));
+
+        List<AgentStreamEvent> events = collect(contextOf("tenant_a"), new AtomicBoolean(false));
+
+        assertThat(events).extracting(AgentStreamEvent::type)
+                .containsExactly(AgentStreamEventType.ERROR);
+        assertThat(events.get(0).text()).contains("待审批");
+        verify(toolApprovalService, never()).createGraphRequests(anyList(), anyString(), anyString(), anyString());
+    }
+
+    /**
+     * 异常：落单失败（DB 不可用）必须降级为 ERROR 且不发 SUSPENDED。
+     * 此时事件尚未发出，前端不会出现「卡片已渲染、单据不存在」的悬空状态。
+     */
+    @Test
+    void executeStream_persistFails_emitsErrorAndNoSuspended() {
+        givenGraphStream(Flux.just(interruption("c1", "queryDatabase", "{\"sql\":\"select 1\"}")));
+        when(toolApprovalService.createGraphRequests(anyList(), anyString(), anyString(), anyString()))
+                .thenThrow(new IllegalStateException("db down"));
+
+        List<AgentStreamEvent> events = collect(contextOf("tenant_a"), new AtomicBoolean(false));
+
+        assertThat(events).noneMatch(e -> e.type() == AgentStreamEventType.APPROVAL_REQUIRED);
+        assertThat(events).noneMatch(e -> e.type() == AgentStreamEventType.SUSPENDED);
+        assertThat(events.get(events.size() - 1).type()).isEqualTo(AgentStreamEventType.ERROR);
+    }
+
+    /** 挂起轮仍要清理 ThreadLocal 与工具记录：池线程复用不能串租户。 */
+    @Test
+    void executeStream_suspended_stillCleansUp() {
+        givenGraphStream(Flux.just(interruption("c1", "queryDatabase", "{}")));
+        givenPersistedRequestIds(101L);
+
+        collect(contextOf("tenant_a"), new AtomicBoolean(false));
+
+        verify(recorder).clearRecords();
+        assertThat(TenantContext.getTenantId()).isNull();
     }
 }

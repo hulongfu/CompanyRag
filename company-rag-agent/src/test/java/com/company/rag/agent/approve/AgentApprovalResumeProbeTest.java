@@ -359,7 +359,8 @@ class AgentApprovalResumeProbeTest {
         ToolCallRecorder recorder = mock(ToolCallRecorder.class);
         when(recorder.captureToolContext()).thenReturn("ctx");
         when(recorder.usedTool(anyString())).thenReturn(true);
-        return new StreamingAgentExecutor(provider, recorder, new NodeOutputMapper(), new SimpleMeterRegistry());
+        return new StreamingAgentExecutor(provider, recorder, new NodeOutputMapper(), new SimpleMeterRegistry(),
+                mock(ToolApprovalService.class));
     }
 
     /** 组装一个只 mock 掉 I/O 依赖的续跑服务，熔断器用真注册表避免桩化记账。 */

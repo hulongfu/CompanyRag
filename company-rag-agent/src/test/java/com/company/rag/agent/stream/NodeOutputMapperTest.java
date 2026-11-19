@@ -3,6 +3,7 @@ package com.company.rag.agent.stream;
 import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
 import com.alibaba.cloud.ai.graph.streaming.OutputType;
 import com.alibaba.cloud.ai.graph.streaming.StreamingOutput;
 import org.junit.jupiter.api.Test;
@@ -10,6 +11,8 @@ import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -214,5 +217,101 @@ class NodeOutputMapperTest {
     @Test
     void map_nullInput_ignored() {
         assertThat(mapper.map(null)).isEmpty();
+    }
+
+    /** 构造框架挂起帧：参数是 LLM 产出的原始明文，与真机一致。 */
+    private static InterruptionMetadata interruption(InterruptionMetadata.ToolFeedback... feedbacks) {
+        InterruptionMetadata.Builder builder = InterruptionMetadata.builder()
+                .nodeId(RunnableConfig.AGENT_TOOL_NAME);
+        for (InterruptionMetadata.ToolFeedback feedback : feedbacks) {
+            builder.addToolFeedback(feedback);
+        }
+        return builder.build();
+    }
+
+    private static InterruptionMetadata.ToolFeedback feedback(String id, String tool, String rawArguments) {
+        return InterruptionMetadata.ToolFeedback.builder()
+                .id(id).name(tool).arguments(rawArguments).build();
+    }
+
+    /**
+     * 挂起帧必须展开成恰好一条 APPROVAL_REQUIRED：多条会让前端渲染重复审批卡，
+     * 零条则挂起信号丢失、前端永远等不到决策入口。
+     */
+    @Test
+    void map_interruptionFrame_emitsSingleApprovalRequiredCarryingAllFrames() {
+        var events = mapper.map(interruption(
+                feedback("c1", "queryDatabase", "{\"sql\":\"select 1\"}"),
+                feedback("c2", "deleteDocument", "{\"docId\":\"7\"}")));
+
+        assertThat(events).hasSize(1);
+        assertThat(events.get(0).type()).isEqualTo(AgentStreamEventType.APPROVAL_REQUIRED);
+        assertThat(events.get(0).frames()).extracting(ApprovalFrame::toolCallId, ApprovalFrame::toolName)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("c1", "queryDatabase"),
+                        org.assertj.core.groups.Tuple.tuple("c2", "deleteDocument"));
+        // 审批单 id 只有落库后才存在，本类不持有运行上下文，必须留空由执行器落单后重建补全
+        assertThat(events.get(0).requestIds()).isEmpty();
+        assertThat(events.get(0).threadId()).isNull();
+    }
+
+    /**
+     * §7-17③ 脱敏唯一出口的源码级守卫：执行器不得自己读 {@code ToolFeedback.getArguments()}。
+     * 一旦执行器出现这两个符号，说明它在 {@code NodeOutputMapper} 之外另开了一条取明文的路，
+     * 脱敏就有旁路可走（SSE 明文外泄 + args_json 落明文）。
+     */
+    @Test
+    void streamingExecutor_neverReadsRawToolFeedbackArguments() throws Exception {
+        String source = Files.readString(Path.of(
+                "src/main/java/com/company/rag/agent/executor/StreamingAgentExecutor.java"));
+
+        assertThat(source).doesNotContain("ToolFeedback").doesNotContain("getArguments");
+    }
+
+    /**
+     * 唯一脱敏出口守卫：ToolFeedback.getArguments() 是明文，可能含密钥。
+     * 一旦这里漏掉脱敏，明文会随 SSE 直接进浏览器并被落进 args_json。
+     */
+    @Test
+    void extractApproval_redactsSensitiveArguments() {
+        List<ApprovalFrame> frames = mapper.extractApproval(interruption(
+                feedback("c1", "queryDatabase", "{\"password\":\"P@ssw0rd!\",\"sql\":\"select 1\"}")));
+
+        assertThat(frames).hasSize(1);
+        assertThat(frames.get(0).redactedArguments()).doesNotContain("P@ssw0rd!");
+        assertThat(frames.get(0).redactedArguments()).contains("password").contains("***");
+        // 非敏感字段必须保留：审批人靠它判断这次调用是否该放行
+        assertThat(frames.get(0).redactedArguments()).contains("select 1");
+    }
+
+    /** 边界：特征无法识别的密钥属已知不覆盖项，但字段名形态必须仍然命中。 */
+    @Test
+    void extractApproval_redactsKeyValueForm() {
+        List<ApprovalFrame> frames = mapper.extractApproval(interruption(
+                feedback("c1", "queryDatabase", "token=sk-abcdef123456")));
+
+        assertThat(frames.get(0).redactedArguments()).doesNotContain("sk-abcdef123456");
+    }
+
+    @Test
+    void extractApproval_nonInterruptionFrame_returnsEmpty() {
+        assertThat(mapper.extractApproval(frame(MODEL_NODE, new AssistantMessage("你"),
+                OutputType.AGENT_MODEL_STREAMING))).isEmpty();
+        assertThat(mapper.extractApproval(null)).isEmpty();
+    }
+
+    /** 挂起帧不是 StreamingOutput：若识别顺序写错，它会落到「无法识别」分支被静默丢弃。 */
+    @Test
+    void map_interruptionFrame_isNotSilentlyDroppedAsUnknownFrame() {
+        assertThatCode(() -> mapper.map(interruption(feedback("c1", "t", "{}"))))
+                .doesNotThrowAnyException();
+        assertThat(mapper.map(interruption(feedback("c1", "t", "{}"))))
+                .extracting(AgentStreamEvent::type)
+                .containsExactly(AgentStreamEventType.APPROVAL_REQUIRED);
+    }
+
+    /** 边界：框架给出空反馈列表（异常数据）时不得编造出审批卡。 */
+    @Test
+    void extractApproval_interruptionWithoutFeedbacks_returnsEmpty() {
+        assertThat(mapper.extractApproval(interruption())).isEmpty();
     }
 }

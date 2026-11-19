@@ -59,8 +59,9 @@ spec §8 的 **12 项探针在 spec 中定义为全部是实施前门槛**（go/
 | 34 | `ToolApprovalDdlConsistencyTest`（新增） | 两份 DDL 列/索引一致性 + `%s` 计数 == 实参个数 | Task 2/8 | v1 清单有但在命令清单缺 |
 | 35 | `approve/AgentApprovalToolRegistry.java`（新增） | 受 `approval.enabled` 约束的审批工具注册表 | Task 4 | **v1 反向漏项（评审 A3-5）；F3a 补登记进表体** |
 | 36 | `StreamingAgentExecutorStreamTest` / `RagAgentServiceStreamTest` / `ChatControllerStreamTest` | 合计 **32 处签名影响**终态断言（spec §9: 5/7+9/11 处） | Task 3/6/8 | **F3b 补登记；Task 3/8 已有承接** |
-| 37 | `AgentApprovalResumeProbeTest`（新增，agent 模块测试） | B 组 4 项 P0（P14/P15/P16/P17）契约断言载体；引用 `ResumeCommand`/`AgentFactory.saver(...)`/`AgentTenantPostgresSaver` 钩子 | Task 5/8 | **v4 补登记**（计划自定义新增类，spec 全文未登记）；4 个独立 `@Test` → `Tests run: 4`；随 Task 5 完成后首绿、Task 8 复跑 |
+| 37 | `AgentApprovalResumeProbeTest`（新增，agent 模块测试） | B 组 4 项 P0（P14/P15/P16/P17）契约断言载体；引用 `ResumeCommand`/`AgentFactory.saver(...)`/`AgentTenantPostgresSaver` 钩子 | Task 5/8 | **v4 补登记**（计划自定义新增类，spec 全文未登记）；**4 个探针 / 5 个独立 `@Test`（P14 拆两条）→ surefire `Tests run: 5`**；随 Task 5 完成后首绿、Task 8 复跑 |
 | 38 | `company-rag-workflow/pom.xml` 补 `spring-ai-alibaba-agent-framework`（`<scope>test</scope>`，版本由 BOM 1.1.2.2 锁定） | A 组探针载体 classpath 补齐：P1/P2 探针需直接实例化 `HumanInTheLoopHook`/`SkillsAgentHook`，二者仅存于 AF jar、graph-core 不含 | Task 1 | **v5 补登记**（L1 方案 a）；task 级 go/no-go 前提，避免假红灯误触回退方案 A |
+| 39 | `ToolApprovalControllerTest`（既有类补 2 用例） | §7-20 `/pending` 向后兼容：不传 `mode` 不得追加 `approval_mode` 条件（否则聊天页查不到 GRAPH 单），显式传 `mode` 只返回该通道 | Task 8 | **v12 补登记**（spec §7-20 全文此前无任何载体登记） |
 
 > **v1 已在改动清单列出、但无 Task 承接的 6 处（评审 A3）**：#10、#11、#22、#28（+`WorkflowGraphRegistry`）、#33，以及反向漏项 `AgentApprovalToolRegistry`（见下）。均已挂到上表对应 Task。
 > **v1 改动清单漏登记的 `AgentApprovalToolRegistry`（评审 A3-5 / F3a）**：`approve/AgentApprovalToolRegistry.java`（新增，受 `approval.enabled` 约束）属 Task 4，已登记进上表（#35，见 Task 4 明细）。
@@ -157,7 +158,7 @@ spec §8 的 **12 项探针在 spec 中定义为全部是实施前门槛**（go/
 
 ### Task 8 — 收尾：完整链路回归 + 核对 + **门禁**
 - 逐个窄跑全部新增/改动测试类：`AgentApprovalResumeProbeTest`（B 组）/ `ToolApprovalServiceTest` / `ToolApprovalStatusTest` / `AgentApprovalToolRegistryTest` / `AgentToolRegistryTest` / `ToolAuditTest` / `NodeOutputMapperTest`（新增用例，§7-17 脱敏守卫）/ `StreamingAgentExecutorStreamTest` / `RagAgentServiceStreamTest` / `ChatControllerStreamTest` / `ToolApprovalDdlConsistencyTest` / `TenantServiceImplSchemaTest` / `ToolApprovalControllerTest` / `ChatControllerTest`。
-- **§8 十二项探针（A 组 8 + B 组 4）全部绿灯 = spec §11:1 验收（按 `:11` 两项偏离执行）**：A 组在 Task 1 已全绿（记录于 **Task 1 结束后的绿态报告**，形式为 `AgentFrameworkHooksProbeTest` **11 个独立 `@Test` 方法 → surefire `Tests run: 11`、全部通过**；`GraphCoreApiProbeTest` 另跑 `Tests run: 1`）；Task 8 复跑同一载体确认（直接复用下方「窄验证命令清单」的 A 组 `mvn -o -q -pl company-rag-workflow test -Dtest=AgentFrameworkHooksProbeTest` 命令，**`@Test` 方法数须为 11**），**若 Task 1 后该载体被改动则必须复跑**（「回归复核」= 执行上述命令并核对 `Tests run: 11`、`Failures/Errors: 0`）。B 组 P14/P15/P16/P17 共 4 个探针**同属 `AgentApprovalResumeProbeTest` 一个新增类**（映射表已登记），Task 5 完成后首绿、Task 8 以 `mvn -o -q -pl company-rag-agent test -Dtest=AgentApprovalResumeProbeTest` 复跑，形式为 **4 个独立 `@Test` 方法 → surefire `Tests run: 4`、全部通过**。任一 P0 此时为红即判定违反 §11:1。
+- **§8 十二项探针（A 组 8 + B 组 4）全部绿灯 = spec §11:1 验收（按 `:11` 两项偏离执行）**：A 组在 Task 1 已全绿（记录于 **Task 1 结束后的绿态报告**，形式为 `AgentFrameworkHooksProbeTest` **11 个独立 `@Test` 方法 → surefire `Tests run: 11`、全部通过**；`GraphCoreApiProbeTest` 另跑 `Tests run: 1`）；Task 8 复跑同一载体确认（直接复用下方「窄验证命令清单」的 A 组 `mvn -o -q -pl company-rag-workflow test -Dtest=AgentFrameworkHooksProbeTest` 命令，**`@Test` 方法数须为 11**），**若 Task 1 后该载体被改动则必须复跑**（「回归复核」= 执行上述命令并核对 `Tests run: 11`、`Failures/Errors: 0`）。B 组 P14/P15/P16/P17 共 4 个探针**同属 `AgentApprovalResumeProbeTest` 一个新增类**（映射表已登记），Task 5 完成后首绿、Task 8 以 `mvn -o -q -pl company-rag-agent test -Dtest=AgentApprovalResumeProbeTest` 复跑，形式为 **4 个探针 / 5 个独立 `@Test` 方法 → surefire `Tests run: 5`、全部通过**（v12 实测更正：P14 拆两条，「首次链路 config 抵达」与「续跑 ctx 非 `captureNow()`」是两条独立断言）。任一 P0 此时为红即判定违反 §11:1。
 - §7 三十三类逐一对照（第 1 项为 A 组探针组、不重复计入，即第 2~33 项共 32 项）。
 - **门禁（评审 A2，硬性验收，spec §11:6）**：`bash scripts/verify.sh` → **exit=0**。`VERIFY_BASE` 由 `.githooks/pre-push:26-28` 从 stdin `<remote_oid>` 注入；手工执行时回退 `@{upstream}`（`scripts/verify.sh:48`），**不能表述为「当前 tip」**。手写窄命令只能作日常开发循环，**不能替代门禁**（`verify.sh` 内含 `check-module-deps.sh` 依赖方向检查与 `.env` 部署预检，手写 `-Dtest=` 绕过）。workflow 与 bootstrap 模块（映射表 #28/#30 实际改动）的编译/回归由门禁 `changed_modules()`（`verify.sh:46-67`）从工作区自动推导覆盖。
 
@@ -264,3 +265,39 @@ Task 7 落地完成，全部窄跑绿 + `bash scripts/verify.sh` **exit=0**。�
 **实测**：agent `Tests run: 147`、web `51`、workflow `12`（含 A 组探针 11）、tenant `21`、bootstrap `11`、rag `14`，全 `Failures: 0, Errors: 0`；六模块 `test-compile` 通过；`bash scripts/verify.sh` → **exit=0**。
 
 **未变更**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 32 项 / 32 处签名影响 / `ResumeStream` 5 字段 / §5.4.3.2 七处签名表。**本轮新增依赖仅 `redisson-spring-boot-starter`（版本由根 pom 锁定，与 rag 模块同 starter，风险点 8 已核）**。
+
+### v11 → v12（Task 8 实跑后回写，计划收口）
+
+Task 8 落地完成，窄跑全绿 + `bash scripts/verify.sh` **exit=0**。计划全部 8 个 Task 收口。
+
+**Task 8 实际改动 9 个文件**（接线 + 补 spec §11 点名却全漏的测试）：
+
+| 文件 | 改动 | 依据 |
+|---|---|---|
+| `ToolApprovalService` | 新增 `createGraphRequests(List<ApprovalFrame>, …)`，`@Transactional` **整批单事务**；抽出 `insertGraphRequest` 公共实现；`argsJson` 直取 `ApprovalFrame.redactedArguments()` 不二次脱敏 | §4.3 / §7-11（半批落单会让 `validateFeedback` 永凑不齐整批反馈） |
+| `StreamingAgentExecutor` | 构造器 +`ToolApprovalService`（第 5 参）；`doOnNext` 遇 `APPROVAL_REQUIRED` 先整批落单再用 `requestIds` 重建事件；收尾改 `suspended ? suspended(threadId) : done(...)`；`query` 与 `DEFAULT_INPUT_KEY` 同源取值落 `query_text` | §5.1 / §5.2 / §7-19 / §7-27 写入侧 |
+| `ToolApprovalServiceTest` | **+4**：整批按序落单且 id 递增、已脱敏参数不二次脱敏、空批不触库、单条失败整体抛异常不返回半批 | §7-11 |
+| `NodeOutputMapperTest` | **+1** 源码级守卫：`StreamingAgentExecutor` 不得出现 `ToolFeedback` / `getArguments` | §7-17③（映射表 #33 点名「§7-17 守卫」，v1~v11 均未落地该断言） |
+| `ChatControllerStreamTest` | **+1**：挂起轮 `SUSPENDED` 收尾不落库、不触发在线评估 | §7-19② |
+| `ToolApprovalControllerTest` | **+2**：`/pending` 不传 `mode` 不得追加 `approval_mode` 条件；显式传 `mode` 只返回该通道 | §7-20（映射表全漏该项） |
+| 其余 3 个测试类 | 构造器 5 参波及（`StreamingAgentExecutorTest` / `StreamingAgentExecutorStreamTest` / `AgentApprovalResumeProbeTest` 夹具） | §5.4.3.2 签名影响 |
+
+**三处与计划原文不符（已按实际更正）**：
+
+| 项 | 计划原文 | 实际 | 影响 |
+|---|---|---|---|
+| B 组探针方法数 | `:160`「4 个独立 `@Test` → `Tests run: 4`」 | `AgentApprovalResumeProbeTest` 实为 **5 个 `@Test`**（P14 拆两条：`p14_firstRunConfigReachesGraphWithFullTenantSnapshot` + `p14_resumeContextComesFromForResumeNotCaptureNow`）→ `Tests run: 5` | 计数口径由「B 组 4」更正为「**B 组 4 个探针 / 5 个 `@Test`**」；§11:1 的「12 项实施前探针」按**探针**计仍成立 |
+| `/pending` 断言取法 | 未指定 | 必须先触发 `wrapper.getSqlSegment()` 再读 `getParamNameValuePairs()`，且纯单测需手动 `TableInfoHelper.initTableInfo` | MP 条件片段是**惰性 lambda**：不触发求值则绑参集合恒空，「不含 mode」这类**负向断言会假绿**；不初始化 TableInfo 直接报 `can not find lambda cache` |
+| `createGraphRequest` 签名 | 未列 | 单条入口保留，与整批入口共用 `insertGraphRequest`（仅缩进重排，无行为变更） | 避免两条落单路径漂移 |
+
+**§7 第 2~33 项覆盖归属（诚实登记，不谎称全绿）**：
+
+- **有自动化载体且实跑绿**：3、4、5（单元层）、7（单元层）、8、9、11、12、15、16、17、19、20、21、22、23、24、25、26、27（写入侧 + 传递侧 + 落库侧三段齐备）、31、33。
+- **仅机制层探针覆盖，端到端需真机（PG + 运行时 graph，单测 classpath 无 saver Bean）**：**2**（完整闭环）、**6**（同 sessionId 连续两轮 threadId 不串轮）、**28**（`messages` 不翻倍）、**29**（resume 不注入 messages）、**30**（`_graph_execution_id_` 复用首次值）、**32**（四层调用链逐层打点）。其中 28/30 的**机制结论**已由 A 组 P4′（`streamFromInitialNode` 保留 state）与 P4‴（`AppendStrategy` 翻倍检查）在最小图上实证，缺的是**接上真 saver 的端到端复现**。
+- **无自动化、靠人工/前端验证**：**13**（skillsHook 不丢，`AgentFrameworkHooksProbeTest` 只证 hook 定序不证运行期生效）、**14**（前端 `SUSPENDED` 不误报中断，`index.html` 有 6 处 `SUSPENDED` 分支但无测试）、**18**（`sessionId` 含特殊字符的端到端；格式白名单侧由 `decide_rejectsMalformedThreadId` 覆盖）。
+
+> 这三组共 9 项**不得**在验收报告里表述为「§7 三十三类全部通过」。灰度放开前必须补一次真机端到端（含 2/6/28/29/30/32 与 13/14/18 的人工走查），这是本计划收口后**唯一遗留待办**。
+
+**实测**：agent `ToolApprovalService 36 + NodeOutputMapper 24 + ExecutorStream 18 + Executor 6 + Probe 5 = Tests run 89`；web `ChatControllerStream 24 + ChatController 3 + ToolApprovalController 27 = 54`；workflow `12`（A 组探针 11 + `GraphCoreApiProbeTest` 1）复跑绿；`bash scripts/verify.sh` → **exit=0**。
+
+**计数不变**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 第 2~33 项共 32 项 / 32 处签名影响 / `ResumeStream` 5 字段。本轮**无生产接口变更**（仅 `ToolApprovalService` 新增一个方法、`StreamingAgentExecutor` 构造器 +1 依赖）。

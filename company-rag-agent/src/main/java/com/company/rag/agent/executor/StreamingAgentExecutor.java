@@ -1,9 +1,11 @@
 package com.company.rag.agent.executor;
 
+import com.company.rag.agent.approve.ToolApprovalService;
 import com.company.rag.agent.checkpoint.ResumeInputs;
 import com.company.rag.agent.service.AgentResult;
 import com.company.rag.agent.stream.AgentStreamEvent;
 import com.company.rag.agent.stream.AgentStreamEventType;
+import com.company.rag.agent.stream.ApprovalFrame;
 import com.company.rag.agent.stream.NodeOutputMapper;
 import com.company.rag.agent.stream.TenantStreamContext;
 import com.company.rag.common.tool.ToolCallRecorder;
@@ -67,6 +69,9 @@ public class StreamingAgentExecutor {
     private final NodeOutputMapper nodeOutputMapper;
 
     private final MeterRegistry meterRegistry;
+
+    /** 挂起帧整批落单（GRAPH 通道）；执行器只消费已脱敏的 ApprovalFrame。 */
+    private final ToolApprovalService toolApprovalService;
 
     /**
      * 执行 Agent 调用（使用 ReactAgent）
@@ -187,6 +192,12 @@ public class StreamingAgentExecutor {
             // 同名工具可并行/重复调用，故按 FIFO 队列配对：一个 TOOL_START 恰好被一个 TOOL_END 消费，
             // 避免用单值 Map 时后一个 START 覆盖前一个、导致部分 TOOL_END 丢掉耗时。
             Map<String, Deque<Long>> toolStartNanos = new HashMap<>();
+            // 本轮原始 query：与 graphStream 的 DEFAULT_INPUT_KEY 同源取值（不重复解析）。
+            // 挂起落单时写入 query_text，续跑落库依赖它；resume 链路 messages 为空，取值为空串，
+            // 再次挂起的新单靠首轮单的 query_text 兜住（AgentApprovalResumeService 取首个非空值）
+            String query = lastUserText(messages);
+            // 本轮出现过挂起帧则以 SUSPENDED 收尾：web 层据此不落库半截答案、前端转入决策轮询
+            AtomicBoolean suspended = new AtomicBoolean(false);
 
             Flux<NodeOutput> graphStream = graphStream(messages, config, resumeInputs);
 
@@ -205,7 +216,14 @@ public class StreamingAgentExecutor {
                         if (event.type() == AgentStreamEventType.ANSWER_DELTA && event.text() != null) {
                             answer.append(event.text());
                         }
-                        AgentStreamEvent toEmit = fillToolDuration(event, toolStartNanos);
+                        // 挂起帧必须先整批落单再发射：审批单 id 是前端唯一决策入参，
+                        // 且落单失败必须让整轮以 ERROR 收场，不能出现「卡片已渲染、单据不存在」
+                        AgentStreamEvent toEmit = event.type() == AgentStreamEventType.APPROVAL_REQUIRED
+                                ? persistApprovalsAndRebuild(event, sessionId, threadId, query)
+                                : fillToolDuration(event, toolStartNanos);
+                        if (event.type() == AgentStreamEventType.APPROVAL_REQUIRED) {
+                            suspended.set(true);
+                        }
                         // unicast sink 在客户端断开后返回 FAIL_CANCELLED，据此终止上游消费，
                         // 避免模型继续为已断开的连接产出 token
                         Sinks.EmitResult emitResult = sink.tryEmitNext(toEmit);
@@ -223,7 +241,13 @@ public class StreamingAgentExecutor {
 
             // 走到这里说明整条流正常终止；任何失败都已被上面的 blockLast 抛出，
             // 由 catch 降级为 ERROR 事件，因此错误路径天然不会发出 DONE（不落库半截答案）
-            sink.tryEmitNext(AgentStreamEvent.done(buildResult(answer, lastRoundText.get())));
+            if (suspended.get()) {
+                // 挂起收尾：不发 DONE、不带 DONE 载荷。DONE 是「本轮结束、可落库」的信号，
+                // 挂起轮的答案只到「我要调用某工具」为止，落库会污染会话历史。
+                sink.tryEmitNext(AgentStreamEvent.suspended(threadId));
+            } else {
+                sink.tryEmitNext(AgentStreamEvent.done(buildResult(answer, lastRoundText.get())));
+            }
             sink.tryEmitComplete();
         } catch (CancellationException e) {
             // 客户端断开：不发 ERROR 也不发 DONE，controller 据「无 DONE」不落库
@@ -237,6 +261,31 @@ public class StreamingAgentExecutor {
             recorder.clearRecords();
             TenantContext.clear();
         }
+    }
+
+    /**
+     * 挂起帧整批落单，并用落库后的审批单 id 重建事件。
+     *
+     * <p>{@link NodeOutputMapper} 产出挂起帧时 requestIds 为空、threadId 为 null ——
+     * 审批单 id 只有落库后才存在，故补全职责留在执行器。重建后的事件与 mapper 原事件
+     * 保持 frames / threadId 语义一致，仍是「本轮唯一一条」APPROVAL_REQUIRED。
+     *
+     * @throws IllegalStateException 挂起帧缺失待审批列表（框架契约被破坏，落单无从进行）
+     */
+    private AgentStreamEvent persistApprovalsAndRebuild(AgentStreamEvent event,
+                                                        String sessionId,
+                                                        String threadId,
+                                                        String query) {
+        List<ApprovalFrame> frames = event.frames();
+        if (frames == null || frames.isEmpty()) {
+            throw new IllegalStateException("挂起帧缺少待审批列表，无法落单：threadId=" + threadId);
+        }
+        List<String> requestIds = toolApprovalService
+                .createGraphRequests(frames, sessionId, threadId, query)
+                .stream()
+                .map(req -> String.valueOf(req.getId()))
+                .toList();
+        return AgentStreamEvent.approvalRequired(requestIds, frames, threadId);
     }
 
     /**

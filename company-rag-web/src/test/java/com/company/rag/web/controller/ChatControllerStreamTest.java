@@ -248,6 +248,26 @@ class ChatControllerStreamTest {
                 any(), any(), any(), any());
     }
 
+    /**
+     * spec §7-19②：挂起轮以 SUSPENDED 收尾时不得落库。
+     * 该轮答案只到「我要调用某工具」，写入会话历史后会被下一轮当作用户可见上下文，
+     * 且续跑成功后还会再落一次，形成同一轮两条记录。
+     */
+    @Test
+    void suspendedStream_doesNotPersist() {
+        Flux<AgentStreamEvent> flux = streamOf(
+                AgentStreamEvent.answerDelta("我需要查询数据库"),
+                AgentStreamEvent.approvalRequired(java.util.List.of("101"),
+                        java.util.List.of(new com.company.rag.agent.stream.ApprovalFrame(
+                                "c1", "queryDatabase", "{\"sql\":\"select 1\"}")), "ag:1:t-1"),
+                AgentStreamEvent.suspended("ag:1:t-1"));
+        StepVerifier.create(flux).expectNextCount(3).verifyComplete();
+
+        verify(ragSessionService, never()).saveConversation(any(), anyString(), any(), any(), any(),
+                any(), any(), any(), any());
+        verify(answerEvaluationService, never()).evaluateAllPersisted(anyList());
+    }
+
     @Test
     void cancel_setsFlagSharedWithService() {
         AtomicReference<AtomicBoolean> shared = new AtomicReference<>();

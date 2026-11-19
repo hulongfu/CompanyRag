@@ -120,6 +120,56 @@ class ToolApprovalControllerTest {
         assertThrows(IllegalArgumentException.class, () -> controller.pending("BOGUS", 7L));
     }
 
+    /**
+     * §7-20 向后兼容：不传 mode 时不得追加 approval_mode 条件，否则聊天页（只传状态不传 mode）
+     * 会查不到 GRAPH 通道挂起产生的单，审批卡片永远不出现。
+     */
+    @Test
+    void pending_withoutMode_doesNotFilterByApprovalMode() {
+        when(mapper.selectList(org.mockito.ArgumentMatchers.any())).thenReturn(List.of());
+
+        controller.pending(null, 7L);
+
+        java.util.Collection<Object> params = capturedPendingParams();
+        assertFalse(params.contains(ToolApprovalService.MODE_GRAPH), "不传 mode 不得过滤 GRAPH");
+        assertFalse(params.contains(ToolApprovalService.MODE_SYNC), "不传 mode 不得过滤 SYNC");
+    }
+
+    /** §7-20：显式传 mode 时只返回对应通道，审批中心据此把 GRAPH 与 SYNC 分列展示。 */
+    @Test
+    void pending_withMode_filtersByThatMode() {
+        when(mapper.selectList(org.mockito.ArgumentMatchers.any())).thenReturn(List.of());
+
+        controller.pending("graph", 7L);
+
+        assertTrue(capturedPendingParams().contains(ToolApprovalService.MODE_GRAPH));
+    }
+
+    /**
+     * 纯单测无 Spring 上下文，需手动初始化实体 TableInfo，
+     * 否则 LambdaQueryWrapper 解析列名时报 "can not find lambda cache"。
+     */
+    @org.junit.jupiter.api.BeforeEach
+    void initEntityTableInfo() {
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(
+                new org.apache.ibatis.builder.MapperBuilderAssistant(
+                        new com.baomidou.mybatisplus.core.MybatisConfiguration(), ""),
+                ToolApprovalRequest.class);
+    }
+
+    /** 取本次 /pending 构造的查询条件实参集合（不依赖 TableInfo 解析出的列名）。 */
+    @SuppressWarnings("unchecked")
+    private java.util.Collection<Object> capturedPendingParams() {
+        ArgumentCaptor<LambdaQueryWrapper<ToolApprovalRequest>> captor =
+                ArgumentCaptor.forClass(LambdaQueryWrapper.class);
+        verify(mapper).selectList(captor.capture());
+        LambdaQueryWrapper<ToolApprovalRequest> wrapper = captor.getValue();
+        // MP 的条件片段是惰性 lambda：不触发 getSqlSegment() 时 paramNameValuePairs 恒为空，
+        // 会让「不含某条件」这类负向断言假绿
+        wrapper.getSqlSegment();
+        return wrapper.getParamNameValuePairs().values();
+    }
+
     @Test
     void approve_rejectsWithoutTenantHeader() {
         assertThrows(IllegalArgumentException.class, () -> controller.approve(1L, null));

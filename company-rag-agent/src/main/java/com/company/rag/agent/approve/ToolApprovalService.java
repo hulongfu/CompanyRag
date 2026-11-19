@@ -2,6 +2,7 @@ package com.company.rag.agent.approve;
 
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.company.rag.agent.config.ApprovalProperties;
+import com.company.rag.agent.stream.ApprovalFrame;
 import com.company.rag.agent.tool.AgentTool;
 import com.company.rag.common.security.SensitiveDataRedactor;
 import com.company.rag.tenant.context.TenantContext;
@@ -12,6 +13,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -125,16 +127,56 @@ public class ToolApprovalService {
      * @return 落库后的审批单（含自增 id）
      */
     public ToolApprovalRequest createGraphRequest(String toolName,
-                                                  Map<String, Object> params,
-                                                  String sessionId,
-                                                  String toolCallId,
-                                                  String threadId,
-                                                  String query) {
+                                                   Map<String, Object> params,
+                                                   String sessionId,
+                                                   String toolCallId,
+                                                   String threadId,
+                                                   String query) {
+        return insertGraphRequest(toolName, toJson(params), sessionId, toolCallId, threadId, query);
+    }
+
+    /**
+     * 挂起帧整批落单（GRAPH 通道，单事务）。
+     *
+     * <p><b>为什么必须整批一个事务</b>：一轮挂起含多个待审批工具，逐条自动提交会出现
+     * 「前 k-1 条已落库并已随事件发出、第 k 条失败」的半批渲染 —— 用户看到 N 张审批卡
+     * 却只能决策 k-1 张，且 {@code validateFeedback} 要求整批反馈齐备，该轮永远无法续跑。
+     * 整批事务下任何一条失败即全部回滚，{@code APPROVAL_REQUIRED} 事件根本不会发出。
+     *
+     * <p>{@code argsJson} 直接取 {@link ApprovalFrame#redactedArguments()}：该值已由
+     * {@code NodeOutputMapper.extractApproval} 完成唯一一次脱敏，此处不得再序列化/再脱敏。
+     *
+     * @param frames    本轮挂起的整批待审批帧（已脱敏），不得为空
+     * @param sessionId 挂起时的会话 ID
+     * @param threadId  本轮 graph 业务键
+     * @param query     本轮用户原始输入，续跑落库用
+     * @return 与 frames 同序等长的审批单列表
+     */
+    @Transactional
+    public List<ToolApprovalRequest> createGraphRequests(List<ApprovalFrame> frames,
+                                                         String sessionId,
+                                                         String threadId,
+                                                         String query) {
+        List<ToolApprovalRequest> saved = new ArrayList<>(frames.size());
+        for (ApprovalFrame frame : frames) {
+            saved.add(insertGraphRequest(frame.toolName(), frame.redactedArguments(),
+                    sessionId, frame.toolCallId(), threadId, query));
+        }
+        return saved;
+    }
+
+    /** GRAPH 单落库的公共实现：字段装配 + 幂等插入 + 冲突回查，不注册 latch。 */
+    private ToolApprovalRequest insertGraphRequest(String toolName,
+                                                   String argsJson,
+                                                   String sessionId,
+                                                   String toolCallId,
+                                                   String threadId,
+                                                   String query) {
         Long tenantId = TenantContext.getTenantId();
         ToolApprovalRequest req = new ToolApprovalRequest();
         req.setTenantId(tenantId);
         req.setToolName(toolName);
-        req.setArgsJson(toJson(params));
+        req.setArgsJson(argsJson);
         req.setSessionId(sessionId);
         req.setRequesterUserId(TenantContext.getUserId());
         req.setStatus(ToolApprovalStatus.PENDING);
