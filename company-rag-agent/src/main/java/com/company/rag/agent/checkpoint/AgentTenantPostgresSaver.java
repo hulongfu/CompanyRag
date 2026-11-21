@@ -125,24 +125,24 @@ public class AgentTenantPostgresSaver extends PostgresSaver {
      * <p>取不到快照时<b>不兜底</b>：调度线程上残留的上下文可能属于别的租户，
      * 直接让 {@link TenantAwareDataSource} 在 getConnection 处 fail-fast 更安全。
      *
+     * <p>只接受 {@link TenantContextSnapshot} <b>对象</b>：两个生产端
+     * （{@code StreamingAgentExecutor.configWithTenantSnapshot} 与
+     * {@code AgentApprovalResumeService.buildConfig}）放入的都是对象，工具侧
+     * （{@code AggregatedToolCallbackProvider.tenantSnapshotOf}）也按对象取用。
+     * 若放宽为接受 Map，同一份 metadata 会出现两套互不兼容的约定。
+     *
      * @return 已 apply 的快照，供 finally 精确清理
      */
     private TenantContextSnapshot applySnapshotFrom(RunnableConfig config) {
         Map<String, Object> metadata = config == null ? null : config.metadata().orElse(null);
         Object raw = metadata == null ? null : metadata.get(TenantContextSnapshot.METADATA_KEY);
-        TenantContextSnapshot snapshot = raw instanceof Map<?, ?> map ? TenantContextSnapshot.fromMap(castMap(map)) : null;
+        TenantContextSnapshot snapshot = raw instanceof TenantContextSnapshot value ? value : null;
         if (snapshot == null) {
             throw new IllegalStateException(
                     "checkpoint 读写缺少租户上下文快照（metadata." + TenantContextSnapshot.METADATA_KEY + "），拒绝落库");
         }
         snapshot.apply();
         return snapshot;
-    }
-
-    private static Map<String, Object> castMap(Map<?, ?> raw) {
-        @SuppressWarnings("unchecked")
-        Map<String, Object> typed = (Map<String, Object>) raw;
-        return typed;
     }
 
     private static void clearSnapshot(TenantContextSnapshot snapshot) {
