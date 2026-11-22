@@ -219,7 +219,7 @@ public class StreamingAgentExecutor {
                         // 挂起帧必须先整批落单再发射：审批单 id 是前端唯一决策入参，
                         // 且落单失败必须让整轮以 ERROR 收场，不能出现「卡片已渲染、单据不存在」
                         AgentStreamEvent toEmit = event.type() == AgentStreamEventType.APPROVAL_REQUIRED
-                                ? persistApprovalsAndRebuild(event, sessionId, threadId, query)
+                                ? persistApprovalsAndRebuild(event, sessionId, threadId, query, ctx)
                                 : fillToolDuration(event, toolStartNanos);
                         if (event.type() == AgentStreamEventType.APPROVAL_REQUIRED) {
                             suspended.set(true);
@@ -270,22 +270,56 @@ public class StreamingAgentExecutor {
      * 审批单 id 只有落库后才存在，故补全职责留在执行器。重建后的事件与 mapper 原事件
      * 保持 frames / threadId 语义一致，仍是「本轮唯一一条」APPROVAL_REQUIRED。
      *
+     * <p><b>为什么落单前要临时铺租户上下文</b>：挂起帧由 graph 内部调度线程（{@code boundedElastic}）
+     * 发射，那条线程既不是请求线程也不是 {@code runStream} 的池线程，{@code TenantContext} 为空。
+     * 此时直接落单会得到 {@code tenant_id=null}（DDL 为 NOT NULL，且 RLS 按
+     * {@code tenant_id = current_tenant_id()} 过滤），整轮挂起当场失败。故用本轮 {@code ctx}
+     * 显式补齐 tenantId/userId/schema，落单结束<b>精确还原原值</b>——该线程跨请求复用，
+     * 单向 clear 或残留都会造成跨租户串号。
+     *
      * @throws IllegalStateException 挂起帧缺失待审批列表（框架契约被破坏，落单无从进行）
      */
     private AgentStreamEvent persistApprovalsAndRebuild(AgentStreamEvent event,
                                                         String sessionId,
                                                         String threadId,
-                                                        String query) {
+                                                        String query,
+                                                        TenantStreamContext ctx) {
         List<ApprovalFrame> frames = event.frames();
         if (frames == null || frames.isEmpty()) {
             throw new IllegalStateException("挂起帧缺少待审批列表，无法落单：threadId=" + threadId);
         }
-        List<String> requestIds = toolApprovalService
-                .createGraphRequests(frames, sessionId, threadId, query)
-                .stream()
-                .map(req -> String.valueOf(req.getId()))
-                .toList();
-        return AgentStreamEvent.approvalRequired(requestIds, frames, threadId);
+        Map<String, Object> previous = captureTenantContext();
+        try {
+            restoreTenantContext(ctx);
+            List<String> requestIds = toolApprovalService
+                    .createGraphRequests(frames, sessionId, threadId, query)
+                    .stream()
+                    .map(req -> String.valueOf(req.getId()))
+                    .toList();
+            return AgentStreamEvent.approvalRequired(requestIds, frames, threadId);
+        } finally {
+            restoreTenantContext(previous);
+        }
+    }
+
+    /** 取当前线程租户上下文原值，供 {@link #restoreTenantContext(Map)} 还原。 */
+    private static Map<String, Object> captureTenantContext() {
+        Map<String, Object> values = new HashMap<>();
+        values.put("tenantId", TenantContext.getTenantId());
+        values.put("tenantCode", TenantContext.getTenantCode());
+        values.put("userId", TenantContext.getUserId());
+        values.put("schema", TenantContext.getSchema());
+        values.put("sessionId", TenantContext.getSessionId());
+        return values;
+    }
+
+    /** 按原值逐字段还原租户上下文：原本为 null 的字段写回 null，避免复用线程残留脏值。 */
+    private static void restoreTenantContext(Map<String, Object> previous) {
+        TenantContext.setTenantId((Long) previous.get("tenantId"));
+        TenantContext.setTenantCode((String) previous.get("tenantCode"));
+        TenantContext.setUserId((Long) previous.get("userId"));
+        TenantContext.setSchema((String) previous.get("schema"));
+        TenantContext.setSessionId((String) previous.get("sessionId"));
     }
 
     /**
