@@ -328,6 +328,65 @@ class AgentApprovalResumeServiceTest {
         verify(circuitBreaker, never()).releasePermission();
     }
 
+    // ---------- 熔断许可归还时机（§7-33⑤，用真注册表断言 Metrics 而非 mock 调用） ----------
+
+    /**
+     * §7-33⑤：建流成功即刻 {@code onSuccess}，<b>不等流 DONE</b>。
+     *
+     * <p>必须用真 {@code CircuitBreakerRegistry} 才抓得到 v3.11 D1 的错法：把记账挂到流的
+     * {@code doFinally} 上时，mock 的 {@code verify(cb).onSuccess} 只要流被订阅过同样会绿，
+     * 而 Metrics 的 buffered/successful 在 {@code resume(...)} 返回后立刻递增才证明许可已归还。
+     * 一条长流占住许可会让 HALF_OPEN 的探测名额被耗尽。
+     */
+    @Test
+    void resume_returnsStreamWithCircuitPermissionAlreadyAccountedAsSuccess() {
+        CircuitBreakerRegistry realRegistry = CircuitBreakerRegistry.ofDefaults();
+        CircuitBreaker realBreaker = realRegistry.circuitBreaker("rag-agent");
+        AgentApprovalResumeService realService = serviceWithRegistry(realRegistry);
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.<AgentStreamEvent>never());
+
+        // getMetrics() 返回的是活视图而非快照，必须先取出原始数值再执行 resume
+        long bufferedBefore = realBreaker.getMetrics().getNumberOfBufferedCalls();
+        long successBefore = realBreaker.getMetrics().getNumberOfSuccessfulCalls();
+        long failedBefore = realBreaker.getMetrics().getNumberOfFailedCalls();
+        realService.resume(command());
+
+        CircuitBreaker.Metrics after = realBreaker.getMetrics();
+        assertEquals(bufferedBefore + 1, after.getNumberOfBufferedCalls(),
+                "§7-33⑤：返回 ResumeStream 时本次调用必须已计入 buffered");
+        assertEquals(successBefore + 1, after.getNumberOfSuccessfulCalls(),
+                "§7-33⑤：建流成功必须立即记 onSuccess，不得等流终止");
+        assertEquals(failedBefore, after.getNumberOfFailedCalls());
+    }
+
+    /**
+     * §7-33⑤ 失败侧：建流阶段抛异常（含池满）走 {@code onError} 记失败率，
+     * 而非 {@code releasePermission()} —— 后者归还许可但不计失败，熔断器将永不打开。
+     */
+    @Test
+    void resume_whenStreamBuildThrows_recordsFailedCallInMetrics() {
+        CircuitBreakerRegistry realRegistry = CircuitBreakerRegistry.ofDefaults();
+        CircuitBreaker realBreaker = realRegistry.circuitBreaker("rag-agent");
+        AgentApprovalResumeService realService = serviceWithRegistry(realRegistry);
+        doThrow(new RejectedExecutionException("pool saturated")).when(streamingAgentExecutor)
+                .executeStream(anyList(), any(), any(), any(), any(), any(), any(), any(), anyLong(), anyLong());
+
+        assertThrows(RejectedExecutionException.class, () -> realService.resume(command()));
+
+        CircuitBreaker.Metrics metrics = realBreaker.getMetrics();
+        assertEquals(1L, metrics.getNumberOfBufferedCalls(), "§7-33⑤：失败的建流尝试同样要计入 buffered");
+        assertEquals(1L, metrics.getNumberOfFailedCalls(), "§7-33⑤：必须走 onError 计入失败率");
+        assertEquals(0L, metrics.getNumberOfSuccessfulCalls());
+    }
+
+    /** 用真熔断注册表重建一个 Service，其余依赖沿用本类的 mock。 */
+    private AgentApprovalResumeService serviceWithRegistry(CircuitBreakerRegistry registry) {
+        return new AgentApprovalResumeService(registry, streamingAgentExecutor, mapper,
+                approvalService, ragAgentService, tenantMapper, mock(ToolCallRecorder.class));
+    }
+
     // ---------- 上下文清理与源码级守卫 ----------
 
     @Test

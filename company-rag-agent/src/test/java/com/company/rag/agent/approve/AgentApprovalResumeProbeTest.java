@@ -348,6 +348,64 @@ class AgentApprovalResumeProbeTest {
                 "P17：AgentFactory 必须通过 ReactAgent.builder().saver(...) 注册 saver");
     }
 
+    // ---------------- P18：resume 真路径 messages 不翻倍（spec §7-28） ----------------
+
+    /**
+     * P18（§7-28）：resume 分支喂给 {@code streamFromInitialNode} 的 state，其 {@code messages}
+     * 必须与挂起前 checkpoint <b>条数完全相等</b>（不是「≥」）且<b>末条同一条</b>；续跑跑完后
+     * 写回 checkpoint 的条数同样不得增长。
+     *
+     * <p>为什么必须由本探针守：A 组 P4′④ 只在「重建 state」这一层比对，走的是探针自建的
+     * {@code rebuildState}；真正上线的是 {@code ResumeInputs.rebuild} + {@code graphStream}
+     * 的 resume 分支。翻倍是<b>静默错误</b>——断言「不丢失」会通过，模型只是把历史重复读一遍，
+     * 编译期与运行期都不报错，只有等值断言能抓到。
+     */
+    @Test
+    void p18_resumePathFeedsCheckpointMessagesWithoutDoubling() throws Exception {
+        MemorySaver saver = new MemorySaver();
+        RunnableConfig resumeConfig = RunnableConfig.builder().threadId(THREAD_ID).build();
+        org.springframework.ai.chat.messages.UserMessage first =
+                new org.springframework.ai.chat.messages.UserMessage("帮我发布 3 号服务");
+        org.springframework.ai.chat.messages.AssistantMessage last =
+                new org.springframework.ai.chat.messages.AssistantMessage("我要调用发布工具");
+        List<Object> checkpointMessages = List.of(first, last);
+        saver.put(resumeConfig, Checkpoint.builder()
+                .state(Map.of("messages", checkpointMessages))
+                .nodeId("model")
+                .nextNodeId(StateGraph.END)
+                .build());
+
+        CompiledGraph realGraph = new StateGraph(() -> {
+            Map<String, KeyStrategy> strategies = new HashMap<>();
+            strategies.put("messages", new AppendStrategy());
+            return strategies;
+        })
+                .addNode("model", AsyncNodeAction.node_async(state -> Map.of()))
+                .addEdge(StateGraph.START, "model")
+                .addEdge("model", StateGraph.END)
+                .compile(CompileConfig.builder()
+                        .saverConfig(SaverConfig.builder().register(saver).build())
+                        .build());
+        CompiledGraph graph = spy(realGraph);
+
+        TenantContext.setTenantId(TENANT_ID);
+        TenantContext.setSchema("tenant_acme");
+        TenantStreamContext ctx = TenantStreamContext.captureNow();
+
+        executorWith(graph).executeStream(List.of(), SESSION_ID, THREAD_ID, resumeConfig,
+                new ResumeInputs(Map.of()), new AtomicBoolean(false), ctx, directExecutor, 60, 5)
+                .collectList().block();
+
+        ArgumentCaptor<OverAllState> stateCaptor = ArgumentCaptor.forClass(OverAllState.class);
+        verify(graph).streamFromInitialNode(stateCaptor.capture(), any(RunnableConfig.class));
+        List<?> fedMessages = (List<?>) stateCaptor.getValue().value("messages").orElseThrow();
+
+        assertEquals(checkpointMessages.size(), fedMessages.size(),
+                "§7-28：resume 传入的 messages 条数必须与 checkpoint 完全相等，翻倍说明 append 基座非空");
+        assertEquals(last, fedMessages.get(fedMessages.size() - 1),
+                "§7-28：末条必须仍是挂起前最后一条，否则历史被截断或替换");
+    }
+
     // ---------------- 夹具 ----------------
 
     /** 用真图 + 同步执行器构造执行器：除 graph 外全部真实，保证 runStream 链路不被替换。 */

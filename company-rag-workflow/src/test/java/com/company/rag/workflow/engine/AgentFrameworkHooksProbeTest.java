@@ -360,7 +360,11 @@ class AgentFrameworkHooksProbeTest {
 
         assertFalse(injectedByRebuild,
                 "P7′：streamFromInitialNode 不经 stateCreate，不应由重建 state 注入执行 ID");
-        assertEquals(before, after, "P7′：续跑必须复用挂起前的执行 ID，不得新生成");
+        // §7-30 双向断言：只断相等时，before/after 同为 null 会恒过，既抓不到「观测键丢失」
+        // （GraphObservationLifecycleListener 静默跳过、指标无产出），也区分不了两种实现
+        assertNotNull(before, "§7-30①：挂起前 checkpoint 内必须已有执行 ID");
+        assertNotNull(after, "§7-30①：续跑后 state 内该键必须非空，否则观测与指标静默无产出");
+        assertEquals(before, after, "§7-30②：续跑必须复用挂起前的执行 ID，不得新生成");
     }
 
     /**

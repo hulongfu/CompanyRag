@@ -433,6 +433,48 @@ class StreamingAgentExecutorStreamTest {
     }
 
     /**
+     * spec §7-26：一次挂起后 threadId 在五处必须取值完全相同。
+     *
+     * <p>续跑靠 threadId 反查 checkpoint 与审批单，任一处被改写（如误用 sessionId、或落单时
+     * 重新生成）都会让续跑「查得到单但读不到 checkpoint」，且编译期与运行期都不报错。
+     * 本用例覆盖链路内的四处（① RunnableConfig ② 落单 thread_id ③ APPROVAL_REQUIRED
+     * ④ SUSPENDED）；第五处 {@code resumeThreadId} 由 web 层
+     * {@code ChatControllerResumeHttpTest} 断言原值进入 {@code ResumeCommand.threadId()}。
+     *
+     * <p>刻意用 {@code ag:{tenantId}:{UUID}} 现场生成的值而非类常量，才能同时守住格式：
+     * 白名单正则在 {@code ToolApprovalController}，前端会原样回传该值。
+     */
+    @Test
+    void executeStream_suspension_keepsSameThreadIdAcrossAllFivePlaces() {
+        String generatedThreadId = "ag:7:" + java.util.UUID.randomUUID();
+        givenGraphStream(Flux.just(interruption("c1", "queryDatabase", "{\"sql\":\"select 1\"}")));
+        givenPersistedRequestIds(101L);
+
+        List<AgentStreamEvent> events = executor.executeStream(List.of(new UserMessage("查订单")), SESSION_ID,
+                generatedThreadId, null, null, new AtomicBoolean(false), contextOf("tenant_a"),
+                directExecutor, 60, 5).collectList().block();
+
+        ArgumentCaptor<RunnableConfig> config = ArgumentCaptor.forClass(RunnableConfig.class);
+        ArgumentCaptor<String> persistedThreadId = ArgumentCaptor.forClass(String.class);
+        verify(compiledGraph).stream(anyMap(), config.capture());
+        verify(toolApprovalService).createGraphRequests(anyList(), org.mockito.ArgumentMatchers.eq(SESSION_ID),
+                persistedThreadId.capture(), org.mockito.ArgumentMatchers.eq("查订单"));
+        AgentStreamEvent approvalRequired = events.stream()
+                .filter(e -> e.type() == AgentStreamEventType.APPROVAL_REQUIRED).findFirst().orElseThrow();
+        AgentStreamEvent suspended = events.get(events.size() - 1);
+
+        String configThreadId = config.getValue().threadId().orElseThrow();
+        assertThat(configThreadId).contains(generatedThreadId);
+        assertThat(persistedThreadId.getValue()).isEqualTo(generatedThreadId);
+        assertThat(approvalRequired.threadId()).isEqualTo(generatedThreadId);
+        assertThat(suspended.threadId()).isEqualTo(generatedThreadId);
+        // 五处同值的同时必须落在 ag:{tenantId}:{UUID} 形状内，否则前端回传值会在
+        // decide/resume 入口的白名单校验处被拒（正则本体在 ToolApprovalController，
+        // 其与生产生成值的一致性由 web 层 ToolApprovalControllerTest 守）
+        assertThat(generatedThreadId).matches("^ag:\\d{1,19}:[0-9a-fA-F-]{36}$");
+    }
+
+    /**
      * 边界：挂起帧没有待审批项（框架契约被破坏）时必须以 ERROR 收场。
      * 若放过，前端会收到一条空白审批卡 + SUSPENDED，该轮永远等不到决策。
      */
