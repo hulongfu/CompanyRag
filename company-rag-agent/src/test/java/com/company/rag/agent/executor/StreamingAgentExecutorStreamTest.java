@@ -1,13 +1,22 @@
 package com.company.rag.agent.executor;
 
+import com.alibaba.cloud.ai.graph.CompileConfig;
 import com.alibaba.cloud.ai.graph.CompiledGraph;
+import com.alibaba.cloud.ai.graph.KeyStrategy;
 import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.StateGraph;
+import com.alibaba.cloud.ai.graph.action.AsyncNodeAction;
 import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
+import com.alibaba.cloud.ai.graph.checkpoint.Checkpoint;
+import com.alibaba.cloud.ai.graph.checkpoint.config.SaverConfig;
+import com.alibaba.cloud.ai.graph.checkpoint.savers.MemorySaver;
+import com.alibaba.cloud.ai.graph.state.strategy.AppendStrategy;
 import com.alibaba.cloud.ai.graph.streaming.OutputType;
 import com.alibaba.cloud.ai.graph.streaming.StreamingOutput;
+import com.company.rag.agent.checkpoint.ResumeInputs;
 import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalService;
 import com.company.rag.agent.stream.AgentStreamEvent;
@@ -29,6 +38,7 @@ import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import reactor.core.publisher.Flux;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -43,6 +53,7 @@ import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -518,5 +529,65 @@ class StreamingAgentExecutorStreamTest {
 
         verify(recorder).clearRecords();
         assertThat(TenantContext.getTenantId()).isNull();
+    }
+
+    /**
+     * §7-29：resume 分支<b>不注入 messages</b> 的精确断言（{@code StreamingAgentExecutor.graphStream} 分叉）。
+     *
+     * <p>P18（{@code AgentApprovalResumeProbeTest}）只证「传入 state 的 messages 条数不翻倍」，
+     * 本例补 spec §7-29 要求的两点：① resume 分支<b>根本没走</b> {@code graph.stream(inputs, config)}，
+     * 即不存在 {@code inputs.put("messages", ...)} 的注入通道（若误走首次分支，messages 会被请求侧
+     * 列表整体替换）；② checkpoint 里的 {@code DEFAULT_INPUT_KEY} 未被置空——挂起落单与续跑落库
+     * 都靠它兜底原始 query。
+     *
+     * <p>防御侧（spec「误传空列表历史不被清空」）：本例入口刻意传 {@code List.of()} 作 messages，
+     * 断言 state 内历史仍是 checkpoint 原样两条，证明 resume 链路的对话历史唯一来源是 checkpoint。
+     */
+    @Test
+    void executeStream_resumeBranch_neverInjectsMessages_andKeepsCheckpointHistoryIntact() throws Exception {
+        // 真图 + MemorySaver：graphStream 的 resume 分支要从 graph.compileConfig 取 saver 读 checkpoint，
+        // 纯 mock 的 CompiledGraph 走不通这条链路，只能像 P18 一样用真图 spy
+        MemorySaver saver = new MemorySaver();
+        RunnableConfig resumeConfig = RunnableConfig.builder().threadId(THREAD_ID).build();
+        UserMessage first = new UserMessage("帮我发布 3 号服务");
+        AssistantMessage last = new AssistantMessage("我要调用发布工具");
+        saver.put(resumeConfig, Checkpoint.builder()
+                .state(Map.of("messages", List.of(first, last),
+                        OverAllState.DEFAULT_INPUT_KEY, "帮我发布 3 号服务"))
+                .nodeId("model")
+                .nextNodeId(StateGraph.END)
+                .build());
+        CompiledGraph realGraph = new StateGraph(() -> {
+            Map<String, KeyStrategy> strategies = new HashMap<>();
+            strategies.put("messages", new AppendStrategy());
+            return strategies;
+        })
+                .addNode("model", AsyncNodeAction.node_async(state -> Map.of()))
+                .addEdge(StateGraph.START, "model")
+                .addEdge("model", StateGraph.END)
+                .compile(CompileConfig.builder()
+                        .saverConfig(SaverConfig.builder().register(saver).build())
+                        .build());
+        CompiledGraph graph = spy(realGraph);
+        when(reactAgent.getAndCompileGraph()).thenReturn(graph);
+
+        // 误传空 messages：resume 链路不得使用它，历史必须原样来自 checkpoint
+        executor.executeStream(List.of(), SESSION_ID, THREAD_ID, resumeConfig,
+                new ResumeInputs(Map.of()), new AtomicBoolean(false), contextOf("tenant_a"),
+                directExecutor, 60, 5).collectList().block();
+
+        // ① 精确分叉断言：resume 分支不得调用首次链路的 graph.stream(inputs, config)——
+        //    该调用是 inputs.put("messages",...) 与 DEFAULT_INPUT_KEY 注入的唯一入口
+        verify(graph, never()).stream(anyMap(), any(RunnableConfig.class));
+
+        ArgumentCaptor<OverAllState> fedState = ArgumentCaptor.forClass(OverAllState.class);
+        verify(graph).streamFromInitialNode(fedState.capture(), any(RunnableConfig.class));
+
+        // ② 空 messages 未清空历史：state 内 messages 与 checkpoint 逐条相等
+        List<?> fedMessages = (List<?>) fedState.getValue().value("messages").orElseThrow();
+        assertThat(fedMessages).isEqualTo(List.of(first, last));
+        // ③ DEFAULT_INPUT_KEY 未被置空：续跑落库的原始 query 兜底依赖它
+        assertThat(fedState.getValue().value(OverAllState.DEFAULT_INPUT_KEY).orElse(null))
+                .isEqualTo("帮我发布 3 号服务");
     }
 }

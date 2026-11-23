@@ -322,12 +322,14 @@ Task 8 落地完成，窄跑全绿 + `bash scripts/verify.sh` **exit=0**。计�
 
 ### 剩余缺口（新会话接续清单，按可自动化程度排序）
 
-**A. 可补自动化（建议优先）**
-- **§7-6 thread 不串轮**：❌ 完全无载体。需同 sessionId 连续两轮挂起、断言两次 `threadId` 不同且 checkpoint 互不覆盖。可在 `AgentApprovalResumeEndToEndTest` 或真 saver IT 内做。
-- **§7-7 双通道不回归（MCP 侧）**：⚠️ `AgentToolRegistry.executeTool`（`AgentToolRegistry.java:87-96` 审批分支）无直接测试；`AgentToolRegistryTest` 只测 remove、`ToolAuditTest` 经 executeTool 仅验审计。需补「MCP 高危工具未经审批不放行」。
-- **§7-29 resume 不注入 messages**：⚠️ 机制层 P18 覆盖防翻倍/清空，但缺「`graphStream` resume 分支未 `inputs.put("messages",...)`、`DEFAULT_INPUT_KEY` 未置空」的精确断言（`StreamingAgentExecutor.java:392-407` 分叉无直接测试）。
-- **§7-31② 落库 `verifiedTenantId == 请求头值`**：❌ `verifiedTenantId` 仅在 `ChatController.java:128/131/137` 主源码，测试无断言。`resume_success_passesHeaderTenant...` 只证 `ResumeCommand` 携带头值，未断言 `saveConversation` 落库等于该值。
-- **§7-32 四层调用链逐层打点**：⚠️ 单层透传已测（`RagAgentServiceStreamTest:166-173`、`StreamingAgentExecutorStreamTest:337`），缺四层同值比对的单链路 + `sessionId≠threadId` 断言。
+> **v11 更新**：下列 A 组 5 项**已全部补齐并实跑绿**，明细见下一节「收口后补测进展（v11）」。B/C 两组仍未做。
+
+**A. 可补自动化（建议优先）** —（v11 已全部关闭）
+- **§7-6 thread 不串轮**：✅ 见 v11。
+- **§7-7 双通道不回归（MCP 侧）**：✅ 见 v11。
+- **§7-29 resume 不注入 messages**：✅ 见 v11。
+- **§7-31② 落库 `verifiedTenantId == 请求头值`**：✅ 见 v11。
+- **§7-32 四层调用链逐层打点**：✅ 见 v11。
 
 **B. 需真机端到端（真 PG + 运行时 graph + saver Bean）**
 - §7-2/28/29/30/32 的「接上真 saver 端到端复现」侧（机制结论已在最小图实证）。
@@ -339,3 +341,93 @@ Task 8 落地完成，窄跑全绿 + `bash scripts/verify.sh` **exit=0**。计�
 - 本机 Maven 本地仓库在 `D:/programFile/ai-repository`，非默认路径。新终端跑 mvn 必须 `-Dmaven.repo.local=D:/programFile/ai-repository`；`verify.sh` 需 `MAVEN_OPTS="-Dmaven.repo.local=D:/programFile/ai-repository" bash scripts/verify.sh`。
 - IT 打了 `@Tag("integration-test")`，`mvn test` / `verify.sh` 默认不跑；跑 IT 用 `-Pintegration-test -pl company-rag-agent -Dtest=ToolApprovalConcurrencyIT test`。
 - IT 依赖 Docker（28.5.1 + `postgres:16-alpine` + ryuk 已验证可用）。
+
+---
+
+## 收口后补测进展（v11，A 组已清零）
+
+> 本轮（承 v10 交接锚点 A 组清单）为 §7 剩余 5 项自动化缺口补齐测试载体，**只补测试、不改生产代码**。**纪律不变：§7 不得表述为「三十三类全部通过」——B 组（真 saver 端到端）、C 组（人工/前端走查）仍未做。**
+
+### 本轮已补（有真实断言载体且实跑绿）
+
+| 项 | 载体 | 说明 |
+|---|---|---|
+| §7-31② | `ChatControllerResumeHttpTest`（9 例，+1） | DONE 落库 `saveConversation` 的 `tenantId` 断言等于请求头值（`snapshot.getTenantId()`），发起人 42L 与审批人 7L 用不同常量区分「透传正确 vs 恰好同值蒙对」 |
+| §7-29 | `StreamingAgentExecutorStreamTest`（20 例，+1） | resume 分支精确断言：`verify(graph, never()).stream(inputs, config)`（不存在 `inputs.put("messages",...)` 注入通道）+ 误传空 `List.of()` 时 checkpoint 历史原样两条 + `DEFAULT_INPUT_KEY` 未被置空。用真图 spy（P18 同款 `StateGraph`+`MemorySaver`）走通 `graphStream` resume 分支 |
+| §7-6 | `AgentApprovalResumeEndToEndTest`（4 例，+1） | 同 sessionId 连续两轮挂起：两次 `threadId` 互不相同、审批单 `thread_id` 两条 distinct；只批准第一轮后续跑仅执行第一轮入参、第二轮单仍 PENDING/NONE；第二轮随后仍可独立续跑执行自己那次调用（证 checkpoint 互不覆盖）。新增 `toolInputs` 记录工具实际执行入参序列作判别 |
+| §7-7 | `AgentToolRegistryTest`（6 例，+3） | MCP 通道 `executeTool` 审批门三分支：deny → 返回拦截文案 + `tool.execute` 零调用 + 不落审计；proceed → 真实执行一次 + 落审计（对照组防假绿）；审批服务未装配（`required=false`）→ 保持原行为不误拦 |
+| §7-32 | `ChatControllerThreadIdChainTest`（新建，1 例） | 真 `ChatController` → 真 `RagAgentService`（spy 打点）→ 真 `StreamingAgentExecutor` → mock `CompiledGraph` 单链路，逐层抓 threadId 断言四层同值（controller 生成 → service 入参 → graph `RunnableConfig.threadId`）+ `sessionId ≠ threadId` + 租户快照随 config 穿透 |
+
+### 实跑证据（scoped，非全量）
+- `-pl company-rag-agent`：`StreamingAgentExecutorStreamTest 20 / AgentApprovalResumeEndToEndTest 4 / AgentToolRegistryTest 6 / AgentApprovalResumeProbeTest 6 / AgentApprovalResumeServiceTest 30 / ToolApprovalServiceTest 36` → **Tests run: 102, Failures: 0, Errors: 0**
+- `-pl company-rag-web`：`ChatControllerResumeHttpTest 9 / ChatControllerStreamTest 24 / ChatControllerThreadIdChainTest 1 / ToolApprovalControllerTest 27` → **Tests run: 61, Failures: 0, Errors: 0**
+- 计数不变：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 第 2~33 项共 32 项 / 32 处签名影响 / `ResumeStream` 5 字段。本轮**无生产接口变更**。
+
+### 剩余缺口（B / C 两组，未动）
+- **B. 需真机端到端（真 PG + 运行时 graph + saver Bean）**：§7-2/28/29/30/32 的「接上真 saver 端到端复现」侧（机制结论已在最小图/内存 saver 实证）。**可行性已核实：Docker 28.5.1 在跑、`postgres:16-alpine` 已被 `ToolApprovalConcurrencyIT` 验证、agent pom 已含 testcontainers 依赖。新会话提示词见下一节。**
+- **C. 人工/前端走查（无自动化）**：§7-13 skillsHook 运行期生效、§7-14 前端 `SUSPENDED` 不误报中断、§7-18 `sessionId` 特殊字符端到端。
+
+### B 组交接锚点（新会话提示词，可直接粘贴）
+
+> 前置条件已逐项核实，新会话无需重复确认环境。建议按下方顺序严格一次一个。
+
+````text
+任务：为审批续跑测试文档 §7 的 B 组缺口补「真 saver 端到端」测试。
+只补测试，不改生产代码。一次只做一个缺口，不要堆叠。
+纪律：§7 不得表述为「三十三类全部通过」；C 组（人工/前端走查）本轮不做。
+
+## 背景
+A 组 5 项（§7-6/7/29/31②/32）已全部补齐并实跑绿，明细见
+docs/superpowers/plans/2026-11-11-agent-tool-approval-async-hip.md
+的「收口后补测进展（v11，A 组已清零）」节。
+B 组 = §7-2/28/29/30/32 的「接上真 saver 端到端复现」侧。
+机制结论此前已在内存 MemorySaver / 最小图实证，现在把 checkpoint 存储换成真 PG 复现。
+
+## 落地顺序（严格一次一个）
+1. §7-2 真 saver 挂起-批准-续跑闭环（打样，先建 IT 基座：PG 容器 + TenantAwareDataSource
+   + 真 AgentTenantPostgresSaver + 运行时 graph；先跑通一次「挂起即落库」再逐项加断言）
+2. §7-6/§7-26 thread 不串轮（直接查真 PG checkpoint 表核对互不覆盖）
+3. §7-28/29/30 续跑 messages 不翻倍 / 身份 / hooks（复用基座加断言）
+
+## 关键源码（B 组要接的真 saver）
+- company-rag-agent/src/main/java/com/company/rag/agent/checkpoint/AgentTenantPostgresSaver.java
+  继承 PostgresSaver，覆写 4 个 protected 钩子做租户上下文恢复：checkpoint 读写由框架
+  内部调度线程触发，那些线程没有 TenantContext，而 TenantAwareDataSource.getConnection()
+  缺上下文即 fail-fast，所以每个钩子先从 RunnableConfig.metadata 取回
+  TenantContextSnapshot 再 apply()。漏包任一钩子就会在对应路径 fail-fast。
+- company-rag-agent/src/main/java/com/company/rag/agent/config/AgentFactory.java:206
+  createTenantSaver() 是装配范式：
+    TenantAwareDataSource tenantDs = new TenantAwareDataSource(delegateDataSource);
+    PostgresSaver.Builder builder = PostgresSaver.builder()
+        .stateSerializer(new AgentGraphStateSerializer())
+        .createTables(false);   // 表由 WorkflowDdl 以 superuser 预建，应用身份无 CREATE 权限
+    AgentTenantPostgresSaver saver = AgentTenantPostgresSaver.create(builder, tenantDs);
+    saver.ensureTablesForCurrentTenant(false);
+  测试里须先用 superuser 身份预建租户 schema + checkpoint 表，再让应用身份连接。
+- graph 编译时通过 CompileConfig 挂 saver，让 checkpoint 真正落 PG。
+
+## 可复用的现成载体
+- company-rag-agent/src/test/java/com/company/rag/agent/approve/ToolApprovalConcurrencyIT.java
+  真 PG testcontainers 基座范式：@Tag("integration-test") +
+  PostgreSQLContainer("postgres:16-alpine") + superuser/app 双 HikariDataSource。
+  B 组 IT 沿用同款标签与容器。
+- company-rag-agent/src/test/java/com/company/rag/agent/approve/AgentApprovalResumeEndToEndTest.java
+  真 graph 编排骨架（当前用 MemorySaver），把 saver 换成真 PG saver 即可复用断言思路。
+
+## 环境高频坑
+- 本机 Maven 本地仓库非默认路径，跑 mvn 必须带 -Dmaven.repo.local=D:/programFile/ai-repository
+- 判断测试是否通过要读 target/surefire-reports/*.txt，不要只看 stdout
+- IT 打了 @Tag("integration-test")，mvn test / verify.sh 默认不跑。跑 IT 用：
+  mvn -Dmaven.repo.local=D:/programFile/ai-repository -Pintegration-test \
+    -pl company-rag-agent -Dtest=<IT类名> test
+- Docker 28.5.1 + postgres:16-alpine + ryuk 已验证可用
+- 往老测试类加断言前先核对 import（曾缺 anyString()/eq()/isNull() 静态导入导致编译失败）
+- CompiledGraph / StateGraph 部分 API 抛受检异常，测试方法需声明或捕获
+- 断言可信身份时必须用不同常量区分：请求头租户 / 登录用户 / 原发起人 / 审批操作人，
+  防「恰好同值蒙对」
+- 补测前必须读 §7 原文口径，不要只看摘要
+
+## 验证口径
+scoped 实跑，不跑全量套件。每项给出 cwd、完整命令、exit code、
+surefire 报告的 Tests run 行。完成后把结果追加到本文档 v12 节。
+````

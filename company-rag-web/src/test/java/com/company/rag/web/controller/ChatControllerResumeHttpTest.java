@@ -34,6 +34,9 @@ import reactor.core.publisher.Flux;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -65,13 +68,15 @@ class ChatControllerResumeHttpTest {
     private static final String THREAD_ID = "ag:1001:11111111-2222-3333-4444-555555555555";
 
     private AgentApprovalResumeService approvalResumeService;
+    private RagSessionService ragSessionService;
     private MockMvc mockMvc;
 
     @BeforeEach
     void setUp() {
         approvalResumeService = mock(AgentApprovalResumeService.class);
+        ragSessionService = mock(RagSessionService.class);
         ChatController controller = new ChatController(mock(RagAgentService.class),
-                mock(RagSearchService.class), mock(RagSessionService.class), mock(RagChatMemory.class),
+                mock(RagSearchService.class), ragSessionService, mock(RagChatMemory.class),
                 approvalResumeService);
         ReflectionTestUtils.setField(controller, "streamEnabled", true);
         ReflectionTestUtils.setField(controller, "evalOnlineEnabled", false);
@@ -231,6 +236,39 @@ class ChatControllerResumeHttpTest {
         assertThat(captor.getValue().currentUserId()).isEqualTo(7L);
         assertThat(captor.getValue().threadId()).isEqualTo(THREAD_ID);
         assertThat(captor.getValue().cancelled()).isInstanceOf(AtomicBoolean.class);
+    }
+
+    /**
+     * §7-31②：DONE 落库的租户必须<b>等于请求头 {@code X-Tenant-Id} 的值</b>。
+     *
+     * <p>上一例只证明 {@code ResumeCommand} 携带头值（鉴权基准），未证明「续跑答案最终写进哪一行」。
+     * spec §7-31② 要求闭环这一环：落库参数 {@code verifiedTenantId}（即 {@code snapshot.getTenantId()}）
+     * 与请求头同值，说明「DB 重建的租户快照可信」这一前提成立，而不是绕过既有「只信请求头」约定。
+     *
+     * <p>两处判别性设计：① 请求线程先写入 {@code TenantContext=9999} 作毒值 —— 若落库误读 ThreadLocal
+     * （而非 {@link ResumeStream} 携带的快照），捕获值会是 9999 或 null；② 快照 {@code userId=42}
+     * 与登录审批人 {@code 7} 故意不同，落库必须记发起人。
+     */
+    @Test
+    void resume_done_persistsConversation_withHeaderTenantValue_notThreadLocal() throws Exception {
+        when(ragSessionService.saveConversation(any(), anyString(), any(), any(), any(), any(),
+                isNull(), isNull(), isNull())).thenReturn(99L);
+        when(approvalResumeService.resume(any())).thenReturn(new ResumeStream(
+                Flux.just(AgentStreamEvent.done(AgentResult.builder().answer("答案").build())),
+                "原始问题", TenantContextSnapshot.of(1001L, "tenant_acme"), 42L, "sess-1"));
+
+        TenantContext.setTenantId(9999L);
+
+        mockMvc.perform(post(RESUME_URI)
+                        .header("X-Tenant-Id", 1001L)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body()))
+                .andExpect(status().isOk());
+
+        ArgumentCaptor<Long> persistedTenantId = ArgumentCaptor.forClass(Long.class);
+        verify(ragSessionService).saveConversation(persistedTenantId.capture(), eq("sess-1"),
+                eq(42L), eq("原始问题"), eq("答案"), isNull(), isNull(), isNull(), isNull());
+        assertThat(persistedTenantId.getValue()).isEqualTo(1001L);
     }
 
     private static String body() {

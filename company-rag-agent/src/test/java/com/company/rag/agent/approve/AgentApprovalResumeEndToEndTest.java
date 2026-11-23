@@ -54,6 +54,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -97,6 +98,8 @@ class AgentApprovalResumeEndToEndTest {
     private InMemoryApprovalStore store;
     private ScriptedChatModel model;
     private AtomicInteger toolHits;
+    /** 工具实际执行的入参序列：§7-6 用它区分「续跑执行的是哪一轮挂起的调用」。 */
+    private List<String> toolInputs;
     private ExecutorService pool;
     private ToolApprovalService approvalService;
     private StreamingAgentExecutor executor;
@@ -176,6 +179,68 @@ class AgentApprovalResumeEndToEndTest {
         ToolApprovalRequest untouched = onlyRow(threadId);
         assertEquals(ToolApprovalStatus.APPROVED, untouched.getStatus());
         assertEquals(RESUME_NONE, untouched.getResumeState(), "§7-5：越权请求不得抢占 A 租户的续跑批次");
+    }
+
+    // ---------------- §7-6 thread 不串轮 ----------------
+
+    /**
+     * 同一 sessionId 连续两轮挂起：两次 {@code threadId} 必须不同、checkpoint 互不覆盖。
+     *
+     * <p>要防的是退化回「用 sessionId 作 graph 业务键」：那样第二轮会在第一轮的 checkpoint 上继续，
+     * 撞 {@code thread_name} 唯一索引并让两轮的挂起点互相覆盖（spec §13-S3 记录的原始事故）。
+     * 本例的判别力来自三处：① 两轮挂起帧携带的 threadId 互不相同且审批单同 sessionId；
+     * ② <b>只批准第一轮</b>后续跑，执行的工具必须是第一轮的入参、第二轮的单必须仍是
+     * PENDING/NONE（若 checkpoint 串轮，续跑会跑到第二轮的挂起点上）；
+     * ③ 第二轮随后仍能独立续跑并执行<b>自己</b>那次挂起的工具调用。
+     */
+    @Test
+    void twoSuspendedRoundsInSameSessionUseDistinctThreadsAndIndependentCheckpoints() {
+        String threadOne = newThreadId();
+        List<AgentStreamEvent> first = firstRun(threadOne);
+        assertLast(first, AgentStreamEventType.SUSPENDED);
+
+        // 第二轮：同一 sessionId，模型再抛一次挂起（toolCallId 不同，模拟真实的两轮独立调用）
+        model.enqueue(toolCallResponse("call-2", TOOL_NAME, "{\"text\":\"staging\"}"));
+        String threadTwo = newThreadId();
+        List<AgentStreamEvent> second = firstRun(threadTwo);
+        assertLast(second, AgentStreamEventType.SUSPENDED);
+
+        String firstFrameThread = requireEvent(first, AgentStreamEventType.APPROVAL_REQUIRED).threadId();
+        String secondFrameThread = requireEvent(second, AgentStreamEventType.APPROVAL_REQUIRED).threadId();
+        assertEquals(threadOne, firstFrameThread);
+        assertEquals(threadTwo, secondFrameThread);
+        assertNotEquals(firstFrameThread, secondFrameThread,
+                "§7-6：同 sessionId 的两轮必须落在不同 threadId 上，否则 checkpoint 串轮");
+        assertEquals(0, toolHits.get(), "§7-6：两轮挂起期间工具都不得执行");
+
+        List<ToolApprovalRequest> sessionRows = store.dump().stream()
+                .filter(row -> SESSION_ID.equals(row.getSessionId()))
+                .toList();
+        assertEquals(2, sessionRows.size(), "§7-6：同一 sessionId 下应有两轮各一张单");
+        assertEquals(2, sessionRows.stream().map(ToolApprovalRequest::getThreadId).distinct().count(),
+                "§7-6：两张审批单的 thread_id 必须不同，否则前端按 threadId 决策会误伤另一轮");
+
+        // 只批准第一轮：续跑只能重放第一轮自己的挂起点
+        decideAll(threadOne, true, null);
+        TenantContext.setTenantId(TENANT_A);
+        assertLast(resumeEvents(TENANT_A, REQUESTER_USER_ID, threadOne), AgentStreamEventType.DONE);
+        assertEquals(1, toolInputs.size(), "§7-6：批准一轮只应执行一次工具");
+        assertTrue(toolInputs.get(0).contains("prod"),
+                "§7-6：续跑第一轮只能执行第一轮的调用入参，实际=" + toolInputs);
+        assertEquals(ToolApprovalStatus.EXECUTED, onlyRow(threadOne).getStatus());
+        assertEquals(ToolApprovalStatus.PENDING, onlyRow(threadTwo).getStatus(),
+                "§7-6：第一轮续跑不得动第二轮的审批单");
+        assertEquals(RESUME_NONE, onlyRow(threadTwo).getResumeState(),
+                "§7-6：第一轮续跑不得抢占第二轮的 resume_state");
+
+        // 第二轮仍可独立续跑：说明其 checkpoint 未被第一轮覆盖
+        decideAll(threadTwo, true, null);
+        TenantContext.setTenantId(TENANT_A);
+        assertLast(resumeEvents(TENANT_A, REQUESTER_USER_ID, threadTwo), AgentStreamEventType.DONE);
+        assertEquals(2, toolInputs.size(), "§7-6：两轮各批准一次，工具应共执行两次");
+        assertTrue(toolInputs.get(1).contains("staging"),
+                "§7-6：第二轮必须执行自己那次挂起的工具调用，实际=" + toolInputs);
+        assertEquals(ToolApprovalStatus.EXECUTED, onlyRow(threadTwo).getStatus());
     }
 
     // ---------------- 链路驱动 ----------------
@@ -269,6 +334,7 @@ class AgentApprovalResumeEndToEndTest {
         approvalService = new ToolApprovalService(mapper, new ApprovalProperties());
 
         toolHits = new AtomicInteger();
+        toolInputs = new CopyOnWriteArrayList<>();
         model = new ScriptedChatModel();
         model.enqueue(toolCallResponse("call-1", TOOL_NAME, "{\"text\":\"prod\"}"));
         ReactAgent agent = ReactAgent.builder()
@@ -327,6 +393,7 @@ class AgentApprovalResumeEndToEndTest {
             @Override
             public String call(String toolInput) {
                 toolHits.incrementAndGet();
+                toolInputs.add(toolInput);
                 return "deployed:" + toolInput;
             }
         };
