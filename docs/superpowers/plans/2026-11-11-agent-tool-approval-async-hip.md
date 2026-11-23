@@ -301,3 +301,41 @@ Task 8 落地完成，窄跑全绿 + `bash scripts/verify.sh` **exit=0**。计�
 **实测**：agent `ToolApprovalService 36 + NodeOutputMapper 24 + ExecutorStream 18 + Executor 6 + Probe 5 = Tests run 89`；web `ChatControllerStream 24 + ChatController 3 + ToolApprovalController 27 = 54`；workflow `12`（A 组探针 11 + `GraphCoreApiProbeTest` 1）复跑绿；`bash scripts/verify.sh` → **exit=0**。
 
 **计数不变**：13 探针 / 12 实施前 / 10 个 P0 / §7 三十三类 / §11 第 2~33 项共 32 项 / 32 处签名影响 / `ResumeStream` 5 字段。本轮**无生产接口变更**（仅 `ToolApprovalService` 新增一个方法、`StreamingAgentExecutor` 构造器 +1 依赖）。
+
+---
+
+## 收口后补测进展（v10，交接锚点）
+
+> 本节登记计划收口后（提交 `afd0a15` → `51205e9` → `e11f7ad`）对 §7 缺口的补测，供后续会话接续。**纪律不变：§7 不得表述为「三十三类全部通过」。**
+
+### 本轮已补（有真实断言载体且实跑绿）
+
+| 项 | 载体 | 说明 |
+|---|---|---|
+| §7-2/3/5 | `AgentApprovalResumeEndToEndTest`（3 例，真 graph + MemorySaver + 真 executor/service，DB 换内存 fake） | 挂起-批准-续跑闭环、拒绝路径、跨租户红线 |
+| §7-8 | `ToolApprovalConcurrencyIT`（6 例，`@Tag("integration-test")`，真 PG testcontainers） | 8 路并发 `claimResume` 恰 1 成功、整批全 RUNNING、`resume_attempts` 只加 1、幂等落单、二次抢占落空、重试上限、RLS 跨租户读写、超时收敛。**变异验证**：删 `claimResume` 的 `resume_state IN ('NONE','FAILED')` 后恰 2 条转红 |
+| §7-26 | `StreamingAgentExecutorStreamTest`（threadId 五处一致） | |
+| §7-28 | `AgentApprovalResumeProbeTest` P18 | |
+| §7-30 | `AgentFrameworkHooksProbeTest`（双向：非空 + 等于挂起前值） | |
+| §7-31① | `ChatControllerResumeHttpTest`（8 例：403/500/200+code/400） | |
+| §7-33①⑤ | `ChatControllerResumeHttpTest` + `AgentApprovalResumeServiceTest`（2 例熔断 Metrics） | |
+
+### 剩余缺口（新会话接续清单，按可自动化程度排序）
+
+**A. 可补自动化（建议优先）**
+- **§7-6 thread 不串轮**：❌ 完全无载体。需同 sessionId 连续两轮挂起、断言两次 `threadId` 不同且 checkpoint 互不覆盖。可在 `AgentApprovalResumeEndToEndTest` 或真 saver IT 内做。
+- **§7-7 双通道不回归（MCP 侧）**：⚠️ `AgentToolRegistry.executeTool`（`AgentToolRegistry.java:87-96` 审批分支）无直接测试；`AgentToolRegistryTest` 只测 remove、`ToolAuditTest` 经 executeTool 仅验审计。需补「MCP 高危工具未经审批不放行」。
+- **§7-29 resume 不注入 messages**：⚠️ 机制层 P18 覆盖防翻倍/清空，但缺「`graphStream` resume 分支未 `inputs.put("messages",...)`、`DEFAULT_INPUT_KEY` 未置空」的精确断言（`StreamingAgentExecutor.java:392-407` 分叉无直接测试）。
+- **§7-31② 落库 `verifiedTenantId == 请求头值`**：❌ `verifiedTenantId` 仅在 `ChatController.java:128/131/137` 主源码，测试无断言。`resume_success_passesHeaderTenant...` 只证 `ResumeCommand` 携带头值，未断言 `saveConversation` 落库等于该值。
+- **§7-32 四层调用链逐层打点**：⚠️ 单层透传已测（`RagAgentServiceStreamTest:166-173`、`StreamingAgentExecutorStreamTest:337`），缺四层同值比对的单链路 + `sessionId≠threadId` 断言。
+
+**B. 需真机端到端（真 PG + 运行时 graph + saver Bean）**
+- §7-2/28/29/30/32 的「接上真 saver 端到端复现」侧（机制结论已在最小图实证）。
+
+**C. 人工/前端走查（无自动化）**
+- §7-13 skillsHook 运行期生效、§7-14 前端 `SUSPENDED` 不误报中断、§7-18 `sessionId` 特殊字符端到端。
+
+### 环境注意（新会话高频坑）
+- 本机 Maven 本地仓库在 `D:/programFile/ai-repository`，非默认路径。新终端跑 mvn 必须 `-Dmaven.repo.local=D:/programFile/ai-repository`；`verify.sh` 需 `MAVEN_OPTS="-Dmaven.repo.local=D:/programFile/ai-repository" bash scripts/verify.sh`。
+- IT 打了 `@Tag("integration-test")`，`mvn test` / `verify.sh` 默认不跑；跑 IT 用 `-Pintegration-test -pl company-rag-agent -Dtest=ToolApprovalConcurrencyIT test`。
+- IT 依赖 Docker（28.5.1 + `postgres:16-alpine` + ryuk 已验证可用）。
