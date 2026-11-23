@@ -82,5 +82,12 @@
             <artifactId>reactor-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- 真 PG 集成测试：审批单并发抢占与 RLS 行为必须在真实数据库上验证
+             （内存 fake 的 synchronized 方法结构上无法复现行锁语义，版本由 BOM 管理） -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>
