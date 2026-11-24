@@ -6,6 +6,7 @@ import java.time.OffsetDateTime;
 import java.util.List;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
@@ -29,6 +30,15 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
      * 普通 insert 会撞唯一索引抛异常，把整轮挂起打成失败。冲突时静默跳过，调用方再用
      * {@link #selectByToolCallId} 回查拿到既有单。
      *
+     * <p><b>{@code @Options} 回填自增 id 的必要性</b>：{@code rows > 0} 的分支直接返回入参对象，
+     * 没有回查，缺了它挂起帧的 {@code requestIds} 会序列化成字符串 {@code "null"}。
+     *
+     * <p><b>幂等命中时不回填、也不报错</b>：{@code ON CONFLICT DO NOTHING} 命中后 PG 不返回任何行，
+     * pgjdbc 的 {@code getGeneratedKeys()} 是一个<b>空</b>结果集（非 null）。MyBatis
+     * {@code Jdbc3KeyGenerator.processBatch} 只在「结果集行数 &gt; 目标对象数」时抛
+     * {@code ExecutorException}，行数为 0 时循环体一次都不执行 —— 既无告警也无异常，
+     * {@code id} 保持 null，由调用方按返回行数 0 走回查拿真实主键。
+     *
      * @return 影响行数；0 表示已存在（幂等命中），调用方须回查
      */
     @Insert("""
@@ -42,6 +52,7 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
                  #{resumeAttempts}, #{queryText})
             ON CONFLICT (tenant_id, tool_call_id) DO NOTHING
             """)
+    @Options(useGeneratedKeys = true, keyProperty = "id")
     int insertIgnoreConflict(ToolApprovalRequest request);
 
     /** 幂等落单后回查：唯一索引保证至多一条。 */

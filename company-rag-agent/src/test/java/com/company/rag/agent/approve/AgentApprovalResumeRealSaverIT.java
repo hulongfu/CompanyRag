@@ -178,12 +178,14 @@ class AgentApprovalResumeRealSaverIT {
 
         // --- 挂起侧：事件与审批单 ---
         AgentStreamEvent approval = requireEvent(first, AgentStreamEventType.APPROVAL_REQUIRED);
-        // 真库实测：insertIgnoreConflict 是纯 @Insert，没有 @Options(useGeneratedKeys, keyProperty="id")，
-        // 自增 id 不回填，故 requestIds 落的是 "null"。前端 APPROVAL_REQUIRED 只读 frames、决策走
-        // /decide 的 (threadId, toolCallId)，不消费 requestIds，因此本轮按「与 frames 同序等长」断言。
         assertEquals(1, approval.frames().size(), "§7-2：挂起帧必须携带待审批清单供前端渲染");
         assertEquals(approval.frames().size(), approval.requestIds().size(),
                 "§7-2：requestIds 必须与 frames 同序等长，前端按下标绑定审批卡片");
+        // requestIds 必须是落库后的真实主键：与库内该轮审批单的 id 逐位相等，
+        // 回填缺失（"null"）或顺序错位都会在这里红——错位会把「批准」打到另一个工具上。
+        List<Long> emittedRequestIds = realPrimaryKeys(approval.requestIds());
+        assertEquals(List.of(onlyRow(threadId).getId()), emittedRequestIds,
+                "§7-2：requestIds 必须是审批单落库后的真实自增主键，且与 frames 同序");
         assertEquals(threadId, approval.threadId(), "§7-2：挂起帧的 threadId 必须是本轮 graph 业务键");
         assertLast(first, AgentStreamEventType.SUSPENDED);
         assertFalse(containsType(first, AgentStreamEventType.DONE),
@@ -425,6 +427,26 @@ class AgentApprovalResumeRealSaverIT {
 
     private String newThreadId() {
         return "ag:" + TENANT_A + ":" + UUID.randomUUID();
+    }
+
+    /**
+     * 把挂起帧的 requestIds 解析成真实主键：必须是 {@code "null"} 之外的正整数字符串。
+     *
+     * <p>{@code StreamingAgentExecutor} 用 {@code String.valueOf(req.getId())} 组装该字段，
+     * 回填缺失时得到的是字面量 {@code "null"}，这里必须让它红而不是静默通过。
+     */
+    private static List<Long> realPrimaryKeys(List<String> requestIds) {
+        assertNotNull(requestIds, "挂起帧必须携带 requestIds");
+        return requestIds.stream().map(raw -> {
+            long id;
+            try {
+                id = Long.parseLong(raw);
+            } catch (NumberFormatException e) {
+                throw new AssertionError("§7-2：requestId 必须是落库后的真实自增主键，实际=" + raw, e);
+            }
+            assertTrue(id > 0L, "§7-2：requestId 必须是正整数主键，实际=" + raw);
+            return id;
+        }).toList();
     }
 
     private ToolApprovalRequest onlyRow(String threadId) {
