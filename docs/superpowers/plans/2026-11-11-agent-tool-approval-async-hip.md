@@ -772,3 +772,371 @@ scoped 实跑，给出 cwd、完整命令、exit code、surefire 的 Tests run �
 结果追加到本文档 v14 节，按 严重/警告/建议 三级说明改动与残留风险。
 §7 仍不得表述为「三十三类全部通过」（C 组未做）。
 ````
+
+---
+
+## D-2 修复完成（v14）
+
+> 本轮按 v13 的「D-2 交接锚点」执行，**只修 D-2**。D-1（commit `45f1f65`）未重复处理，
+> `ResumeInputs.java` 一行未动。
+> **§7 仍不得表述为「三十三类全部通过」：C 组（§7-13/14/18）至今未做。**
+
+### 改动清单（生产代码 1 处，测试 1 处）
+
+| 文件 | 改动 |
+|---|---|
+| `company-rag-agent/.../approve/ToolApprovalRequestMapper.java` | `insertIgnoreConflict` 补 `@Options(useGeneratedKeys = true, keyProperty = "id")`，并把两条风险结论写进 javadoc |
+| `company-rag-agent/.../approve/AgentApprovalResumeRealSaverIT.java` | 删除「真库实测 id=null」那段说明注释；「同序等长」放宽断言收紧为「真实自增主键」，新增 `realPrimaryKeys(...)` 辅助 |
+
+**未改**：`ToolApprovalService.insertGraphRequest`（回查逻辑本就正确，见风险点 2）、
+`ResumeInputs.java`、`StreamingAgentExecutor`、前端、DDL。**未放宽任何既有断言**。
+
+### 风险点 1：`ON CONFLICT DO NOTHING` 命中时拿不到生成键 —— 既不告警也不抛异常
+
+结论：**静默跳过，`id` 保持 `null`，无 warning、无 exception**。证据两条：
+
+1. **字节码**（反编译本地仓库 `mybatis-3.5.19.jar` 的
+   `org.apache.ibatis.executor.keygen.Jdbc3KeyGenerator`，`javap -p -c`）：
+   - `processBatch` 偏移 18-19 取 `stmt.getGeneratedKeys()`，偏移 43-51 比较
+     `rs.getMetaData().getColumnCount() >= keyProperties.length`，不满足才 `goto 70`（直接关 RS 返回）。
+   - 真正决定成败的是 `assignKeysToParam`：偏移 80-86 是 `while (rs.next())`，
+     **偏移 156 直接 `return`** —— 结果集 0 行时循环体一次都不进。
+   - 唯一的抛异常分支是偏移 99-128 的 `MSG_TOO_MANY_KEYS`
+     （`"Too many keys are generated. There are only %d target objects..."`），
+     触发条件是「**结果集行数 > 目标对象数**」，与「0 行」方向相反。
+   - 外层 `catch (Exception)` → `ExecutorException("Error getting generated key ...")`（偏移 117-148）
+     只在驱动真的抛时触发；pgjdbc 对 `INSERT ... ON CONFLICT DO NOTHING` 命中返回的是
+     **空结果集而非 null**，不会走到这里。
+2. **真库实测**：`ToolApprovalConcurrencyIT#concurrentInsertIgnoreConflictLandsExactlyOneRow`
+   是 8 路并发打同一 `(tenant_id, tool_call_id)`，其中 **7 路必然命中 `ON CONFLICT`**。
+   补注解后单跑该类 **6 例全绿、零 `ExecutorException`**（命令见下），
+   即该路径在带 `useGeneratedKeys` 的实盘下不炸。
+
+> 这条是**必须补注解却不会引入新故障面**的关键前提：如果 MyBatis 在 0 行时抛异常，
+> 补注解会把「幂等命中」从静默跳过升级成整轮挂起失败 —— 那才是引入回归。实测排除了该可能。
+
+### 风险点 2：幂等命中（返回 0 行）时调用方是否已回查 —— 已回查，但**补注解仍必要**
+
+`ToolApprovalService.insertGraphRequest`（`ToolApprovalService.java:191-204`）：
+
+```java
+int rows = mapper.insertIgnoreConflict(req);
+if (rows > 0) {
+    log.info("[APPROVAL] 待审批单创建(GRAPH) id={}, ...", req.getId(), ...);
+    return req;                       // ← 这一支【不回查】，id 只能靠 @Options 回填
+}
+ToolApprovalRequest existing = mapper.selectByToolCallId(tenantId, toolCallId);
+if (existing == null) { throw new IllegalStateException(...); }
+return existing;                      // ← 这一支【已回查】，真实 id 来自库里那一行
+```
+
+**结论：回查只覆盖 `rows == 0` 的幂等命中分支；`rows > 0` 的首次落单分支直接返回入参对象，
+没有任何回查兜底。** 而 `StreamingAgentExecutor.persistApprovalsAndRebuild`（该文件 294-298 行）
+对**每个** frame 无条件 `String.valueOf(req.getId())` —— 首轮挂起 100% 走 `rows > 0`，
+所以缺 `@Options` 时挂起帧 `requestIds` 必为 `"null"`，**与是否幂等命中无关**。
+⇒ **「不必改生产代码」的结论不成立**，补注解是修 `requestIds` 的唯一正确位置；
+把回查挪到 `rows > 0` 分支反而是多一次无谓往返。
+
+`ToolApprovalServiceTest#createGraphRequest_whenConflict_returnsExistingRow`（mock 层，
+`insert` 返回 0 + 回查返回 id=33）与真库侧 `ToolApprovalConcurrencyIT` 共同覆盖两条分支。
+
+### 数据库 / 权限风险点（按要求逐条说明）
+
+- **权限**：`useGeneratedKeys` 让 pgjdbc 把语句改写成带 `RETURNING` 的形态，
+  **不新增任何权限要求** —— `RETURNING` 只需要原本就有的 `INSERT` 权限，
+  不需要 `SELECT`（租户侧 `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ...`
+  与 `GRANT USAGE, SELECT ON SEQUENCE ..._id_seq` 均已由 `TenantServiceImpl.createTenantSchema` 铺好）。
+  真库 IT 用的正是非特权 `company_rag_app` 身份，绿。
+- **RLS**：`RETURNING` 同样受 `FORCE ROW LEVEL SECURITY` 过滤。本方法落单前
+  `TenantSchemaInterceptor` 已 `SET app.tenant_id`，写入行必然满足
+  `tenant_id = current_tenant_id()`，`RETURNING` 不会被策略吞掉；
+  且 `tenant_id` 由 `TenantContext` 显式赋值，**未新增任何跨租户可读出口**。
+- **并发/序列**：`BIGSERIAL` 的 `nextval` 在 `ON CONFLICT` 判定**之前**就已消耗，
+  被跳过的行会留下 id 空洞。这是 PG 既有语义，补注解不改变它，仅要求消费方
+  **不得把 id 当连续序号用**（现仅用于展示与按下标绑定，安全）。
+- **不新增写路径、不改 DDL、不改状态机条件更新**，审批门与续跑抢占/回填逻辑零改动。
+
+### 断言收紧（未放宽任何断言）
+
+`AgentApprovalResumeRealSaverIT#suspensionLandsCheckpointInTenantSchemaAndResumeRunsFromIt`：
+
+- 删掉原「真库实测 id=null ⇒ 只断言同序等长」那段注释（缺陷已修，注释已失效）。
+- 保留原「同序等长」断言，**追加**：`realPrimaryKeys(approval.requestIds())` 逐个要求
+  ① 非 `null` ② 能被 `Long.parseLong` 解析（字面量 `"null"` 直接 `AssertionError`）
+  ③ `> 0`；再与库内该轮审批单 `onlyRow(threadId).getId()` **逐位相等**。
+- `realPrimaryKeys` 对 `Long.parseLong` 的 `NumberFormatException` 显式转成
+  `AssertionError`，避免回填缺失时以「数字格式异常」面目出现而被误读成解析 bug。
+
+### 红→绿验证（证明断言真的有效，不是「改完直接绿」）
+
+临时把 `@Options` 摘掉（改成注释），同一条 IT 立即红：
+
+```
+[ERROR] Tests run: 5, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 12.51 s <<< FAILURE!
+  -- in com.company.rag.agent.approve.AgentApprovalResumeRealSaverIT
+java.lang.AssertionError: §7-2：requestId 必须是落库后的真实自增主键，实际=null
+  失败用例：suspensionLandsCheckpointInTenantSchemaAndResumeRunsFromIt
+exit code: 1
+```
+
+恢复注解后转绿（下一条）。
+
+### 回归证据（scoped，未跑全量套件、未跑 C 组）
+
+```
+cwd: D:/tmp/CompanyRag
+
+#1  JAVA_HOME="D:/programFile/java/jdk-17" mvn -o \
+      -Dmaven.repo.local=D:/programFile/ai-repository \
+      -pl company-rag-agent -Dtest=ToolApprovalServiceTest test
+exit code: 0
+surefire: Tests run: 36, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.897 s
+
+#2  JAVA_HOME="D:/programFile/java/jdk-17" mvn -o \
+      -Dmaven.repo.local=D:/programFile/ai-repository \
+      -pl company-rag-agent -Pintegration-test \
+      -Dtest=AgentApprovalResumeRealSaverIT test
+exit code: 0
+surefire: Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 13.10 s
+  XML 内 <failure|<error> 计数 = 0；5 个 testcase 逐条核对含
+  resumeMustNotDuplicateSuspendedMessages（D-1，未被改红）/
+  resumeMustNotReinjectRequestInputs（D-1）/ resumeReusesFirstGraphExecutionId（§7-30）/
+  suspensionLandsCheckpointInTenantSchemaAndResumeRunsFromIt（本轮收紧的那条）/
+  twoRoundsOnSameSessionGetIndependentCheckpointsAndConsistentThreadId
+
+#3  JAVA_HOME="D:/programFile/java/jdk-17" mvn -o \
+      -Dmaven.repo.local=D:/programFile/ai-repository \
+      -pl company-rag-agent -Dtest=AgentApprovalResumeEndToEndTest test
+exit code: 0
+surefire: Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.441 s
+
+#4  额外（只为拿风险点 1 的真库证据，非交接清单要求）：
+    JAVA_HOME="D:/programFile/java/jdk-17" mvn -o \
+      -Dmaven.repo.local=D:/programFile/ai-repository \
+      -pl company-rag-agent -Pintegration-test \
+      -Dtest=ToolApprovalConcurrencyIT test
+exit code: 0
+surefire: Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 6.313 s
+  （含 8 路并发打同一 tool_call_id 的幂等命中路径，零 ExecutorException）
+```
+
+IT 首跑日志里那条 `PostgresSaver -- error executing command /
+ERROR: permission denied for schema tenant_appr_saver_it` 是 `createTables(false)` 下
+应用身份建表被拒后**被 saver 自己吞掉**的既有噪声，与本轮改动无关，不影响用例结果。
+
+### 三级结论
+
+**🔴 严重**：本轮无新增、无遗留待修。D-1 已在 `45f1f65` 修复，本轮未触碰，
+其两条 IT 断言仍绿。
+
+**🟡 警告（已消除）**：D-2 审批单自增 id 不回填。首轮挂起（`rows > 0`，无回查兜底）
+`requestIds` 恒为 `"null"`，前端 `APPROVAL_REQUIRED` 目前只读 `ev.frames`、决策走 `/decide`
+的 `(threadId, toolCallId)`，故此前不阻塞功能；但它是**对外契约字段名不副实**——
+一旦有人拿 `requestIds` 做展示、跳转或二次决策接口，就会拿到 `"null"`。现已回填真实主键，
+并由 IT 与库内 id 逐位钉死。
+
+**🟡 警告（残留，未处理，与本轮无关）**：`company-rag-workflow` 的
+`WorkflowInstanceService.resumeState(...)`（约 154-160 行）仍是「预置 checkpoint 到基座」
+的同源隐患（该图键用 `ReplaceStrategy` 故当前不表现翻倍）。本轮按纪律未改，仅点名。
+
+**🟢 建议**：
+1. `requestIds` 的正确性现在依赖 `@Options` 与 `keyProperty="id"` 的字面一致，
+   实体若改名 `id` 列会静默退化为 `null` —— 已用 IT 断言把退化变成红，无需额外防护。
+2. 跨 MyBatis 小版本升级时，若 `Jdbc3KeyGenerator` 对「生成键 0 行」的处置从静默改为告警/抛错，
+   `ToolApprovalConcurrencyIT` 的幂等并发用例会第一时间炸；该类应保留在集成门禁内。
+
+### 剩余缺口
+
+- **C 组仍未做**：§7-13 skillsHook 运行期生效、§7-14 前端 `SUSPENDED` 不误报中断、
+  §7-18 `sessionId` 特殊字符端到端。
+- `WorkflowInstanceService.resumeState(...)` 同源隐患（见上）。
+
+---
+
+## §13 计划文档 v15：C 组缺口收口 + workflow 同源隐患处置
+
+> 承接 v13/v14 交接锚点。本轮做三件事：① C 组三项（§7-13 / §7-14 / §7-18）逐项补齐并**逐项标注
+> 「自动化」还是「人工走查」**；② 处置 v13/v14 点名的 workflow `resumeState` 同源隐患；
+> ③ 订正前文写错的 workflow 行号。
+>
+> **纪律不变：§7 不得表述为「三十三类全部通过」。** C 组本轮虽已收口，但 §7-2/6/28/29/30/32
+> 的真机端到端与 §7-13/14/18 的**浏览器人工走查**仍是灰度放开前的唯一遗留待办。
+
+### C 组逐项结论（自动化 / 人工走查）
+
+| 项 | 本轮处置 | 口径 | 载体与证据 |
+|----|----------|------|------------|
+| §7-13 skillsHook 运行期生效 | 新增运行期测试，断言模型侧**实际收到**的东西 | **自动化**（口径限定见下） | `SkillsHookRuntimeTest` 2 例，`Tests run: 2, Failures: 0, Errors: 0, Skipped: 0` |
+| §7-14 前端 `SUSPENDED` 不误报中断 | 人工逐行走查 `index.html`，发现并修掉 1 处真实误报路径 | **人工走查**（仓库无 JS 测试设施） | `index.html:1114-1119` 改动，走查清单见下 |
+| §7-18 `sessionId` 特殊字符端到端 | 下载目录层清洗 + 控制器链路特殊字符测试 | **自动化** | `DownloadServiceSessionIdPathTest` 19 例、`ChatControllerSpecialSessionIdChainTest` 11 例，均 0 失败 0 错误 |
+
+#### §7-13 自动化口径限定（不得夸大）
+
+`SkillsHookRuntimeTest` 走的是真链路：真 `FileSystemSkillRegistry`（扫真 `agent_skills` 目录，
+实测加载 8 个技能）+ 真 `SkillsAgentHook` + 真 `ReactAgent` 图，模型换成录制型 `RecordingChatModel`，
+断言的是**模型那一侧实际收到的 Prompt**，不是装配关系。两条用例覆盖：
+
+1. 第 1 轮请求的 system prompt 同时含技能名 `get-weather`、其 frontmatter 描述关键词「天气」，
+   且业务 prompt `你是企业知识库助手。` 未被整体替换；工具列表同时含 `read_skill` 与业务工具 `echo`。
+2. 历史里出现 `read_skill` 调用后，该技能绑定的工具在**下一轮**模型请求里动态出现。
+   运行日志实证：`SkillsInterceptor: added 1 tool(s) for skill 'get-weather' to dynamicToolCallbacks`。
+
+**必须写清的限定**：本类自建 `ReactAgent`（`.systemPrompt("你是企业知识库助手。")` +
+`.hooks(List.of(skillsHook))`），**不是** `AgentFactory` 装配出来的那个 Agent。生产侧
+`AgentFactory:165` 同样是 `hooks.add(skillsHook)`、`:173` 同样是 `.systemPrompt(SYSTEM_PROMPT)`，
+与本测试构造同构（技能清单由 `SkillsInterceptor` 在拦截器里追加，不依赖 prompt 常量内容），
+因此装配层无额外风险；但**「生产 Agent 端到端」没有自动化证据**，仍属灰度前人工走查范围。
+
+#### §7-14 人工走查清单与结论
+
+仓库无前端 JS 测试设施（无 vitest/jest/karma，`company-rag-web` 只有 Java 测试），
+引入 JS 测试框架超出本轮范围，故本项按**人工走查**登记。逐条核对结果：
+
+| 检查点 | 位置 | 结论 |
+|--------|------|------|
+（下表行号按**本轮改动后**的实际行号登记；`index.html` 因 catch 分支插入 2 行，1114 之后整体后移 2 行）
+
+| 检查点 | 位置 | 结论 |
+|--------|------|------|
+| `SUSPENDED` 事件被识别、记录 `threadId` | `index.html:1006-1008` | ✅ |
+| 流消费返回值区分 `sawDone` / `sawSuspended` | `:1095-1096, 1101-1102, 1124-1126` | ✅ 残留尾帧也补判 |
+| 挂起轮不触发「回答中断」误报 | `:1324` 条件为 `sawDone === false && !msg.error`，但被 `:1316` 的 `sawSuspended === true` 优先分支拦走 | ✅ |
+| 挂起轮不补「没有找到相关答案」空占位 | `:1330` 条件含 `!msg.suspendedThreadId && !msg.resumeHint` | ✅ |
+| 挂起后启动决策轮询并自动续跑 | `:1319-1320` → `startDecisionPolling` | ✅ |
+| 续跑后再次挂起继续轮询（不报中断） | `:1233-1237` | ✅ 先判 `sawDone===false && sawSuspended===false` 才报中断 |
+| 轮询超时 / 续跑次数上限 | `:1172-1173` 常量（10 min、`MAX_RESUME_ATTEMPTS=3`）、`:1198` 超时判定 | ✅ |
+| 多会话并发挂起不互相顶掉轮询 | `:1175-1183` 按 `threadId` 存 `Map` | ✅ |
+| 页面卸载停轮询 | `:1720-1722` `onUnmounted` → `stopDecisionPolling()` | ✅ |
+
+**走查发现并已修的真实缺陷（🟡）**：`consumeSseStream` 的 `catch` 分支原来是
+`if (!sawDone) throw e;`。挂起轮服务端发完 `SUSPENDED` 就立即 `complete` 释放线程，
+chunked 流非正常终止时 `read()` 会 reject —— 此时 `sawDone` 恒为 `false`，异常被重新抛出，
+直接落到 `send()` 的 `catch`（`:1333-1335`）显示「网络错误，请检查后端服务是否启动」。
+即**挂起轮一旦命中该断连时序，就正是 §7-14 要防的「误报中断」**，且后面的决策轮询根本不会启动。
+
+已改为 `if (!sawDone && !sawSuspended) throw e;`（`index.html:1114-1119`）。
+该改动只影响「catch 里是否重新抛出」，`sawDone` 单独为真的原行为完全不变，未放宽任何判定。
+
+> 该项**仍为人工走查**：修完之后没有自动化回归，改动本身也需真机验证一次。
+
+#### §7-18 端到端结论
+
+链路事实（先核实再改）：
+
+- `ChatController:325` 生成的 `threadId = "ag:" + verifiedTenantId + ":" + UUID`，
+  **`sessionId` 不内嵌进 threadId**，故 checkpoint / 审批单侧不受 `sessionId` 字符集影响。
+- `ChatRequest.sessionId` 只有 `@NotBlank` + `@Size(max=128)`，**无字符白名单** —— 风险全部集中在
+  以 `sessionId` 拼路径的地方。
+
+已修（`DownloadService:129-130, 335`）：目录片段过去直接 `session-{sessionId}` 拼接，现先清洗
+
+```java
+String sanitized = sessionId.replaceAll("[^\\p{L}\\p{N}._\\-]", "_");
+```
+
+再拼 `session-` 前缀；清洗后为空则视为无会话目录。**风险点（数据库/文件系统/安全）**：
+
+- 路径穿越：`..` / `..%2f` 解码后的 `../` 中 `/` 被替换为 `_`，无法跳出下载根目录；
+- Windows 非法字符（`\ : * ? " < > |`）、控制字符（NUL/换行/制表）、尾随空格全部被中和，
+  避免「写盘成功但找回失败」；
+- 仅影响**目录片段**，不改变落库的原始 `sessionId`，历史数据无需迁移；
+- 残留：`\p{L}` 允许任意 Unicode 字母，中文/emoji 会话名会原样进入目录名。文件系统与
+  容器卷若编码不一致可能出现同名不同字节序列（NFC/NFD）问题，属可接受的体验问题，不影响安全边界。
+
+自动化覆盖：`DownloadServiceSessionIdPathTest` 19 例（引号、反斜杠、换行、制表、SQL 元字符、
+emoji、中文、首尾空格、NUL、`../` 穿越等）；`ChatControllerSpecialSessionIdChainTest` 11 例覆盖
+控制器链路对特殊 `sessionId` 的透传与 `threadId` 生成独立性。
+**注**：`ChatControllerThreadIdChainTest` 保持原样未动，本轮另建独立类，避免与手工编辑冲突。
+
+### workflow `resumeState` 同源隐患：已处置（保留修改 + 补测试）
+
+v13/v14 点名的隐患**行号订正**：`WorkflowInstanceService.resumeState(...)` 原在约 154-160 行，
+本轮改动后位于 **157-176 行**，append 守卫在 **162-166 行**，checkpoint 读取上移到 `resume` 内的
+**120-121 行**。
+
+处置内容：
+
+- `resumeState(...)` 改为**纯函数**：签名收 `Optional<Checkpoint>`（checkpoint 由 `resume` 里
+  `registry.getSaver(graphId).get(rc)` 取好后传入），便于脱离 saver 单测。
+- 基座 data 只收**非 `AppendStrategy`** 的 checkpoint 键，与 agent 侧 `ResumeInputs` 同源约束；
+  `updates` 仍最后并入以覆盖审批决策。
+- 未登记策略的键兜底 `ReplaceStrategy`，图已声明的策略不被兜底覆盖。
+- 文档注释补上「append 键必须留在基座外」的成因说明。
+
+**为什么现在就修**（当前 JSON 图键全为 `ReplaceStrategy`，线上并不表现）：框架
+`initializeFromResume` 拿到调用方 state 后还会 `input(checkpoint.getState())` 再合并一次，
+`AppendStrategy` 不去重 —— 谁把某个键改成 append，resume 当场翻倍，且翻倍结果写回 checkpoint、
+多轮续跑持续累积。这是 D-1 的完全同源成因，不该等出事再补。
+
+测试载体 `WorkflowResumeStateTest` 4 例：append 键不进基座但策略保留、无 append 键时全量保留、
+兜底 `ReplaceStrategy` 且图策略优先、checkpoint 缺失不抛异常仍带 updates。
+
+红→绿验证（证明断言有效）：把守卫退化成 `data.putAll(cp.getState())` 后同一条用例立即红 ——
+`Tests run: 4, Failures: 1`（`appendKeyFromCheckpointIsNotPreSeededIntoBaseData` 断言基座不含
+`messages` 失败），恢复守卫后转绿。
+（另有一次变异写成 `if (true)` 实际未落盘，那一轮 4/4 绿**不作为证据**。）
+
+### D-2（审批单 id 不回填）当前状态
+
+**已修改、尚未提交**：
+
+- `ToolApprovalRequestMapper.insertIgnoreConflict` 加 `@Options(useGeneratedKeys = true, keyProperty = "id")`；
+- `AgentApprovalResumeRealSaverIT` 收紧为「真实自增主键逐位等于库内 id」断言。
+
+v14 已登记其红→绿证据（摘掉 `@Options` 立即红）。本轮未再触碰，仅在本文档登记状态。
+
+### 回归证据（scoped，未跑全量套件）
+
+```
+cwd: D:/tmp/CompanyRag
+
+#1  JAVA_HOME="D:/programFile/java/jdk-17" mvn -o \
+      -Dmaven.repo.local=D:/programFile/ai-repository \
+      -pl company-rag-agent -Dtest=SkillsHookRuntimeTest test
+exit code: 0
+surefire: Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.268 s
+  日志实证：SkillsInterceptor: added 1 tool(s) for skill 'get-weather' to dynamicToolCallbacks
+
+#2  JAVA_HOME="D:/programFile/java/jdk-17" mvn -o \
+      -Dmaven.repo.local=D:/programFile/ai-repository \
+      -pl company-rag-workflow \
+      "-Dtest=WorkflowResumeStateTest,WorkflowApprovalServiceTest,WorkflowApprovalDecisionTest,WorkflowApprovalServiceResumeEventTest,WorkflowGraphRegistryTest" test
+exit code: 0
+surefire（逐条）:
+  WorkflowResumeStateTest                 Tests run: 4,  Failures: 0, Errors: 0, Skipped: 0
+  WorkflowApprovalServiceTest             Tests run: 11, Failures: 0, Errors: 0, Skipped: 0
+  WorkflowApprovalDecisionTest            Tests run: 9,  Failures: 0, Errors: 0, Skipped: 0
+  WorkflowApprovalServiceResumeEventTest  Tests run: 8,  Failures: 0, Errors: 0, Skipped: 0
+  WorkflowGraphRegistryTest               Tests run: 2,  Failures: 0, Errors: 0, Skipped: 0
+
+#3  §7-18 两类（本轮之前已跑，结论沿用，未再改动其生产代码）
+  DownloadServiceSessionIdPathTest        Tests run: 19, Failures: 0, Errors: 0, Skipped: 0
+  ChatControllerSpecialSessionIdChainTest Tests run: 11, Failures: 0, Errors: 0, Skipped: 0
+```
+
+**未跑**：全量套件、`-Pintegration-test` 门禁（本轮不涉及 saver 行为改动，D-1/D-2 相关 IT 在 v14
+已全绿）。`index.html` 无自动化验证手段。
+
+### 三级结论（v15）
+
+**🔴 严重**：无新增。D-1 已在 `45f1f65` 修复且本轮未触碰 `ResumeInputs.java`。
+
+**🟡 警告（本轮已修）**：
+1. workflow `resumeState` 预置 append 键的同源隐患 —— 已修 + 4 例测试钉死，红→绿证据齐全。
+2. 前端挂起轮在「`SUSPENDED` 后连接非正常终止」时序下报「网络错误」—— 人工走查发现，已改为
+   `sawDone`/`sawSuspended` 双条件；**但无自动化回归，需真机验证一次**。
+
+**🟢 建议**：
+1. §7-14 若要长期防退化，需要引入最小 JS 测试设施（如 vitest + 把 `consumeSseStream` 抽成可测函数）。
+   这属于新增依赖与前端结构调整，**须先与用户确认**，不在本轮范围。
+2. `AgentFactory` 装配后的生产 Agent 尚无 §7-13 端到端证据，可在灰度前的真机走查里一并覆盖
+   （提问一句触发技能，看日志有无 `added N tool(s) for skill`）。
+
+### 剩余缺口（v15 之后）
+
+- **C 组已收口但性质不同**：§7-13、§7-18 为自动化；§7-14 为人工走查，且本轮修复本身待真机验证。
+- 灰度放开前仍需一次真机端到端人工走查（含 §7-2/6/28/29/30/32 与 §7-13/14/18）。
+- 本轮全部改动**均未提交**：`ToolApprovalRequestMapper`、`DownloadService`、
+  `AgentApprovalResumeRealSaverIT`、`index.html`、`WorkflowInstanceService`，
+  以及新增 `SkillsHookRuntimeTest`、`DownloadServiceSessionIdPathTest`、
+  `ChatControllerSpecialSessionIdChainTest`、`WorkflowResumeStateTest`。
