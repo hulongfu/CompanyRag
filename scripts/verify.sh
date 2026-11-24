@@ -22,6 +22,17 @@ FULL=0
 [ "${1:-}" = "--full" ] && FULL=1
 
 MVN_ARGS=(-o -q)
+
+# 本地 Maven 仓库不在默认路径（~/.m2/repository）的机器上，离线模式连 parent POM
+# 都解析不到，门禁会以一屏 "Non-resolvable parent POM" 失败——看起来像代码问题，
+# 实则环境缺配置，等于门禁失效。用 MAVEN_REPO_LOCAL 指定即可，未指定则完全沿用
+# Maven 自身 settings.xml 的解析结果（不传该参数，默认行为不变）。
+# 注：更彻底的做法是在 ~/.m2/settings.xml 里配 <localRepository>，一次配置后
+# 手工 mvn、IDE、本脚本、run-it.sh 全部生效，无需每个入口单独传参。
+if [ -n "${MAVEN_REPO_LOCAL:-}" ]; then
+    MVN_ARGS+=("-Dmaven.repo.local=$MAVEN_REPO_LOCAL")
+fi
+
 fail=0
 
 step() {
