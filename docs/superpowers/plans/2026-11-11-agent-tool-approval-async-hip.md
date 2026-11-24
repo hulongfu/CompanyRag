@@ -607,3 +607,168 @@ D-2 改完加跑：-pl company-rag-agent -Dtest=ToolApprovalServiceTest
 scoped 实跑。给出 cwd、完整命令、exit code、surefire 的 Tests run 行。
 完成后把结果追加到计划文档 v13 节，并按 严重/警告/建议 三级说明改动与残留风险。
 ````
+
+---
+
+## D-1 修复完成（v13）
+
+> 本轮按 D 组交接锚点执行，**只修 D-1，D-2 未动**（留待另开一轮）。
+> 首次允许改生产代码。**§7 仍不得表述为「三十三类全部通过」：C 组（§7-13/14/18）至今未做。**
+
+### 提交
+
+| commit | 内容 |
+|---|---|
+| `4fe939c` | B 组真 saver IT + 本文档 v12 节（D-1/D-2 根因登记） |
+| `45f1f65` | **D-1 修复** + P18 与 resume 分支用例收紧 |
+
+### 根因确认（与 v12 判定一致，反编译 `spring-ai-alibaba-graph-core-1.1.2.2` 核对到字节码）
+
+框架在 resume 分支 `GraphRunnerContext.initializeFromResume` 内自行
+`saver.get(config)` 并执行 `overallState = initialState.input(checkpoint.getState())`
+（字节码偏移 132-153）。`rebuild` 原先把 `checkpoint.getState()` 全量塞进 state 基座，
+`messages` 走 `AppendStrategy`（`allowDuplicate=true`，`evaluateRemoval` + `Stream.concat`，
+无去重），同批历史被追加第二遍，且翻倍结果由 `addCheckpoint` 写回库，多次续跑持续累积。
+与 saver 实现无关（`MemorySaver` 与真 PG saver 表现一致）。
+
+### 实现与 v12「修法方向」的偏差（重要，勿按 v12 原文重做）
+
+v12 写的方向是「基座只放本轮 `resumeUpdates`」。**该方向不完整，照做会把 §7-29/§7-30 打红**：
+框架的 `input()` 只合并 `keyStrategies` 登记过的键，而 `OverAllState.DEFAULT_INPUT_KEY`
+与 `_graph_execution_id_` 均不在 `graph.getKeyStrategyMap()` 里，纯空基座下这两个键在
+resume 后直接丢失（v12 的「坑 1」已预警 execution id，`DEFAULT_INPUT_KEY` 是同一机制的第二处）。
+
+落地口径改为**按策略类型筛选**：基座复制 checkpoint 中**非 `AppendStrategy`** 的键 + 本轮 updates，
+`AppendStrategy` 的键交由框架合并一次。既消除翻倍，又保住框架不会带过来的键。
+`rebuild` 仍原样复制 `graph.getKeyStrategyMap()`（坑 2：改成 `ReplaceStrategy` 会让 HITL 的
+`RemoveByHash` 标记无法被消费，`ReactAgent` 抛 `ClassCastException`）。
+
+坑 3（resume 是否误走 `initializeFromStart`）已用断言排除：`StreamingAgentExecutorStreamTest`
+精确断言 resume 分支只调 `streamFromInitialNode`、绝不调 `graph.stream(inputs, config)`。
+
+### 断言收紧（未放宽任何断言）
+
+| 用例 | 收紧内容 |
+|---|---|
+| `AgentApprovalResumeProbeTest#p18`（§7-28） | ① 基座 `messages` **必须为空**；② 跑完写回库的条数与挂起时**相等**且末条同一条 |
+| `StreamingAgentExecutorStreamTest#executeStream_resumeBranch_*` | ② 改为断言基座 `messages` 为空；新增 ④ 库内历史仍与 checkpoint 逐条相等 |
+
+### 红→绿验证（证明断言真的有效，不是「改完直接绿」）
+
+临时把 `rebuild` 的筛选条件还原成全量复制，`p18` 立即红：
+
+```
+org.opentest4j.AssertionFailedError: §7-28：append 键不得进基座，checkpoint 历史由框架合并；
+基座有 messages 即被追加两遍，实际=[UserMessage{content='帮我发布 3 号服务'...},
+AssistantMessage [...textContent=我要调用发布工具...]] ==> expected: <true> but was: <false>
+at AgentApprovalResumeProbeTest.p18_resumePathFeedsCheckpointMessagesWithoutDoubling(:404)
+```
+
+恢复后转绿。
+
+### 回归证据（scoped，HEAD=`45f1f65`，逐条对齐 v12 的 6 项清单）
+
+```
+cwd: D:/tmp/CompanyRag
+
+#1~#3  JAVA_HOME="D:/programFile/java/jdk-17" mvn -o \
+         -Dmaven.repo.local=D:/programFile/ai-repository \
+         -pl company-rag-agent -Pintegration-test \
+         -Dtest=AgentApprovalResumeRealSaverIT test
+exit code: 0
+surefire: Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 10.92 s
+          XML 内 <failure|<error> 计数 = 0；5 个 testcase 逐条核对含
+          resumeMustNotDuplicateSuspendedMessages(#1) /
+          resumeMustNotReinjectRequestInputs(#2) / resumeReusesFirstGraphExecutionId(#3)
+
+#4~#6  JAVA_HOME="D:/programFile/java/jdk-17" mvn -o \
+         -Dmaven.repo.local=D:/programFile/ai-repository \
+         -pl company-rag-agent \
+         -Dtest='AgentApprovalResumeProbeTest,AgentApprovalResumeEndToEndTest,\
+                 StreamingAgentExecutorStreamTest,AgentApprovalResumeServiceTest' test
+exit code: 0
+Tests run: 60, Failures: 0, Errors: 0, Skipped: 0 — BUILD SUCCESS
+  AgentApprovalResumeEndToEndTest      4  (§7-2/6 编排链，MemorySaver 侧)
+  AgentApprovalResumeProbeTest         6  (含 P18 §7-28)
+  AgentApprovalResumeServiceTest      30
+  StreamingAgentExecutorStreamTest    20  (含 resume 分支精确分叉)
+```
+
+未跑全量套件、未跑 C 组。**注意 `-Pintegration-test` 不可漏**：IT 打了
+`@Tag("integration-test")`，漏掉 profile 会被静默跳过且仍报 `BUILD SUCCESS`。
+
+### 三级结论
+
+**🔴 严重（已消除）**：resume 后 checkpoint 内 `messages` 整体翻倍。影响面 —— 每次续跑历史
+翻倍并写回库、多轮累积、token 成本随续跑次数线性放大、模型重复读同一段上下文；
+且属**静默错误**，「不丢失」类断言全过，只有等值断言能抓。现 §7-28/§7-29 在真 PG saver 下绿。
+
+**🟡 警告（残留，未处理）**：D-2 审批单自增 id 不回填，挂起帧 `requestIds` 落 `"null"`。
+前端不消费该字段，非阻塞。`AgentApprovalResumeRealSaverIT` 内那条「`requestIds` 与 `frames`
+同序等长」的断言仍是放宽态，修 D-2 时收紧。
+
+**🟡 警告（残留，未处理）**：`company-rag-workflow` 的 `WorkflowInstanceService.resumeState(...)`
+（约 154-160 行）是同款「预置 checkpoint 到基座」模式，该图键用 `ReplaceStrategy` 故当前不表现
+翻倍，属**同源隐患**——一旦有人把某键策略改成 append 即复现本缺陷。本轮按纪律未改，仅点名。
+
+**🟢 建议**：`ResumeInputs.rebuild` 的正确性依赖「框架会再合并一遍 checkpoint」这一框架内部
+行为，跨小版本升级时须重跑 `AgentApprovalResumeRealSaverIT` 与 P18；已在方法 javadoc 写明
+约束①②③及各自的违反后果。
+
+### 剩余缺口
+
+- **D-2 修复**（下轮）：见本节末「D-2 交接锚点」。
+- **C 组仍未做**：§7-13 skillsHook 运行期生效、§7-14 前端 `SUSPENDED` 不误报中断、
+  §7-18 `sessionId` 特殊字符端到端。
+
+### D-2 交接锚点（新会话提示词，可直接粘贴）
+
+````text
+任务：修复审批续跑的缺陷 D-2（🟡 警告级）。本轮允许改生产代码。
+D-1（resume 后 checkpoint messages 翻倍）已修复，commit 45f1f65，不要重复处理，也不要动
+company-rag-agent/src/main/java/com/company/rag/agent/checkpoint/ResumeInputs.java。
+
+## 先读，别重做调查
+docs/superpowers/plans/2026-11-11-agent-tool-approval-async-hip.md
+的 v12 节「缺陷 D-2」小节（根因已定位）+ v13 节（D-1 已修的范围与纪律）。
+
+## D-2 内容
+ToolApprovalRequestMapper.insertIgnoreConflict 是纯 @Insert，无
+@Options(useGeneratedKeys=true, keyProperty="id")，真库实测日志为「待审批单创建(GRAPH) id=null」，
+导致挂起帧 requestIds 序列化成字符串 "null"。
+前端不消费该字段（index.html 的 APPROVAL_REQUIRED 只读 ev.frames，决策走 /decide 的
+(threadId, toolCallId)），故属警告级非阻塞。
+
+## 必须评估并说明的风险点（这是本任务的主要工作量，不要只补注解就交差）
+1. ON CONFLICT DO NOTHING 命中时 PG 不返回生成键，MyBatis 拿不到 key 是告警还是抛异常？
+2. 幂等命中（insert 返回 0 行）时，调用方 ToolApprovalService 是否已按
+   「回查 selectByToolCallId」拿真实 id？若已回查，补 @Options 是否还有必要？
+   结论若是「不必改生产代码」也要明确写出并给证据，不许含糊带过。
+涉及数据库/权限的改动必须说明风险点。
+
+## 改动后
+把 company-rag-agent/src/test/java/com/company/rag/agent/approve/
+AgentApprovalResumeRealSaverIT.java 里「requestIds 与 frames 同序等长」的放宽断言
+收紧为「requestIds 是真实主键（正整数、非 null）」，
+并删掉那段说明真库实测 id=null 结论的注释。
+不得为了让测试变绿而放宽任何其他断言。
+
+## 回归范围（scoped，禁止跑全量套件）
+1. -pl company-rag-agent -Dtest=ToolApprovalServiceTest
+2. -pl company-rag-agent -Pintegration-test -Dtest=AgentApprovalResumeRealSaverIT
+   （5 例必须全绿，D-1 的 resumeMustNotDuplicateSuspendedMessages 不得被改红）
+3. -pl company-rag-agent -Dtest=AgentApprovalResumeEndToEndTest
+
+## 环境高频坑
+- mvn 必须带 -Dmaven.repo.local=D:/programFile/ai-repository，JAVA_HOME=D:/programFile/java/jdk-17
+- IT 打了 @Tag("integration-test")，不加 -Pintegration-test 会被静默跳过且仍报 BUILD SUCCESS
+- 判过没过读 company-rag-agent/target/surefire-reports/*.txt 的 Tests run 行，别只看 stdout
+- Docker 28.5.1 + postgres:16-alpine 已验证可用，IT 单跑约 10~12 s；
+  IT 自起 PG 容器，不依赖已在跑的 redis-1 / pgvector-1
+- 禁止用 shell 重定向/tee/sed -i 建改工作区文件，必须用 write_to_file / replace_in_file
+
+## 验证口径
+scoped 实跑，给出 cwd、完整命令、exit code、surefire 的 Tests run 行。
+结果追加到本文档 v14 节，按 严重/警告/建议 三级说明改动与残留风险。
+§7 仍不得表述为「三十三类全部通过」（C 组未做）。
+````
