@@ -183,6 +183,10 @@ class AgentApprovalResumeServiceTest {
         // 快照必须进 metadata：saver 的 getConnection() 靠它恢复租户上下文
         assertEquals(TENANT_ID, stream(config.getValue()).getTenantId());
         assertEquals("tenant_acme", stream(config.getValue()).getSchema());
+        // 同一份反馈必须另挂自有恢复键：hook 会 getMetadataAndRemove 摘掉 HUMAN_FEEDBACK，
+        // 工具侧兜底门只能靠这个不被删除的键区分「合法续跑」与「挂起未生效」（真机走查 D-3）
+        assertSame(feedback,
+                config.getValue().metadata(AgentApprovalResumeService.RESUME_FEEDBACK_METADATA_KEY).orElseThrow());
     }
 
     private static TenantContextSnapshot stream(RunnableConfig config) {

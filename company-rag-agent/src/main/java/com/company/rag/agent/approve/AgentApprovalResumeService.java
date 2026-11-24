@@ -53,6 +53,17 @@ public class AgentApprovalResumeService {
     /** 与首次链路共用同一个熔断器实例名，保证 resume 与首次请求共享失败率统计。 */
     private static final String CIRCUIT_BREAKER_NAME = "rag-agent";
 
+    /**
+     * 续跑反馈的自有 metadata 键。
+     *
+     * <p>不能复用框架的 {@code HUMAN_FEEDBACK}：{@code HumanInTheLoopHook.beforeModel} 用
+     * {@code getMetadataAndRemove} 消费该键（字节码 :45），等工具节点真正执行时 metadata 里
+     * 已经没有了，工具侧兜底门无法据此区分「合法续跑」与「挂起未生效」（真机走查 D-3）。
+     * 因此 resume 时把同一份 {@code InterruptionMetadata} 副本再挂到这个不会被框架删除的键上，
+     * 供 {@code AggregatedToolCallbackProvider} 放行已批准的续跑工具。
+     */
+    public static final String RESUME_FEEDBACK_METADATA_KEY = "agentResumeFeedback";
+
     private final CircuitBreakerRegistry circuitBreakerRegistry;
     private final StreamingAgentExecutor streamingAgentExecutor;
     private final ToolApprovalRequestMapper mapper;
@@ -194,9 +205,13 @@ public class AgentApprovalResumeService {
         }
         // HITL 场景只能用 addHumanFeedback：withResume()/resume() 写入的是字符串 "placeholder"，
         // hook 的 instanceof InterruptionMetadata 校验必然失败
+        InterruptionMetadata built = feedback.build();
         return RunnableConfig.builder()
                 .threadId(threadId)
-                .addHumanFeedback(feedback.build())
+                .addHumanFeedback(built)
+                // 同一份反馈再挂到自有键：hook 用 getMetadataAndRemove 消费掉 HUMAN_FEEDBACK 后，
+                // 工具侧兜底门仍能据此放行「已批准的续跑执行」（见 RESUME_FEEDBACK_METADATA_KEY 注释）
+                .addMetadata(RESUME_FEEDBACK_METADATA_KEY, built)
                 .addMetadata(TenantContextSnapshot.METADATA_KEY, snapshot)
                 .build();
     }

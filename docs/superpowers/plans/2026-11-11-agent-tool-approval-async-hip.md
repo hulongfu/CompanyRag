@@ -1140,3 +1140,158 @@ surefire（逐条）:
   `AgentApprovalResumeRealSaverIT`、`index.html`、`WorkflowInstanceService`，
   以及新增 `SkillsHookRuntimeTest`、`DownloadServiceSessionIdPathTest`、
   `ChatControllerSpecialSessionIdChainTest`、`WorkflowResumeStateTest`。
+
+## §14 计划文档 v16：灰度前真机端到端走查（发现并修复 D-3）
+
+> 本轮**只做** v15 交接的唯一遗留待办：灰度放开前的真机端到端人工走查，覆盖
+> ① §7-2/6/28/29/30/32 的 HTTP 完整链路（挂起 → 决策 → 续跑执行）；② §7-13 生产
+> `AgentFactory` 装配后的技能端到端；③ §7-14 前端 `SUSPENDED` 不误报中断。
+> **未重跑既有自动化套件**（按纪律走「最窄真实校验」），仅对 D-3 修复做 scoped 红→绿。
+
+### 走查载体
+
+| 载体 | 说明 |
+|------|------|
+| `scripts/walkthrough-run-app.sh` | 以 `.env` 注入环境、`SERVER_PORT=8080` 启动 bootstrap fat jar |
+| `scripts/walkthrough-resume-flow.sh` | curl 一条龙：登录 → `/api/chat/stream` → `/pending`（按 `threadId` 过滤）→ `/decide` → `/decision` → `/api/chat/agent/resume` |
+| Chrome（Playwright 驱动） | 真实前端 `index.html`：登录 → 发问 → 观察挂起态 / 轮询 / 续跑渲染 |
+
+### D-3（🔴 严重，真机走查发现并已修）：审批通过后 resume 仍被 fail-closed 拦截
+
+**真机现象**：`/decide` 返回 `resumeReady:true`，`/resume` 却输出
+`TOOL_END execute` → 模型答「执行被审批门拦截了，我重试一次」→ 新审批单 + 再次 `SUSPENDED`；
+日志成对出现：
+
+```
+[APPROVAL-RESUME] 续跑建流成功 | threadId=ag:1:...
+[APPROVAL] 工具 execute 命中审批但未被 HITL 挂起，按 fail-closed 拦截（未执行）
+[APPROVAL-RESUME] 续跑未正常结束，整批置 FAILED 以便重试 | rows=2
+```
+
+既有自动化**全绿却藏着这个缺陷**的结构性原因：IT 用例自建 ToolCallback，
+不经过 `AggregatedToolCallbackProvider` 的兜底审批门。
+
+**根因（字节码核实，非猜测）**：续跑轮框架确实带着批准反馈去执行已批准的 tool_call，
+但 `HumanInTheLoopHook.beforeModel` 用 `HasMetadata.getMetadataAndRemove("HUMAN_FEEDBACK", ...)`
+（`HumanInTheLoopHook` 字节码 `:45`）读取该键 —— **读取即删除**。等 `AgentToolNode` 用
+`RunnableConfig.metadata()` 组装 `ToolCallRequest.context` 时，`HUMAN_FEEDBACK` 已不在，
+兜底审批门拿不到放行依据，只能按「工具名在 HITL 注册集合内」fail-closed。
+
+> 首轮修复方向（直接读 `ToolContext` 里的 `HUMAN_FEEDBACK`）已试并**证伪**：真机复现依旧拦截。
+> 教训：跨节点存活的放行凭据必须自建键，不能复用框架的一次性消费键。
+
+**修复（最小改动，两处）**：
+1. `AgentApprovalResumeService` 新增 `public static final String RESUME_FEEDBACK_METADATA_KEY = "agentResumeFeedback"`，
+   `buildConfig` 在原有 `.addHumanFeedback(feedback.build())` 之外，把**同一份** `InterruptionMetadata`
+   副本再 `.addMetadata(RESUME_FEEDBACK_METADATA_KEY, ...)`（常量放 agent 侧，rag 依赖 agent 方向合法）。
+2. `AggregatedToolCallbackProvider.hasHitlApproval(...)` 改读该自有键，不再读 `RunnableConfig.HUMAN_FEEDBACK_METADATA_KEY`。
+
+**红→绿证据（scoped，未放宽任何既有断言）**：
+
+| 步骤 | 命令（`-pl <模块> -am test -Dtest=<类>`） | 结果 |
+|------|------|------|
+| 红 | `AggregatedToolCallbackProviderTenantScopedTest` | `Tests run: 8, Failures: 1`（仅 `hitlApprovedFeedbackInToolContextLetsApprovedResumeExecute`，`:212`）/ `BUILD FAILURE` |
+| 绿 | 同上 | `Tests run: 8, Failures: 0, Errors: 0, Skipped: 0` / `BUILD SUCCESS` |
+| 回归 | `AgentApprovalResumeServiceTest`（含新补的自有键断言） | `Tests run: 30, Failures: 0, Errors: 0, Skipped: 0` / `BUILD SUCCESS` |
+
+**真机复验（修复后）**：
+
+```
+15:36:04.869 [APPROVAL-RESUME] 续跑建流成功
+15:36:04.958 [APPROVAL] 工具 execute 携带 HITL 批准反馈续跑，放行执行
+15:36:53.400 [APPROVAL-RESUME] 续跑成功回填 EXECUTED | rows=3
+```
+
+最终成功链路（同一 `threadId=ag:1:c1e9a459-...`，3 张审批单全部批准）：
+`TOOL_END execute` → `ANSWER_DELTA`「**555 × 666 = 369,630**」→ `DONE`；
+`GET /decision` 终态 `total:3, pending:0, approved:3, executed:3, resumeState:"DONE"`。
+`fail-closed 拦截` 字样在修复后的日志中**不再出现**。
+
+### 走查过程中排除的两个「假缺陷」
+
+1. `400 {"msg":"Unrecognized Type: org.springframework.core.ResolvableType$EmptyType@..."}`
+   —— 不是应用回归，是 curl 缺 `Accept: text/event-stream`，内容协商异常被
+   `GlobalExceptionHandler` 转成误导性 400（后台 agent 其实正常跑完并落了单）。已在脚本补头。
+2. 复验一度仍显示拦截 —— 根因是 **fat jar 没被真正重写**：`maven-jar-plugin` 判定
+   `Nothing to compile / stale` 跳过写包，`spring-boot:repackage` 只是把旧 jar 再包一层
+   （`BOOT-INF/lib/company-rag-rag-*.jar` 时间戳仍是旧的）。必须 `clean package` 才生效。
+   **复验前先 `jar tvf | grep company-rag-rag` 核对内层时间戳**，否则会把「没跑到新代码」误读成「修复无效」。
+
+### §7-2 / 6 / 28 / 29 / 30 / 32：HTTP 完整链路 —— ✅ 真机通过
+
+单脚本串起全部环节，逐环节实测：`stream` 发 `APPROVAL_REQUIRED`（含 `requestIds` /
+`frames[].toolCallId` / `redactedArguments` / `threadId`）+ `SUSPENDED`；`/decide` 整批
+`resumeReady:true`；`/decision` 反映 `approved` 递增；`/resume` 复用同一 SSE 通道续跑，
+最终 `DONE` 且 `executed` 全量回填（证据见上节）。
+
+配套事实（走查中确认，需长期记取）：
+- `/api/tool-approval/pending` 是**租户级列表**接口，返回本租户全部 PENDING（含历史遗留单）。
+  调用方必须按 `threadId` 过滤后再构造 `decisions`，否则整批 `/decide` 会被历史单拖成
+  `400 决策项无效：toolCallId=... 无对应待审批单`。
+- 审批单 120s 超时会被自动拒绝（`status=DENIED`、`result=审批超时(120s)，已自动拒绝`），
+  走查脚本的人工停顿必须短于该阈值。
+
+### §7-13 生产 `AgentFactory` 装配后的技能端到端 —— ✅ 有真机证据（口径同 v15，不夸大）
+
+真机（生产装配链路，非测试自建 Agent）：`read_skill` 被真实暴露并执行
+（`TOOL_START/TOOL_END read_skill durationMs=150/236/283`，返回 calculator 的 SKILL.md 内容），
+模型据 SKILL.md 发起 `execute` 并进入审批门。
+**仍不得宣称「完全满足」**：目标日志 `SkillsInterceptor: added N tool(s) for skill ...` 在生产不出现，
+因为 `AgentFactory` 创建 `SkillsAgentHook` 时未配置 `groupedTools`。
+
+### §7-14 前端 `SUSPENDED` 不误报中断 —— ✅ 真机通过（v15 待验证项已闭合）
+
+Chrome 真实页面（`admin` 登录 → 发问 → 挂起）实测：
+
+| 检查点 | 实测证据 |
+|--------|----------|
+| 挂起轮不报「网络错误，请检查后端服务是否启动」 | 挂起后 `document.body.innerText` 不含「网络错误」（v15 修的正是这条路径） |
+| 挂起轮不补「回答中断」/「没有找到相关答案」 | 页面只显示「execute 等待审批」+「等待审批中…」 |
+| `startDecisionPolling` 确实启动 | `performance` 资源计时里 `/api/tool-approval/decision?threadId=...` 已累计 **10 次**（3s 周期） |
+| 续跑后再次挂起 → 继续轮询、不报中断 | 第二轮批准后工具卡追加为「execute 已完成 / execute 等待审批」，无中断类文案 |
+| 续跑次数上限生效 | 第 3 次后前端显示设计内文案「续跑多次失败（已尝试 3 次），请联系管理员」 |
+| 多会话并发不互相顶掉轮询 | `decisionTimers` 按 `threadId` 存 `Map`（代码走查 + 本轮单会话实测） |
+
+**口径限定（不得夸大）**：本轮「审批动作」是在浏览器页面内用**同源 `fetch` 调
+`/pending` + `/decide`**（与审批中心页完全相同的接口与请求头）完成的，
+**没有逐项点击审批中心 UI 的按钮**。「前端自动续跑 / 不误报中断 / 轮询」这几条被真实验证，
+审批中心页自身的表格渲染与按钮交互仍属未走查项。
+
+### 三级结论（v16）
+
+**🔴 严重**：D-3 已修复（自有 metadata 键），单测红→绿 + 真机成功链路双证。本轮无其它新增严重缺陷。
+
+**🟡 警告（登记为遗留，本轮未改）**：
+1. `hasHitlApproval` 只按「工具名 + `APPROVED`」匹配，**未校验 `toolCallId`**。
+   `ToolCallRequest.getToolCallId()` 存在，但 `ToolContext` 内是否携带当前 `toolCallId` **尚未证实**，
+   故理论上存在「同一 thread 内同名工具的重放」绕过空间。需先核实 `ToolContext` 内容再决定是否加校验。
+2. **续跑次数上限会把「正常的多轮工具审批」判成失败**。后端在续跑轮再次挂起时同样
+   `置 FAILED 以便重试`（设计如此，便于重试），`resumeAttempts` 随之递增；前端
+   `resumeAttempts >= MAX_RESUME_ATTEMPTS(3)` 即永久停止轮询。本轮浏览器走查就实际撞上：
+   模型连续 4 次合法 `execute`（每次一个新审批单）→ 第 3 次后续跑不再自动发起。
+   风险：一个需要多步工具调用的任务，只要审批轮次 > 3 就会卡死在人工页，且提示语
+   「请联系管理员」掩盖了真实原因。属**语义设计**问题，需产品口径确认后再改（提高上限 /
+   区分「再次挂起」与「真失败」）。
+3. 技能脚本相对路径与工作目录不一致，诱发模型反复换路径重试并消耗审批轮次：
+   `ExecuteTool.resolveWorkingDirectory` 会把 python 命令的 cwd 落到技能目录，模型首发的
+   `python agent_skills/calculator/scripts/calculator.py` 因此变成重复路径而失败。
+   不是审批链路缺陷，但会放大第 2 条风险。
+
+**🟢 建议**：
+1. §7-14 仍无 JS 自动化回归（仓库无 vitest/jest），引入测试设施需先与用户确认。
+2. 真机走查脚本可考虑在 `/pending` 之后自动清理历史遗留 PENDING，避免每次人工过滤。
+3. 命令行 Maven 与 IDEA 的本地仓库不是同一个：`~/.m2/repository` 缺 jar，真实仓库是
+   `D:/programFile/ai-repository`（见 `.idea/workspace.xml` 的 `localRepository`）。
+   命令行跑测试须带 `-Dmaven.repo.local=D:/programFile/ai-repository`，否则会退化成联网全量下载。
+   修复缩进后两个 scoped 用例已复跑确认：`AggregatedToolCallbackProviderTenantScopedTest` 8/8、
+   `AgentApprovalResumeServiceTest` 30/30，均 `BUILD SUCCESS`。
+
+### 剩余缺口（v16 之后）
+
+- §7 全部 33 类的 C 组（§7-13 / §7-14 / §7-18）均已具备真机或自动化证据；
+  **§7 仍不得表述为「全部通过」**，§7-13 的口径限定（生产未配 `groupedTools`）继续保留。
+- **审批中心页 UI 的表格渲染与按钮点击交互未逐项走查**（决策是通过页面同源 `fetch` 完成，
+  接口与请求头与审批中心完全一致）。
+- 上述 🟡 1/2/3 为灰度放开前需要决策的遗留项，**本轮未改代码**。
+- 本轮改动未提交：`AgentApprovalResumeService`、`AggregatedToolCallbackProvider` 及其两个测试类，
+  新增 `scripts/walkthrough-run-app.sh`、`scripts/walkthrough-resume-flow.sh`。

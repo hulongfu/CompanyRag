@@ -1,5 +1,8 @@
 package com.company.rag.rag.config;
 
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata.ToolFeedback.FeedbackResult;
+import com.company.rag.agent.approve.AgentApprovalResumeService;
 import com.company.rag.agent.approve.AgentApprovalToolRegistry;
 import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalService;
@@ -163,14 +166,14 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
             private String doCall(String input, ToolContext toolContext) {
                 TenantContextSnapshot snapshot = tenantSnapshotOf(toolContext);
                 if (snapshot == null) {
-                    return invokeTool(input);
+                    return invokeTool(input, toolContext);
                 }
                 // 工具可能与调用线程同线程执行，直接 clear() 会把调用线程后续的
                 // DB 访问打成无租户状态，因此进入前捕获原值、退出时精确还原
                 TenantContextSnapshot previous = TenantContextSnapshot.captureNow();
                 snapshot.apply();
                 try {
-                    return invokeTool(input);
+                    return invokeTool(input, toolContext);
                 } finally {
                     previous.clear();
                     previous.apply();
@@ -185,7 +188,29 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
                 return value instanceof TenantContextSnapshot tenantSnapshot ? tenantSnapshot : null;
             }
 
-            private String invokeTool(String input) {
+            /**
+             * 续跑轮放行依据：resume 时把 HITL 反馈同时挂到自有键
+             * {@link AgentApprovalResumeService#RESUME_FEEDBACK_METADATA_KEY}，该键会原样进入
+             * ToolContext。仅当其中存在「本工具名 + APPROVED」的反馈时才放行；反馈缺失或未批准
+             * 一律视为不放行（fail-closed）。
+             *
+             * <p>不能用框架的 {@code HUMAN_FEEDBACK}：{@code HumanInTheLoopHook.beforeModel} 用
+             * {@code getMetadataAndRemove} 读取即删除，工具执行时该键已被摘除（真机走查 D-3）。
+             */
+            private boolean hasHitlApproval(ToolContext toolContext, String toolName) {
+                if (toolContext == null || toolContext.getContext() == null) {
+                    return false;
+                }
+                Object value = toolContext.getContext().get(AgentApprovalResumeService.RESUME_FEEDBACK_METADATA_KEY);
+                if (!(value instanceof InterruptionMetadata feedback)) {
+                    return false;
+                }
+                return feedback.toolFeedbacks().stream()
+                        .anyMatch(f -> toolName.equals(f.getName())
+                                && FeedbackResult.APPROVED == f.getResult());
+            }
+
+            private String invokeTool(String input, ToolContext toolContext) {
                 try {
                     // Spring AI 传递的是 JSON 字符串参数，需要解析为 Map
                     log.debug("调用工具：{}, input={}", name, input);
@@ -207,23 +232,31 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
                     // 在工具节点执行前挂起整个 graph，工具根本不会被调用到这里。
                     if (toolApprovalService.needsApproval(name, agentTool)) {
                         if (approvalToolRegistry.approvalToolNames().contains(name)) {
-                            // 已在 HITL approvalOn 注册集合内却仍走到工具执行：说明挂起未生效
-                            // （hook 未装配 / 动态注册时序差异）。此处必须 fail-closed —— 不执行工具、
+                            // 已在 HITL approvalOn 注册集合内却仍走到工具执行：可能是挂起未生效
+                            // （hook 未装配 / 动态注册时序差异），也可能是续跑轮框架带着批准反馈
+                            // 真正执行已批准的 tool_call。框架会把 RunnableConfig.metadata 原样
+                            // 复制进 ToolContext，因此以自有恢复键里的 APPROVED 反馈为准：
+                            // 有则放行（合法续跑），无则 fail-closed——不执行工具、
                             // 也不阻塞等待（图内没有等待线程，await 只会白占线程），直接返回拦截文案。
-                            log.error("[APPROVAL] 工具 {} 命中审批但未被 HITL 挂起，按 fail-closed 拦截（未执行）", name);
-                            return "工具调用被审批门拦截，未执行。原因：审批挂起未生效，请重试或联系管理员";
+                            if (hasHitlApproval(toolContext, name)) {
+                                log.info("[APPROVAL] 工具 {} 携带 HITL 批准反馈续跑，放行执行", name);
+                            } else {
+                                log.error("[APPROVAL] 工具 {} 命中审批但未被 HITL 挂起，按 fail-closed 拦截（未执行）", name);
+                                return "工具调用被审批门拦截，未执行。原因：审批挂起未生效，请重试或联系管理员";
+                            }
+                        } else {
+                            // 兜底通道：不在注册集合内的工具（注册时序差异）退回同步等待，宁可阻塞也不放行
+                            ToolApprovalRequest req = toolApprovalService.createRequest(name, params);
+                            ToolApprovalService.ApprovalVerdict verdict =
+                                    toolApprovalService.await(req.getId(), name);
+                            if (!verdict.shouldProceed()) {
+                                String denyMsg = verdict.getDenyMessage() != null
+                                        ? verdict.getDenyMessage() : "审批未通过";
+                                log.info("[APPROVAL] 工具 {} 被拦截（未通过审批）：{}", name, denyMsg);
+                                return "工具调用被审批门拦截，未执行。原因：" + denyMsg;
+                            }
+                            log.info("[APPROVAL] 工具 {} 审批通过，继续执行", name);
                         }
-                        // 兜底通道：不在注册集合内的工具（注册时序差异）退回同步等待，宁可阻塞也不放行
-                        ToolApprovalRequest req = toolApprovalService.createRequest(name, params);
-                        ToolApprovalService.ApprovalVerdict verdict =
-                                toolApprovalService.await(req.getId(), name);
-                        if (!verdict.shouldProceed()) {
-                            String denyMsg = verdict.getDenyMessage() != null
-                                    ? verdict.getDenyMessage() : "审批未通过";
-                            log.info("[APPROVAL] 工具 {} 被拦截（未通过审批）：{}", name, denyMsg);
-                            return "工具调用被审批门拦截，未执行。原因：" + denyMsg;
-                        }
-                        log.info("[APPROVAL] 工具 {} 审批通过，继续执行", name);
                     }
 
                     // 审计：只记「工具真实执行」。审批拦截路径不在此留痕——那一趟由审批单自身

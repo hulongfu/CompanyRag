@@ -9,6 +9,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.company.rag.agent.approve.AgentApprovalResumeService;
 import com.company.rag.agent.approve.AgentApprovalToolRegistry;
 import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalService;
@@ -18,6 +19,9 @@ import com.company.rag.agent.tool.TenantToolSource;
 import com.company.rag.common.model.AuditLogContext;
 import com.company.rag.common.model.AuditLogContexts;
 import com.company.rag.common.service.AuditLogService;
+import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata.ToolFeedback.FeedbackResult;
 import com.company.rag.mcp.client.McpClientRegistry;
 import com.company.rag.tenant.context.TenantContext;
 import java.util.Arrays;
@@ -28,6 +32,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.ToolCallback;
 
 /**
@@ -190,6 +195,58 @@ class AggregatedToolCallbackProviderTenantScopedTest {
         verify(auditLogService, never()).recordAsync(any());
         verify(approvalService, never()).createRequest(anyString(), any());
         verify(approvalService, never()).await(any(), anyString());
+    }
+
+    @Test
+    void hitlApprovedFeedbackInToolContextLetsApprovedResumeExecute() {
+        // 续跑轮：框架带着 HUMAN_FEEDBACK 批准反馈真正执行已批准的 tool_call。
+        // ToolContext 由 RunnableConfig.metadata 复制而来，兜底门必须认这份反馈，
+        // 否则合法续跑会被 fail-closed 拦掉，模型拿拦截文案后重复发起同一调用、二次挂起（真机走查 D-3）。
+        when(approvalService.needsApproval(anyString(), any())).thenReturn(true);
+        when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of("wf_alpha"));
+        when(tenantToolA.execute(any())).thenReturn("workflow-done");
+
+        String result = provider.toCallback(tenantToolA).call("{}",
+                hitlFeedbackToolContext("wf_alpha", FeedbackResult.APPROVED));
+
+        assertThat(result).isEqualTo("workflow-done");
+        verify(tenantToolA).execute(any());
+        // 放行依据是反馈本身，不得退化为同步等待或重复落单
+        verify(approvalService, never()).await(any(), anyString());
+        verify(approvalService, never()).createRequest(anyString(), any());
+    }
+
+    @Test
+    void hitlFeedbackWithoutApprovalStillFailsClosed() {
+        // 带着「拒绝」反馈走到工具执行同样必须拦截（正常情况下框架不会为被拒调用执行工具，
+        // 此断言防的是反馈缺失/未批准状态被误当成放行依据）
+        when(approvalService.needsApproval(anyString(), any())).thenReturn(true);
+        when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of("wf_alpha"));
+
+        String result = provider.toCallback(tenantToolA).call("{}",
+                hitlFeedbackToolContext("wf_alpha", FeedbackResult.REJECTED));
+
+        assertThat(result).contains("拦截");
+        verify(tenantToolA, never()).execute(any());
+        verify(auditLogService, never()).recordAsync(any());
+    }
+
+    /**
+     * 构造续跑轮的 ToolContext：与框架 AgentToolNode 同源——RunnableConfig.metadata 原样进 ToolContext。
+     * 注意必须用自有恢复键而不是 HUMAN_FEEDBACK：HumanInTheLoopHook 用 getMetadataAndRemove
+     * 消费并删除 HUMAN_FEEDBACK（字节码 :45），工具执行时该键已不存在（真机走查 D-3 根因）。
+     */
+    private static ToolContext hitlFeedbackToolContext(String toolName, FeedbackResult result) {
+        InterruptionMetadata feedback = InterruptionMetadata.builder()
+                .addToolFeedback(InterruptionMetadata.ToolFeedback.builder()
+                        .id("call-1")
+                        .name(toolName)
+                        .arguments("{}")
+                        .result(result)
+                        .build())
+                .build();
+        return new ToolContext(Map.of(
+                AgentApprovalResumeService.RESUME_FEEDBACK_METADATA_KEY, feedback));
     }
 
     @Test
