@@ -1114,7 +1114,9 @@ createApp({
             } catch (e) {
                 // 服务端发完 DONE 即关闭连接时，chunked 流可能非正常终止、read() 直接 reject。
                 // 已收到 DONE 说明答案完整，这种断连属于正常收尾，不能报网络错误。
-                if (!sawDone) throw e;
+                // SUSPENDED 同理：挂起轮服务端也是立即 complete 释放线程，之后照样没有 DONE，
+                // 若此处只看 DONE，挂起轮会以「网络错误」面目出现，§7-14 的「不误报中断」就不成立。
+                if (!sawDone && !sawSuspended) throw e;
                 console.warn('SSE 连接在 DONE 后异常关闭，已按正常结束处理', e);
             }
             // 收尾：连接已断但仍有残留帧（末帧缺空行），补处理一次，避免丢掉 DONE 之后的内容
