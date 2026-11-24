@@ -57,6 +57,7 @@ public class ToolApprovalConverger {
     private final TenantMapper tenantMapper;
     private final JdbcTemplate jdbcTemplate;
     private final RedissonClient redissonClient;
+    private final ToolApprovalMetrics metrics;
 
     private ScheduledExecutorService scheduler;
 
@@ -64,12 +65,14 @@ public class ToolApprovalConverger {
                                  ApprovalProperties props,
                                  TenantMapper tenantMapper,
                                  JdbcTemplate jdbcTemplate,
-                                 RedissonClient redissonClient) {
+                                 RedissonClient redissonClient,
+                                 ToolApprovalMetrics metrics) {
         this.mapper = mapper;
         this.props = props;
         this.tenantMapper = tenantMapper;
         this.jdbcTemplate = jdbcTemplate;
         this.redissonClient = redissonClient;
+        this.metrics = metrics;
     }
 
     @PostConstruct
@@ -94,6 +97,7 @@ public class ToolApprovalConverger {
      */
     void converge() {
         List<String> schemaNames;
+        long pendingBacklog = 0L;
         try {
             schemaNames = jdbcTemplate.queryForList(
                     "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'tenant_%'",
@@ -113,10 +117,30 @@ public class ToolApprovalConverger {
                     continue;
                 }
                 convergeWithLock(schema, tenant.getId());
+                // 积压统计独立于收敛锁：只读计数，无需互斥，也不该因为别的实例持锁就漏统计该租户
+                pendingBacklog += countPending(schema, tenant.getId());
             } catch (Exception e) {
                 log.warn("[APPROVAL] schema {} 收敛异常（跳过，不影响下次）：{}", schema, e.getMessage());
                 TenantContext.clear(); // 确保上下文清理
             }
+        }
+        metrics.setPendingBacklog(pendingBacklog);
+    }
+
+    /**
+     * 统计单个租户当前待决策（PENDING）审批单数，用于积压 Gauge。
+     *
+     * <p>放在收敛之后统计，读到的是「本轮收敛完还剩多少没人决策」，告警语义才是真积压。
+     */
+    private long countPending(String schema, Long tenantId) {
+        TenantContext.setSchema(schema);
+        TenantContext.setTenantId(tenantId);
+        try {
+            Long count = mapper.selectCount(new LambdaQueryWrapper<ToolApprovalRequest>()
+                    .eq(ToolApprovalRequest::getStatus, ToolApprovalStatus.PENDING));
+            return count == null ? 0L : count;
+        } finally {
+            TenantContext.clear();
         }
     }
 
@@ -157,15 +181,19 @@ public class ToolApprovalConverger {
                     new LambdaQueryWrapper<ToolApprovalRequest>()
                             .eq(ToolApprovalRequest::getStatus, ToolApprovalStatus.PENDING)
                             .lt(ToolApprovalRequest::getRequestedAt, threshold));
+            LocalDateTime now = LocalDateTime.now();
             int converged = 0;
             for (ToolApprovalRequest row : expired) {
                 // 条件更新：影响 0 行 = 该单在本轮扫描后被人工决策，绝不能覆盖其终态
                 String mode = row.getApprovalMode() == null
                         ? ToolApprovalService.MODE_SYNC : row.getApprovalMode();
                 int rows = mapper.convergeTimeout(row.getId(), tenantId,
-                        timeoutMessage(props.getTimeoutSeconds()), LocalDateTime.now(), mode);
+                        timeoutMessage(props.getTimeoutSeconds()), now, mode);
                 if (rows > 0) {
                     converged++;
+                    metrics.recordDecision(mode, ToolApprovalMetrics.DECISION_TIMEOUT);
+                    // 超时同样终结了等待：等待时长以超时时刻为准，供超时率与等待时长一起看
+                    metrics.recordWait(mode, row.getRequestedAt(), now);
                     log.info("[APPROVAL] 超时转 DENIED id={}, tool={}, mode={}, tenantId={}",
                             row.getId(), row.getToolName(), mode, tenantId);
                 }

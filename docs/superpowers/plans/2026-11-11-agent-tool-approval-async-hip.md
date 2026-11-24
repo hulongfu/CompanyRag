@@ -1295,3 +1295,136 @@ Chrome 真实页面（`admin` 登录 → 发问 → 挂起）实测：
 - 上述 🟡 1/2/3 为灰度放开前需要决策的遗留项，**本轮未改代码**。
 - 本轮改动未提交：`AgentApprovalResumeService`、`AggregatedToolCallbackProvider` 及其两个测试类，
   新增 `scripts/walkthrough-run-app.sh`、`scripts/walkthrough-resume-flow.sh`。
+
+## §15 计划文档 v17：T1 审批域补 Micrometer 指标 + Prometheus 告警规则
+
+任务来源：v16「剩余缺口」列出的灰度前遗留项，用户指定按 T1~T11 顺序一次一个推进，本节为 **T1**。
+
+### 为什么要做这一项
+
+铁律 R10 要求核心操作可观测，但 `approve` 包此前 grep 不到任何 `MeterRegistry/Counter/Timer`
+（`RagMetricsRecorder` 与 `StreamingAgentExecutor` 的指标都不覆盖工具审批 GRAPH 通道）。
+灰度放开 `approval.enabled=true` 后，审批积压、超时率、续跑连续失败三类故障**只能靠翻日志发现**，
+等于没有告警面。
+
+### 指标清单（`ToolApprovalMetrics`，新增）
+
+Micrometer 点分名 → Prometheus 端点下划线名：
+
+| Micrometer 名 | 类型 | 标签 | Prometheus 名 |
+| --- | --- | --- | --- |
+| `agent.approval.requests.created` | Counter | `mode=SYNC\|GRAPH` | `agent_approval_requests_created_total` |
+| `agent.approval.decisions` | Counter | `mode`, `decision=approved\|rejected\|timeout` | `agent_approval_decisions_total` |
+| `agent.approval.resume.outcome` | Counter | `outcome=success\|failed` | `agent_approval_resume_outcome_total` |
+| `agent.approval.resume.attempts` | DistributionSummary | 无 | `agent_approval_resume_attempts_{count,sum,max}` |
+| `agent.approval.wait.duration` | Timer（秒） | `mode`（含 `unknown` 兜底） | `agent_approval_wait_duration_seconds_*` |
+| `agent.approval.pending` | Gauge | 无 | `agent_approval_pending` |
+
+命名与埋点风格对齐仓内既有 `RagMetricsRecorder`（构造期注册 + 点分名），未自造体系。
+
+**全部序列构造期预注册**：Micrometer 的 Counter 首次 `counter(...)` 才注册，若按需注册，
+无审批流量的实例根本不暴露 `agent_approval_*`，规则里的 `rate()/increase()` 拿到空向量、
+告警永不触发。审批域标签全是有限枚举，预注册代价固定可控。
+
+**标签基数与租户隔离（R5/R9 同源约束）**：只允许 `mode` / `decision` / `outcome` 三个有限枚举。
+**严禁**把 `tenantId`、`userId`、`threadId`、`toolCallId`、工具名做标签 —— 既会造成无界基数，
+也会把租户标识外泄到可被抓取的 `/actuator/prometheus` 输出。
+
+### 埋点位置
+
+- `ToolApprovalService.createRequest` / `createGraphRequest`：落单成功后计数。
+  **幂等命中（`insertIgnoreConflict` 返回 0 行）不计**，否则重复挂起帧会虚增创建量。
+- `approve` / `deny` / `decideGraphBatch`：**仅在条件更新影响行数 > 0 时**记 `approved|rejected` 并打等待时长。
+  重复决策被 `WHERE status='PENDING'` 挡掉时不计，否则通过率与超时率同时失真。
+- `deny` 内部拆出 `decision` 参数：人工拒绝记 `rejected`，`await` 超时路径记 `timeout`。
+  超时占比是审批积压的核心信号，与人工拒绝混在一起就再也算不出来。
+- `ToolApprovalConverger.convergeTenant`：`convergeTimeout` 影响行数 > 0 时记 `timeout` + 等待时长；
+  扫到但已被人工决策（0 行）不计。
+- `ToolApprovalConverger.converge`：每轮收敛后按租户 `selectCount(status=PENDING)` 求和刷新 `agent_approval_pending`。
+  **统计放在收敛之后**，读到的是「本轮收敛完还剩多少没人决策」，告警语义才是真积压
+  （超时单会被立即转 DENIED，用超时累计量做积压会持续虚高）。
+- `AgentApprovalResumeService.claimBatch`：抢占成功后记 `recordResumeAttempt(抢占前 resume_attempts + 1)`。
+  抢占 SQL 只在 `resume_attempts < 上限` 时生效，故该值即「本轮是第几次尝试」；
+  **未抢到（返回 0 行）不记**，否则并发请求会虚增分布。
+- `AgentApprovalResumeService.withResumeWriteBack`：`DONE→success`、再次挂起/异常→`failed`；
+  **回填本身抛异常时也在 `catch` 内记 `failed`** —— DB 抖动若只在 `try` 末尾打点会让成功率虚高。
+
+### Prometheus 告警规则（`prometheus-rules.yml` 新增 `company-rag-tool-approval` 组）
+
+| Alert | 表达式要点 | 级别 |
+| --- | --- | --- |
+| `CompanyRagApprovalBacklogHigh` | `agent_approval_pending > 10`，`for: 5m` | warning |
+| `CompanyRagApprovalTimeoutRateHigh` | `increase(decisions{decision="timeout"}[10m]) / (increase(decisions[10m]) > 0) > 0.5` | warning |
+| `CompanyRagApprovalResumeFailing` | `increase(resume_outcome{outcome="failed"}[10m]) >= 3` | critical |
+| `CompanyRagApprovalResumeAttemptsHigh` | `rate(attempts_sum[15m]) / (rate(attempts_count[15m]) > 0) > 2` | warning |
+| `CompanyRagApprovalWaitTooLong` | `rate(wait_duration_seconds_sum[15m]) / (rate(count) > 0) > 60` | warning |
+
+分母写成 `(increase(...) > 0)` 是为了在完全没有决策时让整条表达式无序列而不是除零；
+阈值均为初始建议值，启用前需按线上基线复核（沿用文件头既有口径）。
+`AttemptsHigh` 阈值 2 直接对应 T4 的已知争议：平均尝试次数逼近上限 3，很可能是
+**合法多轮审批被计数器误伤**而非续跑真失败，规则描述里已写明两种排查方向。
+
+### 红→绿验证（真实命令与失败断言）
+
+三轮都先让断言失败、再恢复实现，证明断言真的在守行为：
+
+1. 注释 `ToolApprovalService` 的 `recordRequestCreated(MODE_SYNC)` →
+   `ToolApprovalServiceTest.createRequest_countsSyncCreation` 失败：
+   `expected: <1.0> but was: <0.0>`（45 用例 1 失败）。恢复后 45/45 绿。
+2. 注释 `AgentApprovalResumeService` catch 内的 `recordResumeOutcome(false)` →
+   `resume_whenWriteBackFails_stillRecordsOutcomeAsFailed` 失败：
+   `expected: <1.0> but was: <0.0>`（35 用例 1 失败）。恢复后 35/35 绿。
+3. 同时注释 `recordDecision(..., DECISION_TIMEOUT)` 与 `setPendingBacklog(...)` →
+   `ToolApprovalConvergerTest` 3 个用例失败（如 `converge_whenTenantFails_backlogStillRefreshedForRemainingTenants`
+   `expected: <5.0> but was: <0.0>`）。恢复后 15/15 绿。
+
+命令（scoped，未跑全量套件）：
+
+```
+JAVA_HOME=D:/programFile/java/jdk-17 mvn -Dmaven.repo.local=D:/programFile/ai-repository \
+  -pl company-rag-agent test -Dtest=ToolApprovalServiceTest -Dsurefire.failIfNoSpecifiedTests=false
+```
+
+### 回归证据（scoped）
+
+新增/改动指标断言后，`company-rag-agent` **模块全量单测**（含既有审批域全部用例，非全仓）：
+
+```
+Tests run: 341, Failures: 0, Errors: 0, Skipped: 0
+BUILD SUCCESS
+```
+
+关键测试类逐类（读 `target/surefire-reports/*.txt`）：`ToolApprovalServiceTest` 45/45、
+`AgentApprovalResumeServiceTest` 35/35、`ToolApprovalConvergerTest` 15/15、
+`AgentApprovalResumeEndToEndTest` 4/4、`AgentApprovalResumeProbeTest` 6/6、
+`AgentApprovalToolRegistryTest` 4/4、`ToolApprovalConcurrencyIT` 6/6。
+
+`prometheus-rules.yml` 用 PyYAML 解析通过，4 个 group / 11 条规则结构正常。
+**未做 `promtool check rules`**（本机无 `promtool`，未起容器拉镜像），PromQL 表达式的
+语法与语义有效性**尚未真机验证**，属下列缺口之一。
+
+`company-rag-web` `test-compile` 通过（确认三个构造器签名变更没有漏改的调用点）。
+
+### 三级结论（v17）
+
+- 🟢 **建议** 级别完成：审批域 6 个指标 + 5 条告警规则落地，红→绿证据齐全，回归全绿。
+- 🟡 **告警规则未经 `promtool` 校验**：PromQL 只做了人工复核与 YAML 结构校验。
+  灰度放开前应在有 Prometheus 的环境跑一次 `promtool check rules` 并用
+  `curl :8080/actuator/prometheus | grep agent_approval` 核对实际 MetricFamily 名
+  （Micrometer 对 Timer/Summary 的后缀行为依赖版本，文件头既有口径同样要求这一步）。
+- 🟡 **`agent_approval_pending` 的刷新依赖收敛器在跑**：`approval.enabled=false` 时
+  `ToolApprovalConverger.start()` 直接 return，Gauge 恒为 0。这是预期行为（关开关时本就不该有审批告警），
+  但灰度时若发现积压恒 0 而实际有单，先确认开关与收敛器是否启动，不要误判为「没有积压」。
+- 🟡 **多实例下 `agent_approval_pending` 是各实例独立上报**：每个实例统计的是它自己那轮扫到的全租户 PENDING 总和，
+  理论上同一批单会被多台实例重复暴露。规则里用裸 Gauge 未加 `sum()`/`max()`，
+  多实例部署启用前需决定聚合方式（建议 `max(agent_approval_pending)`，避免随实例数放大）。
+
+### 剩余缺口（v17 之后）
+
+- 上述 🟡 三项均属灰度放开前的核对项，**不影响本轮单测结论**。
+- T2~T11 未动：真实兜底门续跑 IT、`hasHitlApproval` 的 `toolCallId` 校验、续跑次数上限语义、
+  `ExecuteTool` 技能脚本路径、审批中心 UI 走查、文档口径订正、灰度 runbook、IT 是否入门禁、
+  走查脚本改进、推送 origin。
+- 本轮改动未提交：新增 `ToolApprovalMetrics.java`；改动 `ToolApprovalService`、
+  `ToolApprovalConverger`、`AgentApprovalResumeService`、`prometheus-rules.yml`
+  及 7 个测试类（构造器适配 + 指标断言）。

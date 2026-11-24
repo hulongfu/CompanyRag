@@ -36,7 +36,9 @@ class AgentApprovalToolRegistryTest {
                 tool("database_query", true),    // 工具自声明
                 tool("knowledge_search", false))); // 不需要审批
         approvalService = new ToolApprovalService(
-                org.mockito.Mockito.mock(ToolApprovalRequestMapper.class), props = new ApprovalProperties());
+                org.mockito.Mockito.mock(ToolApprovalRequestMapper.class), props = new ApprovalProperties(),
+                new com.company.rag.agent.approve.ToolApprovalMetrics(
+                        new io.micrometer.core.instrument.simple.SimpleMeterRegistry()));
         props.setHighRiskTools("execute");
         registry = new AgentApprovalToolRegistry(agentToolRegistry, approvalService, props);
     }

@@ -4,6 +4,7 @@ import com.company.rag.agent.config.ApprovalProperties;
 import com.company.rag.agent.stream.ApprovalFrame;
 import com.company.rag.agent.tool.AgentTool;
 import com.company.rag.tenant.context.TenantContext;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -40,14 +41,31 @@ class ToolApprovalServiceTest {
 
     private ToolApprovalRequestMapper mapper;
     private ApprovalProperties props;
+    private SimpleMeterRegistry meterRegistry;
     private ToolApprovalService service;
+
+    /** 每个用例独立注册表：指标断言必须与相邻用例隔离，否则计数累加导致断言随机失败。 */
+    private ToolApprovalMetrics newMetrics() {
+        meterRegistry = new SimpleMeterRegistry();
+        return new ToolApprovalMetrics(meterRegistry);
+    }
+
+    private double counter(String name, String... tags) {
+        return meterRegistry.get(name).tags(tags).counter().count();
+    }
+
+    /** 全部决策计数之和（预注册序列初值为 0，可直接求和）。 */
+    private double decisionsTotal() {
+        return meterRegistry.find(ToolApprovalMetrics.DECISIONS).counters().stream()
+                .mapToDouble(io.micrometer.core.instrument.Counter::count).sum();
+    }
 
     @BeforeEach
     void setUp() {
         mapper = org.mockito.Mockito.mock(ToolApprovalRequestMapper.class);
         props = new ApprovalProperties();
         props.setPollIntervalMs(10); // 测试用短轮询间隔
-        service = new ToolApprovalService(mapper, props);
+        service = new ToolApprovalService(mapper, props, newMetrics());
         TenantContext.setTenantId(1001L);
         TenantContext.setUserId(42L);
         TenantContext.setSessionId("sess-1");
@@ -56,6 +74,143 @@ class ToolApprovalServiceTest {
     @AfterEach
     void tearDown() {
         TenantContext.clear();
+    }
+
+    // ---------- 审批域指标（铁律 R10：灰度前必须能观测积压/超时/续跑） ----------
+
+    @Test
+    void metrics_arePreRegisteredEvenWithoutTraffic() {
+        // 预注册是告警可用性的前提：Counter 首次 increment 才注册的话，
+        // 无审批流量的实例上 agent_approval_* 序列根本不存在，rate() 恒空、告警永不触发。
+        for (String mode : List.of(ToolApprovalService.MODE_SYNC, ToolApprovalService.MODE_GRAPH)) {
+            assertEquals(0.0, counter(ToolApprovalMetrics.REQUESTS_CREATED, "mode", mode));
+            for (String decision : List.of(ToolApprovalMetrics.DECISION_APPROVED,
+                    ToolApprovalMetrics.DECISION_REJECTED, ToolApprovalMetrics.DECISION_TIMEOUT)) {
+                assertEquals(0.0, counter(ToolApprovalMetrics.DECISIONS, "mode", mode, "decision", decision));
+            }
+        }
+        assertEquals(0.0, counter(ToolApprovalMetrics.RESUME_OUTCOME, "outcome",
+                ToolApprovalMetrics.OUTCOME_SUCCESS));
+        assertEquals(0.0, counter(ToolApprovalMetrics.RESUME_OUTCOME, "outcome",
+                ToolApprovalMetrics.OUTCOME_FAILED));
+        assertNotNull(meterRegistry.find(ToolApprovalMetrics.WAIT_DURATION).timer());
+        assertNotNull(meterRegistry.find(ToolApprovalMetrics.RESUME_ATTEMPTS).summary());
+        // 积压是 Gauge：不注册的话 agent_approval_pending 序列压根不存在，CompanyRagApprovalBacklogHigh 永不触发
+        assertEquals(0.0, meterRegistry.get(ToolApprovalMetrics.PENDING_BACKLOG).gauge().value());
+    }
+
+    @Test
+    void createRequest_countsSyncCreation() {
+        when(mapper.insert(any(ToolApprovalRequest.class))).thenAnswer(inv -> {
+            ((ToolApprovalRequest) inv.getArgument(0)).setId(21L);
+            return 1;
+        });
+
+        service.createRequest("execute", Map.of("command", "ls"));
+
+        assertEquals(1.0, counter(ToolApprovalMetrics.REQUESTS_CREATED,
+                "mode", ToolApprovalService.MODE_SYNC));
+    }
+
+    @Test
+    void createGraphRequest_countsGraphCreation() {
+        when(mapper.insertIgnoreConflict(any(ToolApprovalRequest.class))).thenAnswer(inv -> {
+            ((ToolApprovalRequest) inv.getArgument(0)).setId(22L);
+            return 1;
+        });
+
+        service.createGraphRequest("execute", Map.of("command", "ls"), "sess-1", "call-1", "ag:1001:t-1", "q");
+
+        assertEquals(1.0, counter(ToolApprovalMetrics.REQUESTS_CREATED,
+                "mode", ToolApprovalService.MODE_GRAPH));
+    }
+
+    @Test
+    void createGraphRequest_whenIdempotentHit_countsNothing() {
+        // 重复挂起帧/续跑重试会再次落同一 toolCallId，幂等命中不得虚增创建量
+        when(mapper.insertIgnoreConflict(any(ToolApprovalRequest.class))).thenReturn(0);
+        when(mapper.selectByToolCallId(1001L, "call-1")).thenReturn(pendingRow());
+
+        service.createGraphRequest("execute", Map.of(), "sess-1", "call-1", "ag:1001:t-1", "q");
+
+        assertEquals(0.0, counter(ToolApprovalMetrics.REQUESTS_CREATED,
+                "mode", ToolApprovalService.MODE_GRAPH));
+    }
+
+    @Test
+    void approve_graphMode_countsApprovedByChannelAndRecordsWait() {
+        ToolApprovalRequest row = pendingRow();
+        row.setApprovalMode(ToolApprovalService.MODE_GRAPH);
+        row.setRequestedAt(java.time.LocalDateTime.now().minusSeconds(30));
+        when(mapper.selectById(1L)).thenReturn(row);
+        when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(1);
+
+        assertTrue(service.approve(1L));
+
+        assertEquals(1.0, counter(ToolApprovalMetrics.DECISIONS,
+                "mode", ToolApprovalService.MODE_GRAPH,
+                "decision", ToolApprovalMetrics.DECISION_APPROVED));
+        assertEquals(1L, meterRegistry.get(ToolApprovalMetrics.WAIT_DURATION).timer().count());
+    }
+
+    @Test
+    void approve_whenAlreadyDecided_countsNothing() {
+        // 重复决策被条件更新挡掉（影响 0 行），不能计入决策数，否则审批通过率失真
+        when(mapper.selectById(1L)).thenReturn(pendingRow());
+        when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(0);
+
+        assertFalse(service.approve(1L));
+
+        assertEquals(0.0, decisionsTotal());
+    }
+
+    @Test
+    void deny_countsRejectedByChannel() {
+        ToolApprovalRequest row = pendingRow();
+        row.setApprovalMode(ToolApprovalService.MODE_SYNC);
+        row.setRequestedAt(java.time.LocalDateTime.now().minusSeconds(5));
+        when(mapper.selectById(1L)).thenReturn(row);
+        when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(1);
+
+        assertTrue(service.deny(1L, "业务原因"));
+
+        assertEquals(1.0, counter(ToolApprovalMetrics.DECISIONS,
+                "mode", ToolApprovalService.MODE_SYNC,
+                "decision", ToolApprovalMetrics.DECISION_REJECTED));
+    }
+
+    @Test
+    void await_whenTimeout_countsTimeoutDecision() {
+        props.setTimeoutSeconds(0); // 立即超时
+        when(mapper.selectById(1L)).thenReturn(pendingRow());
+        when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(1);
+
+        assertFalse(service.await(1L, "execute").shouldProceed());
+
+        assertEquals(1.0, counter(ToolApprovalMetrics.DECISIONS,
+                "mode", ToolApprovalService.MODE_SYNC,
+                "decision", ToolApprovalMetrics.DECISION_TIMEOUT));
+    }
+
+    @Test
+    void decideGraphBatch_countsEachDecisionByChannelAndRecordsWait() {
+        ToolApprovalRequest pending = pendingRow();
+        pending.setApprovalMode(ToolApprovalService.MODE_GRAPH);
+        pending.setRequestedAt(java.time.LocalDateTime.now().minusSeconds(10));
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of(pending));
+        when(mapper.update(any(ToolApprovalRequest.class), any())).thenReturn(1);
+
+        int updated = service.decideGraphBatch(1001L, "ag:1001:t-1", List.of(
+                new ToolApprovalService.GraphDecision(1L, true, null),
+                new ToolApprovalService.GraphDecision(2L, false, "高危命令")));
+
+        assertEquals(2, updated);
+        assertEquals(1.0, counter(ToolApprovalMetrics.DECISIONS,
+                "mode", ToolApprovalService.MODE_GRAPH,
+                "decision", ToolApprovalMetrics.DECISION_APPROVED));
+        assertEquals(1.0, counter(ToolApprovalMetrics.DECISIONS,
+                "mode", ToolApprovalService.MODE_GRAPH,
+                "decision", ToolApprovalMetrics.DECISION_REJECTED));
     }
 
     // ---------- needsApproval ----------

@@ -71,6 +71,7 @@ public class AgentApprovalResumeService {
     private final RagAgentService ragAgentService;
     private final TenantMapper tenantMapper;
     private final ToolCallRecorder recorder;
+    private final ToolApprovalMetrics metrics;
 
     /**
      * 续跑入口（唯一入口，不提供 {@code resume(String)} 重载）。
@@ -183,6 +184,9 @@ public class AgentApprovalResumeService {
         if (claimed == 0) {
             throw new IllegalStateException("该轮审批已在续跑中或已达重试上限，本次续跑被拒绝");
         }
+        // 抢占成功即代表本轮是第 N 次尝试：抢占 SQL 只在 resume_attempts < 上限时生效，
+        // 因此「第几次」= 抢占前的值 + 1，可直接作为重试次数分布的样本。
+        metrics.recordResumeAttempt(row.getResumeAttempts() == null ? 1 : row.getResumeAttempts() + 1);
     }
 
     /**
@@ -321,7 +325,11 @@ public class AgentApprovalResumeService {
                 log.warn("[APPROVAL-RESUME] 续跑未正常结束，整批置 FAILED 以便重试 | threadId={} tenantId={} rows={}",
                         threadId, tenantId, rows);
             }
+            metrics.recordResumeOutcome(success);
         } catch (Exception e) {
+            // 回填本身失败：该轮并未真正落到终态，按失败计数才能让「续跑连续失败」告警看到；
+            // 若只在 try 末尾打点，DB 抖动会让成功率虚高。
+            metrics.recordResumeOutcome(false);
             // 回填失败不能影响流；状态残留由 CheckpointReclaimJob 的僵尸回收兜底
             log.error("[APPROVAL-RESUME] 审批单回填失败，将由僵尸回收兜底 | threadId={} tenantId={} success={}",
                     threadId, tenantId, success, e);

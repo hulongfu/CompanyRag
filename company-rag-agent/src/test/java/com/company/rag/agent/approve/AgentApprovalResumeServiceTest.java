@@ -17,6 +17,7 @@ import com.company.rag.tenant.context.TenantContextSnapshot;
 import com.company.rag.tenant.mapper.TenantMapper;
 import com.company.rag.tenant.model.Tenant;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
@@ -76,6 +77,7 @@ class AgentApprovalResumeServiceTest {
     private ToolApprovalService approvalService;
     private RagAgentService ragAgentService;
     private TenantMapper tenantMapper;
+    private io.micrometer.core.instrument.simple.SimpleMeterRegistry meterRegistry;
     private AgentApprovalResumeService service;
 
     @BeforeEach
@@ -92,8 +94,10 @@ class AgentApprovalResumeServiceTest {
         approvalService = mock(ToolApprovalService.class);
         ragAgentService = mock(RagAgentService.class);
         tenantMapper = mock(TenantMapper.class);
+        meterRegistry = new SimpleMeterRegistry();
         service = new AgentApprovalResumeService(circuitBreakerRegistry, streamingAgentExecutor, mapper,
-                approvalService, ragAgentService, tenantMapper, mock(ToolCallRecorder.class));
+                approvalService, ragAgentService, tenantMapper, mock(ToolCallRecorder.class),
+                new ToolApprovalMetrics(meterRegistry));
 
         when(approvalService.isResumeReady(THREAD_ID)).thenReturn(true);
         when(approvalService.maxResumeAttempts()).thenReturn(3);
@@ -137,6 +141,11 @@ class AgentApprovalResumeServiceTest {
     private static List<ToolApprovalRequest> approvedRows() {
         return List.of(row("call-1", ToolApprovalStatus.APPROVED),
                 row("call-2", ToolApprovalStatus.DENIED));
+    }
+
+    /** 指定抢占前 resume_attempts 的整批单，用于断言续跑重试次数分布。 */
+    private static List<ToolApprovalRequest> approvedRows(int resumeAttempts) {
+        return approvedRows().stream().peek(r -> r.setResumeAttempts(resumeAttempts)).toList();
     }
 
     private static ResumeCommand command() {
@@ -388,7 +397,8 @@ class AgentApprovalResumeServiceTest {
     /** 用真熔断注册表重建一个 Service，其余依赖沿用本类的 mock。 */
     private AgentApprovalResumeService serviceWithRegistry(CircuitBreakerRegistry registry) {
         return new AgentApprovalResumeService(registry, streamingAgentExecutor, mapper,
-                approvalService, ragAgentService, tenantMapper, mock(ToolCallRecorder.class));
+                approvalService, ragAgentService, tenantMapper, mock(ToolCallRecorder.class),
+                new ToolApprovalMetrics(new SimpleMeterRegistry()));
     }
 
     // ---------- 上下文清理与源码级守卫 ----------
@@ -437,6 +447,71 @@ class AgentApprovalResumeServiceTest {
 
         assertNotSame(first.snapshot(), second.snapshot());
         assertEquals(first.snapshot().getUserId(), second.snapshot().getUserId());
+    }
+
+    // ---------- 续跑指标（铁律 R10：灰度前必须能观测续跑成功率与重试次数） ----------
+
+    @Test
+    void resume_whenClaimSucceeded_recordsAttemptDistribution() {
+        // 抢占前 resume_attempts=0 ⇒ 本轮是第 1 次尝试；分布用于判断「合法多轮审批」是否被上限误伤
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(approvedRows(0));
+
+        service.resume(command()).events().collectList().block();
+
+        assertEquals(1L, meterRegistry.get(ToolApprovalMetrics.RESUME_ATTEMPTS).summary().count());
+        assertEquals(1.0, meterRegistry.get(ToolApprovalMetrics.RESUME_ATTEMPTS).summary().max());
+    }
+
+    @Test
+    void resume_whenClaimLost_recordsNoAttempt() {
+        // 没抢到就不算一次尝试：否则并发请求会虚增重试分布，把上限问题放大成观测噪声
+        when(mapper.claimResume(any(), anyString(), any(), anyInt())).thenReturn(0);
+
+        assertThrows(IllegalStateException.class, () -> service.resume(command()));
+
+        assertEquals(0L, meterRegistry.find(ToolApprovalMetrics.RESUME_ATTEMPTS).summary().count());
+    }
+
+    @Test
+    void resume_whenStreamDone_recordsSuccessOutcome() {
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.just(AgentStreamEvent.done(AgentResult.builder().answer("答案").build())));
+
+        service.resume(command()).events().collectList().block();
+
+        assertEquals(1.0, resumeCounter(ToolApprovalMetrics.OUTCOME_SUCCESS));
+        assertEquals(0.0, resumeCounter(ToolApprovalMetrics.OUTCOME_FAILED));
+    }
+
+    @Test
+    void resume_whenStreamSuspended_recordsFailedOutcome() {
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.just(AgentStreamEvent.suspended(THREAD_ID)));
+
+        service.resume(command()).events().collectList().block();
+
+        assertEquals(1.0, resumeCounter(ToolApprovalMetrics.OUTCOME_FAILED));
+        assertEquals(0.0, resumeCounter(ToolApprovalMetrics.OUTCOME_SUCCESS));
+    }
+
+    @Test
+    void resume_whenWriteBackFails_stillRecordsOutcomeAsFailed() {
+        // 回填失败 = 该轮没有真正进入 DONE，运维需要看到失败信号；状态残留另有僵尸回收兜底
+        when(mapper.markResumeDone(any(), anyString())).thenThrow(new RuntimeException("DB 抖动"));
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.just(AgentStreamEvent.done(AgentResult.builder().answer("答案").build())));
+
+        service.resume(command()).events().collectList().block();
+
+        assertEquals(1.0, resumeCounter(ToolApprovalMetrics.OUTCOME_FAILED));
+        assertEquals(0.0, resumeCounter(ToolApprovalMetrics.OUTCOME_SUCCESS));
+    }
+
+    private double resumeCounter(String outcome) {
+        return meterRegistry.get(ToolApprovalMetrics.RESUME_OUTCOME).tag("outcome", outcome).counter().count();
     }
 
     // ---------- 审批单终态回填（§7-9 补偿回滚 / §6.5 成功回填） ----------

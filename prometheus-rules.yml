@@ -7,6 +7,13 @@
 #   - 阈值均为初始建议值，需结合线上真实基线调整后启用
 #   - Alertmanager 通知渠道为 QQ 邮箱（见 alertmanager.yml，凭据需经 alertmanager-entrypoint.sh 渲染）
 #   - 指标命名基于 Micrometer Timer 默认行为（追加 _seconds），启用前请用 /actuator/prometheus 核对实际 MetricFamily 名
+# 工具审批域（ToolApprovalMetrics，approval.enabled=true 时全部序列预注册，rate/increase 不会拿到空向量）：
+#   - agent_approval_requests_created_total{mode}
+#   - agent_approval_decisions_total{mode,decision=approved|rejected|timeout}
+#   - agent_approval_resume_outcome_total{outcome=success|failed}
+#   - agent_approval_resume_attempts_{count,sum,max}
+#   - agent_approval_wait_duration_seconds_{count,sum}
+#   - agent_approval_pending（Gauge，由超时收敛器每 30s 刷新）
 groups:
   - name: company-rag-availability
     rules:
@@ -79,3 +86,76 @@ groups:
         annotations:
           summary: "RAG 缓存命中率过低"
           description: "最近 5 分钟缓存未命中率 {{ $value | humanizePercentage }}，缓存策略可能失效。"
+
+  # 工具审批域（GRAPH 通道灰度期间的核心观测面，spec §6.7 / 铁律 R10）
+  - name: company-rag-tool-approval
+    rules:
+      # 审批积压：Gauge 由超时收敛器每 30s 刷新，连续两个刷新周期仍高说明审批人缺位
+      # 阈值 10 为初始建议值；注意审批单 120s 会自动转 DENIED，积压高企等价于「大量高危调用被自动拒绝」
+      - alert: CompanyRagApprovalBacklogHigh
+        expr: agent_approval_pending > 10
+        for: 5m
+        labels:
+          severity: warning
+          app: company-rag
+        annotations:
+          summary: "工具审批待决策积压过高"
+          description: "当前有 {{ $value }} 张待决策审批单，超过 120s 未决策将被自动拒绝，请检查审批中心是否有人处理。"
+
+      # 审批超时率：超时决策占全部生效决策的比例
+      # 分母用 or vector(0) 兜底，避免完全没有决策时整条表达式无序列、告警静默失效
+      - alert: CompanyRagApprovalTimeoutRateHigh
+        expr: |
+          sum(increase(agent_approval_decisions_total{decision="timeout"}[10m]))
+          /
+          (sum(increase(agent_approval_decisions_total[10m])) > 0)
+          > 0.5
+        for: 10m
+        labels:
+          severity: warning
+          app: company-rag
+        annotations:
+          summary: "工具审批超时自动拒绝占比过高"
+          description: "最近 10 分钟 {{ $value | humanizePercentage }} 的审批是超时自动拒绝，审批链路可能已形同虚设。"
+
+      # 续跑连续失败：批准后 graph 续跑仍反复失败，用户侧表现为「批了但没执行」
+      - alert: CompanyRagApprovalResumeFailing
+        expr: increase(agent_approval_resume_outcome_total{outcome="failed"}[10m]) >= 3
+        for: 5m
+        labels:
+          severity: critical
+          app: company-rag
+        annotations:
+          summary: "审批后续跑连续失败"
+          description: "最近 10 分钟续跑失败 {{ $value }} 次，达到重试上限的轮次将停止续跑，需查 checkpoint 与工具执行日志。"
+
+      # 续跑平均尝试次数逼近上限（max-resume-attempts 默认 3）：
+      # 说明大量轮次在靠重试才走完，可能是「合法多轮审批」被上限误伤（计划 §7-34 已知争议）
+      - alert: CompanyRagApprovalResumeAttemptsHigh
+        expr: |
+          rate(agent_approval_resume_attempts_sum[15m])
+          /
+          (rate(agent_approval_resume_attempts_count[15m]) > 0)
+          > 2
+        for: 15m
+        labels:
+          severity: warning
+          app: company-rag
+        annotations:
+          summary: "审批续跑平均尝试次数偏高"
+          description: "最近 15 分钟平均续跑尝试 {{ $value }} 次，接近上限 3，需确认是续跑真失败还是正常多轮审批被计数误伤。"
+
+      # 审批等待时长 P50 超过超时阈值：等待时长已被超时截断，等价于「审批基本没人及时看」
+      - alert: CompanyRagApprovalWaitTooLong
+        expr: |
+          rate(agent_approval_wait_duration_seconds_sum[15m])
+          /
+          (rate(agent_approval_wait_duration_seconds_count[15m]) > 0)
+          > 60
+        for: 15m
+        labels:
+          severity: warning
+          app: company-rag
+        annotations:
+          summary: "工具审批平均等待时长过长"
+          description: "最近 15 分钟平均等待 {{ $value }}s，接近 120s 超时阈值，审批体验与自动化率都会下降。"

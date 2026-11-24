@@ -679,7 +679,8 @@ class AgentApprovalResumeRealSaverIT {
     void setUpChain() {
         TenantContext.clear();
         initEntityTableInfo();
-        approvalService = new ToolApprovalService(mapperProxy(), new ApprovalProperties());
+        approvalService = new ToolApprovalService(mapperProxy(), new ApprovalProperties(),
+                new ToolApprovalMetrics(new SimpleMeterRegistry()));
 
         toolHits = new AtomicInteger();
         toolInputs = new CopyOnWriteArrayList<>();
@@ -745,7 +746,8 @@ class AgentApprovalResumeRealSaverIT {
         when(tenantMapper.selectById(TENANT_A)).thenReturn(tenant);
 
         return new AgentApprovalResumeService(CircuitBreakerRegistry.ofDefaults(), executor,
-                mapperProxy(), approvalService, ragAgentService, tenantMapper, recorder);
+                mapperProxy(), approvalService, ragAgentService, tenantMapper, recorder,
+                new ToolApprovalMetrics(new SimpleMeterRegistry()));
     }
 
     private ToolCallback deployTool() {

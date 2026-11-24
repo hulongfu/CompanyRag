@@ -45,6 +45,7 @@ class ToolApprovalConvergerTest {
     private JdbcTemplate jdbcTemplate;
     private RedissonClient redissonClient;
     private RLock lock;
+    private io.micrometer.core.instrument.simple.SimpleMeterRegistry meterRegistry;
     private ToolApprovalConverger converger;
 
     @BeforeEach
@@ -60,7 +61,9 @@ class ToolApprovalConvergerTest {
         when(redissonClient.getLock(anyString())).thenReturn(lock);
         when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true);
         when(lock.isHeldByCurrentThread()).thenReturn(true);
-        converger = new ToolApprovalConverger(mapper, props, tenantMapper, jdbcTemplate, redissonClient);
+        meterRegistry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        converger = new ToolApprovalConverger(mapper, props, tenantMapper, jdbcTemplate, redissonClient,
+                new ToolApprovalMetrics(meterRegistry));
     }
 
     @AfterEach
@@ -215,6 +218,73 @@ class ToolApprovalConvergerTest {
             assertFalse(name.contains("RagAgentService"), "收敛器不得依赖 RagAgentService：" + name);
             assertFalse(name.contains("AgentApprovalResumeService"), "收敛器不得依赖续跑服务：" + name);
         }
+    }
+
+    // ---------- 审批指标（铁律 R10：超时率与积压必须可观测） ----------
+
+    @Test
+    void convergeTenant_timeoutConverged_countsTimeoutDecisionAndWait() {
+        when(mapper.selectList(any())).thenReturn(List.of(pending(7L, ToolApprovalService.MODE_GRAPH)));
+        when(mapper.convergeTimeout(anyLong(), anyLong(), anyString(), any(LocalDateTime.class), anyString()))
+                .thenReturn(1);
+
+        converger.convergeTenant("tenant_acme", 1001L);
+
+        // 超时率告警依赖该序列：漏计会让「超时自动拒绝」在指标上表现为无人决策
+        assertEquals(1.0, meterRegistry.get(ToolApprovalMetrics.DECISIONS)
+                .tags("mode", ToolApprovalService.MODE_GRAPH, "decision", ToolApprovalMetrics.DECISION_TIMEOUT)
+                .counter().count());
+        io.micrometer.core.instrument.Timer wait = meterRegistry.find(ToolApprovalMetrics.WAIT_DURATION)
+                .tag("mode", ToolApprovalService.MODE_GRAPH).timer();
+        assertEquals(1L, wait.count());
+        assertTrue(wait.totalTime(TimeUnit.SECONDS) >= 600, "等待时长应等于样本的超时时长，实际="
+                + wait.totalTime(TimeUnit.SECONDS));
+    }
+
+    @Test
+    void convergeTenant_rowZero_recordsNoDecision() {
+        when(mapper.selectList(any())).thenReturn(List.of(pending(8L, ToolApprovalService.MODE_SYNC)));
+        when(mapper.convergeTimeout(anyLong(), anyLong(), anyString(), any(LocalDateTime.class), anyString()))
+                .thenReturn(0);
+
+        converger.convergeTenant("tenant_acme", 1001L);
+
+        // 人工已决策的单被本轮扫到：计入超时会与 approve 的 approved 重复计数，超时率虚高
+        assertEquals(0.0, meterRegistry.find(ToolApprovalMetrics.DECISIONS).counters().stream()
+                .mapToDouble(io.micrometer.core.instrument.Counter::count).sum());
+        assertEquals(0L, meterRegistry.find(ToolApprovalMetrics.WAIT_DURATION).timers().stream()
+                .mapToLong(io.micrometer.core.instrument.Timer::count).sum());
+    }
+
+    @Test
+    void converge_refreshesPendingBacklogGaugeFromEachTenant() {
+        when(jdbcTemplate.queryForList(anyString(), eq(String.class)))
+                .thenReturn(List.of("tenant_acme", "tenant_other"));
+        when(tenantMapper.selectOne(any()))
+                .thenReturn(tenant(1001L, "tenant_acme"))
+                .thenReturn(tenant(2002L, "tenant_other"));
+        when(mapper.selectList(any())).thenReturn(List.of());
+        when(mapper.selectCount(any())).thenReturn(3L).thenReturn(4L);
+
+        converger.converge();
+
+        // 积压是跨租户求和：只统计单租户会让多租户环境的告警阈值整体偏小
+        assertEquals(7.0, meterRegistry.get(ToolApprovalMetrics.PENDING_BACKLOG).gauge().value());
+    }
+
+    @Test
+    void converge_whenTenantFails_backlogStillRefreshedForRemainingTenants() {
+        when(jdbcTemplate.queryForList(anyString(), eq(String.class)))
+                .thenReturn(List.of("tenant_bad", "tenant_good"));
+        when(tenantMapper.selectOne(any()))
+                .thenThrow(new RuntimeException("模拟反查失败"))
+                .thenReturn(tenant(2002L, "tenant_good"));
+        when(mapper.selectList(any())).thenReturn(List.of());
+        when(mapper.selectCount(any())).thenReturn(5L);
+
+        converger.converge();
+
+        assertEquals(5.0, meterRegistry.get(ToolApprovalMetrics.PENDING_BACKLOG).gauge().value());
     }
 
     // ---------- 开关 ----------

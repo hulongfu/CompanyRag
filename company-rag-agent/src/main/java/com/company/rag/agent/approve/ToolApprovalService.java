@@ -15,6 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -67,6 +68,7 @@ public class ToolApprovalService {
 
     private final ToolApprovalRequestMapper mapper;
     private final ApprovalProperties props;
+    private final ToolApprovalMetrics metrics;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /**
@@ -82,9 +84,12 @@ public class ToolApprovalService {
      */
     private final ConcurrentHashMap<Long, CountDownLatch> waiters = new ConcurrentHashMap<>();
 
-    public ToolApprovalService(ToolApprovalRequestMapper mapper, ApprovalProperties props) {
+    public ToolApprovalService(ToolApprovalRequestMapper mapper,
+                               ApprovalProperties props,
+                               ToolApprovalMetrics metrics) {
         this.mapper = mapper;
         this.props = props;
+        this.metrics = metrics;
     }
 
     /**
@@ -104,6 +109,7 @@ public class ToolApprovalService {
         req.setRequestedAt(LocalDateTime.now());
         req.setApprovalMode(MODE_SYNC);
         mapper.insert(req);
+        metrics.recordRequestCreated(MODE_SYNC);
         // 注册唤醒闸门：必须在 insert 拿到自增 id 之后、返回给调用方之前完成，
         // 保证调用方紧接着进入 await 时 latch 一定可见（同实例 approve 才能即时唤醒）。
         waiters.put(req.getId(), new CountDownLatch(1));
@@ -190,6 +196,7 @@ public class ToolApprovalService {
 
         int rows = mapper.insertIgnoreConflict(req);
         if (rows > 0) {
+            metrics.recordRequestCreated(MODE_GRAPH);
             log.info("[APPROVAL] 待审批单创建(GRAPH) id={}, tool={}, threadId={}, toolCallId={}",
                     req.getId(), toolName, threadId, toolCallId);
             return req;
@@ -263,7 +270,7 @@ public class ToolApprovalService {
         // 超时：直接收敛为 DENIED（此时本线程的 latch 已移除，deny 内 countDown 判空跳过，
         // 等待方正是本线程且已放弃，无需唤醒）
         String msg = timeoutMessage(props.getTimeoutSeconds());
-        deny(requestId, msg);
+        deny(requestId, msg, ToolApprovalMetrics.DECISION_TIMEOUT);
         return ApprovalVerdict.deny(msg);
     }
 
@@ -296,6 +303,8 @@ public class ToolApprovalService {
         update.setDecidedAt(LocalDateTime.now());
         int rows = mapper.update(update, wrapper);
         if (rows > 0) {
+            metrics.recordDecision(current.getApprovalMode(), ToolApprovalMetrics.DECISION_APPROVED);
+            metrics.recordWait(current.getApprovalMode(), current.getRequestedAt(), update.getDecidedAt());
             if (!graph) {
                 // GRAPH 单无等待线程，countDown 也无对象，故只在 SYNC 通道唤醒
                 wakeUpWaiter(id);
@@ -316,6 +325,20 @@ public class ToolApprovalService {
      * @return true 表示本次调用成功把它从 PENDING 更新为 DENIED
      */
     public boolean deny(Long id, String reason) {
+        return deny(id, reason, ToolApprovalMetrics.DECISION_REJECTED);
+    }
+
+    /**
+     * 拒绝的内部实现，按决策类型打点。
+     *
+     * @param decision {@link ToolApprovalMetrics#DECISION_REJECTED}（人工拒绝）或
+     *                 {@link ToolApprovalMetrics#DECISION_TIMEOUT}（超时自动拒绝）。
+     *                 超时占比是审批积压的核心告警信号，与人工拒绝混在一起就再也算不出来。
+     */
+    private boolean deny(Long id, String reason, String decision) {
+        // 读一次当前单只为拿 approval_mode 与 requested_at（指标标签与等待时长），
+        // 读不到不影响拒绝本身：条件更新仍以 DB 为准。
+        ToolApprovalRequest current = mapper.selectById(id);
         LambdaUpdateWrapper<ToolApprovalRequest> wrapper = new LambdaUpdateWrapper<ToolApprovalRequest>()
                 .eq(ToolApprovalRequest::getId, id)
                 .eq(ToolApprovalRequest::getStatus, ToolApprovalStatus.PENDING);
@@ -325,6 +348,9 @@ public class ToolApprovalService {
         update.setDecidedAt(LocalDateTime.now());
         int rows = mapper.update(update, wrapper);
         if (rows > 0) {
+            String mode = current == null ? null : current.getApprovalMode();
+            metrics.recordDecision(mode, decision);
+            metrics.recordWait(mode, current == null ? null : current.getRequestedAt(), update.getDecidedAt());
             wakeUpWaiter(id);
             log.info("[APPROVAL] 已拒绝 id={}, reason={}", id, reason);
             return true;
@@ -400,6 +426,19 @@ public class ToolApprovalService {
      */
     @Transactional
     public int decideGraphBatch(Long tenantId, String threadId, List<GraphDecision> decisions) {
+        // 决策前读一次整批：只为给指标补 requested_at（算审批等待时长）。
+        // 读失败/读不到都不影响决策写入，条件更新仍以 DB 为唯一真相。
+        Map<Long, ToolApprovalRequest> beforeById = new HashMap<>();
+        try {
+            List<ToolApprovalRequest> rows = mapper.selectByThreadId(tenantId, threadId);
+            if (rows != null) {
+                for (ToolApprovalRequest row : rows) {
+                    beforeById.put(row.getId(), row);
+                }
+            }
+        } catch (RuntimeException e) {
+            log.warn("[APPROVAL] 整批决策前读取审批单失败，仅影响等待时长指标 threadId={}", threadId, e);
+        }
         int updated = 0;
         for (GraphDecision decision : decisions) {
             LambdaUpdateWrapper<ToolApprovalRequest> wrapper = new LambdaUpdateWrapper<ToolApprovalRequest>()
@@ -410,7 +449,15 @@ public class ToolApprovalService {
             update.setStatus(decision.approved() ? ToolApprovalStatus.APPROVED : ToolApprovalStatus.DENIED);
             update.setResult(decision.approved() ? null : decision.reason());
             update.setDecidedAt(LocalDateTime.now());
-            updated += mapper.update(update, wrapper);
+            int rows = mapper.update(update, wrapper);
+            if (rows > 0) {
+                metrics.recordDecision(MODE_GRAPH, decision.approved()
+                        ? ToolApprovalMetrics.DECISION_APPROVED : ToolApprovalMetrics.DECISION_REJECTED);
+                ToolApprovalRequest before = beforeById.get(decision.id());
+                metrics.recordWait(MODE_GRAPH,
+                        before == null ? null : before.getRequestedAt(), update.getDecidedAt());
+            }
+            updated += rows;
         }
         log.info("[APPROVAL] GRAPH 整批决策完成 tenantId={} threadId={} 提交={} 更新={}",
                 tenantId, threadId, decisions.size(), updated);

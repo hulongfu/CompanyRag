@@ -331,7 +331,8 @@ class AgentApprovalResumeEndToEndTest {
         TenantContext.clear();
         store = new InMemoryApprovalStore();
         ToolApprovalRequestMapper mapper = InMemoryApprovalStore.mapper(store);
-        approvalService = new ToolApprovalService(mapper, new ApprovalProperties());
+        approvalService = new ToolApprovalService(mapper, new ApprovalProperties(),
+                new ToolApprovalMetrics(new SimpleMeterRegistry()));
 
         toolHits = new AtomicInteger();
         toolInputs = new CopyOnWriteArrayList<>();
@@ -368,7 +369,8 @@ class AgentApprovalResumeEndToEndTest {
         when(tenantMapper.selectById(TENANT_B)).thenReturn(tenant(TENANT_B, "other", "tenant_other"));
 
         return new AgentApprovalResumeService(CircuitBreakerRegistry.ofDefaults(), executor, mapper,
-                approvalService, ragAgentService, tenantMapper, recorder);
+                approvalService, ragAgentService, tenantMapper, recorder,
+                new ToolApprovalMetrics(new SimpleMeterRegistry()));
     }
 
     private static Tenant tenant(Long id, String code, String schema) {

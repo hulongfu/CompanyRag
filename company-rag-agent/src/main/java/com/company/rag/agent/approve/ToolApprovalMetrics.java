@@ -1,0 +1,244 @@
+package com.company.rag.agent.approve;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import org.springframework.stereotype.Component;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 工具审批域指标记录器（铁律 R10：核心操作必须记录可观测性指标）。
+ *
+ * <p>命名沿用仓内既有风格（{@code RagMetricsRecorder} 的点分 Micrometer 名 + 构造期注册），
+ * Prometheus 端点会转成下划线名，例如 {@code agent_approval_requests_created_total}。
+ *
+ * <p><b>为什么全部序列在构造期预注册</b>：Micrometer 的 Counter 在首次 {@code counter(...)} 调用时才注册，
+ * 未产生过审批的实例上根本不会暴露该序列，Prometheus 规则里的 {@code rate()/increase()} 会拿到空向量、
+ * 审批积压与超时率告警永远不触发。审批域所有标签都是有限枚举，预注册代价固定且可控。
+ *
+ * <p><b>标签约束（安全 + 基数）</b>：只允许 {@code mode}（SYNC/GRAPH）与 {@code decision}/{@code outcome}
+ * 这类有限枚举。<b>严禁</b>把 tenantId、userId、threadId、toolCallId、工具名作为标签 —— 前者会造成无界
+ * 基数并把租户标识外泄到可被抓取的指标序列（R5/R9 同源约束）。
+ */
+@Component
+public class ToolApprovalMetrics {
+
+    /** 待审批单创建数（按通道分），Prometheus 名 {@code agent_approval_requests_created_total} */
+    static final String REQUESTS_CREATED = "agent.approval.requests.created";
+
+    /** 生效决策计数，标签 {@code decision=approved|rejected|timeout} */
+    static final String DECISIONS = "agent.approval.decisions";
+
+    /** 续跑结果计数，标签 {@code outcome=success|failed} */
+    static final String RESUME_OUTCOME = "agent.approval.resume.outcome";
+
+    /** 续跑重试次数分布（每次抢占成功记录本轮是第几次尝试） */
+    static final String RESUME_ATTEMPTS = "agent.approval.resume.attempts";
+
+    /** 审批等待时长：PENDING 落单 → 决策落地（单位秒） */
+    static final String WAIT_DURATION = "agent.approval.wait.duration";
+
+    /** 当前待决策（PENDING）审批单总数，由超时收敛器每 30s 刷新一次（审批积压信号） */
+    static final String PENDING_BACKLOG = "agent.approval.pending";
+
+    static final String DECISION_APPROVED = "approved";
+    static final String DECISION_REJECTED = "rejected";
+    static final String DECISION_TIMEOUT = "timeout";
+
+    static final String OUTCOME_SUCCESS = "success";
+    static final String OUTCOME_FAILED = "failed";
+
+    private static final String TAG_MODE = "mode";
+    private static final String TAG_DECISION = "decision";
+    private static final String TAG_OUTCOME = "outcome";
+
+    /** 存量行 approval_mode 为 NULL（该列上线前的历史数据）时的兜底标签值 */
+    private static final String MODE_UNKNOWN = "unknown";
+
+    private final Counter requestsCreatedSync;
+    private final Counter requestsCreatedGraph;
+
+    private final Counter approvedSync;
+    private final Counter approvedGraph;
+    private final Counter rejectedSync;
+    private final Counter rejectedGraph;
+    private final Counter timeoutSync;
+    private final Counter timeoutGraph;
+
+    private final Counter resumeSuccess;
+    private final Counter resumeFailed;
+
+    private final DistributionSummary resumeAttempts;
+
+    /**
+     * 当前待决策（PENDING）审批单总数，由超时收敛器每轮扫描后刷新（各租户累加）。
+     *
+     * <p>用 Gauge 而非 Counter：积压是「当前还有多少没人处理」的状态量，Counter 只能表达累计发生量，
+     * 无法在审批人补决策后自行回落。
+     */
+    private volatile double pendingBacklog;
+
+    private final Timer waitTotal;
+    private final Timer waitSync;
+    private final Timer waitGraph;
+    private final Timer waitUnknown;
+
+    public ToolApprovalMetrics(MeterRegistry meterRegistry) {
+        this.requestsCreatedSync = createdCounter(meterRegistry, ToolApprovalService.MODE_SYNC);
+        this.requestsCreatedGraph = createdCounter(meterRegistry, ToolApprovalService.MODE_GRAPH);
+
+        this.approvedSync = decisionCounter(meterRegistry, ToolApprovalService.MODE_SYNC, DECISION_APPROVED);
+        this.approvedGraph = decisionCounter(meterRegistry, ToolApprovalService.MODE_GRAPH, DECISION_APPROVED);
+        this.rejectedSync = decisionCounter(meterRegistry, ToolApprovalService.MODE_SYNC, DECISION_REJECTED);
+        this.rejectedGraph = decisionCounter(meterRegistry, ToolApprovalService.MODE_GRAPH, DECISION_REJECTED);
+        this.timeoutSync = decisionCounter(meterRegistry, ToolApprovalService.MODE_SYNC, DECISION_TIMEOUT);
+        this.timeoutGraph = decisionCounter(meterRegistry, ToolApprovalService.MODE_GRAPH, DECISION_TIMEOUT);
+
+        this.resumeSuccess = Counter.builder(RESUME_OUTCOME)
+                .description("审批后续跑结果")
+                .tag(TAG_OUTCOME, OUTCOME_SUCCESS)
+                .register(meterRegistry);
+        this.resumeFailed = Counter.builder(RESUME_OUTCOME)
+                .description("审批后续跑结果")
+                .tag(TAG_OUTCOME, OUTCOME_FAILED)
+                .register(meterRegistry);
+
+        this.resumeAttempts = DistributionSummary.builder(RESUME_ATTEMPTS)
+                .description("续跑重试次数分布（本轮为第几次尝试）")
+                .register(meterRegistry);
+
+        // Gauge 绑定对象是弱引用且同 MeterId 重复注册会被忽略，故绑定本单例常驻字段、只在构造期注册一次
+        Gauge.builder(PENDING_BACKLOG, this, ToolApprovalMetrics::getPendingBacklog)
+                .description("当前待决策(PENDING)审批单数（审批积压）")
+                .register(meterRegistry);
+
+        // 无标签 Timer 供规则里的全局分位数直接引用；带 mode 标签的用于区分两条通道的等待差异
+        this.waitTotal = Timer.builder(WAIT_DURATION)
+                .description("审批等待时长（PENDING 落单到决策落地）")
+                .register(meterRegistry);
+        this.waitSync = waitTimer(meterRegistry, ToolApprovalService.MODE_SYNC);
+        this.waitGraph = waitTimer(meterRegistry, ToolApprovalService.MODE_GRAPH);
+        this.waitUnknown = waitTimer(meterRegistry, MODE_UNKNOWN);
+    }
+
+    /** 新建一张待审批单（幂等命中不计，避免重复挂起帧虚增创建量）。 */
+    public void recordRequestCreated(String mode) {
+        if (ToolApprovalService.MODE_GRAPH.equals(mode)) {
+            requestsCreatedGraph.increment();
+        } else {
+            requestsCreatedSync.increment();
+        }
+    }
+
+    /**
+     * 记录一次生效的决策（调用方须确保条件更新影响行数 &gt; 0，重复决策不得计入）。
+     *
+     * @param decision {@link #DECISION_APPROVED} / {@link #DECISION_REJECTED} / {@link #DECISION_TIMEOUT}
+     */
+    public void recordDecision(String mode, String decision) {
+        boolean graph = ToolApprovalService.MODE_GRAPH.equals(mode);
+        switch (decision) {
+            case DECISION_APPROVED -> {
+                if (graph) {
+                    approvedGraph.increment();
+                } else {
+                    approvedSync.increment();
+                }
+            }
+            case DECISION_REJECTED -> {
+                if (graph) {
+                    rejectedGraph.increment();
+                } else {
+                    rejectedSync.increment();
+                }
+            }
+            case DECISION_TIMEOUT -> {
+                if (graph) {
+                    timeoutGraph.increment();
+                } else {
+                    timeoutSync.increment();
+                }
+            }
+            default -> throw new IllegalArgumentException("未知的审批决策类型: " + decision);
+        }
+    }
+
+    /** 续跑结果：true=流正常结束并回填 EXECUTED，false=再次挂起或异常终止。 */
+    public void recordResumeOutcome(boolean success) {
+        if (success) {
+            resumeSuccess.increment();
+        } else {
+            resumeFailed.increment();
+        }
+    }
+
+    /** 续跑重试次数分布（值 &lt;=0 视为无效样本丢弃，不污染分布）。 */
+    public void recordResumeAttempt(int attempt) {
+        if (attempt > 0) {
+            resumeAttempts.record(attempt);
+        }
+    }
+
+    /** 每轮收敛后刷新积压值（各租户 PENDING 数累加）。 */
+    public void setPendingBacklog(double count) {
+        this.pendingBacklog = count;
+    }
+
+    public double getPendingBacklog() {
+        return pendingBacklog;
+    }
+
+    /** 记录审批等待时长。
+     *
+     * <p>{@code requestedAt}/{@code decidedAt} 缺失或时间倒挂（历史数据、时钟回拨）时静默跳过：
+     * 指标不得反过来影响决策主流程。
+     */
+    public void recordWait(String mode, LocalDateTime requestedAt, LocalDateTime decidedAt) {
+        if (requestedAt == null || decidedAt == null) {
+            return;
+        }
+        long millis = Duration.between(requestedAt, decidedAt).toMillis();
+        if (millis < 0) {
+            return;
+        }
+        waitTotal.record(millis, TimeUnit.MILLISECONDS);
+        waitTimerOf(mode).record(millis, TimeUnit.MILLISECONDS);
+    }
+
+    private static Counter createdCounter(MeterRegistry meterRegistry, String mode) {
+        return Counter.builder(REQUESTS_CREATED)
+                .description("待审批单创建数")
+                .tag(TAG_MODE, mode)
+                .register(meterRegistry);
+    }
+
+    private static Counter decisionCounter(MeterRegistry meterRegistry, String mode, String decision) {
+        return Counter.builder(DECISIONS)
+                .description("审批决策数")
+                .tag(TAG_MODE, mode)
+                .tag(TAG_DECISION, decision)
+                .register(meterRegistry);
+    }
+
+    private static Timer waitTimer(MeterRegistry meterRegistry, String mode) {
+        return Timer.builder(WAIT_DURATION)
+                .description("审批等待时长（PENDING 落单到决策落地）")
+                .tag(TAG_MODE, mode)
+                .register(meterRegistry);
+    }
+
+    private Timer waitTimerOf(String mode) {
+        if (ToolApprovalService.MODE_GRAPH.equals(mode)) {
+            return waitGraph;
+        }
+        if (ToolApprovalService.MODE_SYNC.equals(mode)) {
+            return waitSync;
+        }
+        return waitUnknown;
+    }
+}

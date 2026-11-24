@@ -272,7 +272,8 @@ class AgentApprovalResumeProbeTest {
         TenantContext.setTenantId(TENANT_ID);
         TenantContext.setUserId(REQUESTER_USER_ID);
 
-        new ToolApprovalService(writeMapper, new ApprovalProperties())
+        new ToolApprovalService(writeMapper, new ApprovalProperties(),
+                        new ToolApprovalMetrics(new SimpleMeterRegistry()))
                 .createGraphRequest("execute", Map.of("command", "deploy"), SESSION_ID, "call-1", THREAD_ID, QUERY);
 
         ArgumentCaptor<ToolApprovalRequest> written = ArgumentCaptor.forClass(ToolApprovalRequest.class);
@@ -462,7 +463,8 @@ class AgentApprovalResumeProbeTest {
         when(tenantMapper.selectById(TENANT_ID)).thenReturn(tenant);
 
         return new AgentApprovalResumeService(registry, executor, mapper, approvalService,
-                ragAgentService, tenantMapper, mock(ToolCallRecorder.class));
+                ragAgentService, tenantMapper, mock(ToolCallRecorder.class),
+                new ToolApprovalMetrics(new SimpleMeterRegistry()));
     }
 
     private static ToolApprovalRequest approvedRow() {
