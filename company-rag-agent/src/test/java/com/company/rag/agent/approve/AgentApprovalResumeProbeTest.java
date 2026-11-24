@@ -351,14 +351,15 @@ class AgentApprovalResumeProbeTest {
     // ---------------- P18：resume 真路径 messages 不翻倍（spec §7-28） ----------------
 
     /**
-     * P18（§7-28）：resume 分支喂给 {@code streamFromInitialNode} 的 state，其 {@code messages}
-     * 必须与挂起前 checkpoint <b>条数完全相等</b>（不是「≥」）且<b>末条同一条</b>；续跑跑完后
-     * 写回 checkpoint 的条数同样不得增长。
+     * P18（§7-28）：resume 真路径的两条断言——
+     * ① 喂给 {@code streamFromInitialNode} 的基座 <b>不得含 append 键</b>（messages 为空）；
+     * ② 续跑跑完写回 checkpoint 的 messages 与挂起前<b>条数完全相等</b>（不是「≥」）且末条同一条。
      *
-     * <p>为什么必须由本探针守：A 组 P4′④ 只在「重建 state」这一层比对，走的是探针自建的
-     * {@code rebuildState}；真正上线的是 {@code ResumeInputs.rebuild} + {@code graphStream}
-     * 的 resume 分支。翻倍是<b>静默错误</b>——断言「不丢失」会通过，模型只是把历史重复读一遍，
-     * 编译期与运行期都不报错，只有等值断言能抓到。
+     * <p>为什么两条都要：翻倍来自「基座预置了 checkpoint 的 messages，框架又
+     * {@code input(checkpoint.getState())} 合并一遍」，{@code AppendStrategy} 允许重复且不去重。
+     * 只断言②抓不到「本轮没有新增消息所以看不出翻倍」；只断言①抓不到框架侧的二次合并。
+     * 翻倍是<b>静默错误</b>——断言「不丢失」会通过，模型只是把历史重复读一遍，编译期与运行期
+     * 都不报错，只有等值断言能抓到。
      */
     @Test
     void p18_resumePathFeedsCheckpointMessagesWithoutDoubling() throws Exception {
@@ -398,11 +399,17 @@ class AgentApprovalResumeProbeTest {
 
         ArgumentCaptor<OverAllState> stateCaptor = ArgumentCaptor.forClass(OverAllState.class);
         verify(graph).streamFromInitialNode(stateCaptor.capture(), any(RunnableConfig.class));
-        List<?> fedMessages = (List<?>) stateCaptor.getValue().value("messages").orElseThrow();
+        List<?> fedMessages = (List<?>) stateCaptor.getValue().value("messages").orElse(List.of());
 
-        assertEquals(checkpointMessages.size(), fedMessages.size(),
-                "§7-28：resume 传入的 messages 条数必须与 checkpoint 完全相等，翻倍说明 append 基座非空");
-        assertEquals(last, fedMessages.get(fedMessages.size() - 1),
+        assertTrue(fedMessages.isEmpty(),
+                "§7-28：append 键不得进基座，checkpoint 历史由框架合并；基座有 messages 即被追加两遍，实际="
+                        + fedMessages);
+
+        List<?> persistedMessages = (List<?>) saver.get(resumeConfig).orElseThrow()
+                .getState().get("messages");
+        assertEquals(checkpointMessages.size(), persistedMessages.size(),
+                "§7-28：续跑写回库的 messages 条数必须与挂起时完全相等，翻倍说明基座非空");
+        assertEquals(last, persistedMessages.get(persistedMessages.size() - 1),
                 "§7-28：末条必须仍是挂起前最后一条，否则历史被截断或替换");
     }
 

@@ -583,11 +583,15 @@ class StreamingAgentExecutorStreamTest {
         ArgumentCaptor<OverAllState> fedState = ArgumentCaptor.forClass(OverAllState.class);
         verify(graph).streamFromInitialNode(fedState.capture(), any(RunnableConfig.class));
 
-        // ② 空 messages 未清空历史：state 内 messages 与 checkpoint 逐条相等
-        List<?> fedMessages = (List<?>) fedState.getValue().value("messages").orElseThrow();
-        assertThat(fedMessages).isEqualTo(List.of(first, last));
-        // ③ DEFAULT_INPUT_KEY 未被置空：续跑落库的原始 query 兜底依赖它
+        // ② append 键不得进基座：框架拿到 state 后还会把 checkpoint 合并一遍
+        //    （resume 分支 initializeFromResume 的 input(checkpoint.getState())，首次分支 getInitialState 同理），
+        //    AppendStrategy 不去重，基座预置即整段历史翻倍并被写回库。基座里必须一个 messages 都没有。
+        assertThat((List<?>) fedState.getValue().value("messages").orElse(List.of())).isEmpty();
+        // ③ 非 append 键只能靠基座带过去：框架的合并只处理已登记策略的键，未登记键会被静默丢弃
         assertThat(fedState.getValue().value(OverAllState.DEFAULT_INPUT_KEY).orElse(null))
                 .isEqualTo("帮我发布 3 号服务");
+        // ④ 历史由框架合并且只合并一次：跑完后库内 messages 仍与挂起时逐条相等
+        Checkpoint afterResume = saver.get(resumeConfig).orElseThrow();
+        assertThat(afterResume.getState().get("messages")).isEqualTo(List.of(first, last));
     }
 }
