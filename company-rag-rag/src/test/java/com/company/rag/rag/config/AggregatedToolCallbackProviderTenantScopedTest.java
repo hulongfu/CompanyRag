@@ -13,6 +13,7 @@ import com.company.rag.agent.approve.AgentApprovalResumeService;
 import com.company.rag.agent.approve.AgentApprovalToolRegistry;
 import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalService;
+import com.company.rag.agent.approve.ToolCallIdInjectingInterceptor;
 import com.company.rag.agent.tool.AgentTool;
 import com.company.rag.agent.tool.AgentToolRegistry;
 import com.company.rag.agent.tool.TenantToolSource;
@@ -231,12 +232,47 @@ class AggregatedToolCallbackProviderTenantScopedTest {
         verify(auditLogService, never()).recordAsync(any());
     }
 
+    @Test
+    void hitlApprovedFeedbackWithMatchingToolCallIdLetsResumeExecute() {
+        // 拦截器已注入本次 toolCallId：id 与批准反馈一致才放行
+        when(approvalService.needsApproval(anyString(), any())).thenReturn(true);
+        when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of("wf_alpha"));
+        when(tenantToolA.execute(any())).thenReturn("workflow-done");
+
+        String result = provider.toCallback(tenantToolA).call("{}",
+                hitlFeedbackToolContext("wf_alpha", FeedbackResult.APPROVED, "call-1"));
+
+        assertThat(result).isEqualTo("workflow-done");
+        verify(tenantToolA).execute(any());
+    }
+
+    @Test
+    void hitlApprovedFeedbackForAnotherToolCallIdIsRejected() {
+        // 重放绕过防线：同 thread 内后续出现的同名工具调用（toolCallId 不同）
+        // 绝不能复用上一轮那张单的批准结果，否则一次批准等于永久放行该工具
+        when(approvalService.needsApproval(anyString(), any())).thenReturn(true);
+        when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of("wf_alpha"));
+
+        String result = provider.toCallback(tenantToolA).call("{}",
+                hitlFeedbackToolContext("wf_alpha", FeedbackResult.APPROVED, "call-2"));
+
+        assertThat(result).contains("拦截");
+        verify(tenantToolA, never()).execute(any());
+        verify(auditLogService, never()).recordAsync(any());
+    }
+
     /**
      * 构造续跑轮的 ToolContext：与框架 AgentToolNode 同源——RunnableConfig.metadata 原样进 ToolContext。
      * 注意必须用自有恢复键而不是 HUMAN_FEEDBACK：HumanInTheLoopHook 用 getMetadataAndRemove
      * 消费并删除 HUMAN_FEEDBACK（字节码 :45），工具执行时该键已不存在（真机走查 D-3 根因）。
      */
     private static ToolContext hitlFeedbackToolContext(String toolName, FeedbackResult result) {
+        return hitlFeedbackToolContext(toolName, result, null);
+    }
+
+    /** {@code toolCallId} 非空时模拟 ToolCallIdInjectingInterceptor 已注入当前调用 id 的情形。 */
+    private static ToolContext hitlFeedbackToolContext(String toolName, FeedbackResult result,
+                                                       String toolCallId) {
         InterruptionMetadata feedback = InterruptionMetadata.builder()
                 .addToolFeedback(InterruptionMetadata.ToolFeedback.builder()
                         .id("call-1")
@@ -245,8 +281,12 @@ class AggregatedToolCallbackProviderTenantScopedTest {
                         .result(result)
                         .build())
                 .build();
-        return new ToolContext(Map.of(
-                AgentApprovalResumeService.RESUME_FEEDBACK_METADATA_KEY, feedback));
+        Map<String, Object> context = new java.util.HashMap<>();
+        context.put(AgentApprovalResumeService.RESUME_FEEDBACK_METADATA_KEY, feedback);
+        if (toolCallId != null) {
+            context.put(ToolCallIdInjectingInterceptor.TOOL_CALL_ID_METADATA_KEY, toolCallId);
+        }
+        return new ToolContext(context);
     }
 
     @Test

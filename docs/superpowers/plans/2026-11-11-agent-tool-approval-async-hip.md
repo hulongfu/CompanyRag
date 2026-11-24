@@ -1538,3 +1538,77 @@ mvn -Dmaven.repo.local=D:/programFile/ai-repository -pl company-rag-rag -am \
 - T7 文档口径订正（必须在最后做，不得把 §7 写成三十三类全部通过）。
 - T8 灰度放开 runbook；T9 集成 IT 是否纳入常规门禁；T10 走查脚本小改进；T11 推送 origin。
 - T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
+
+---
+
+## §17 计划文档 v19：T3 审批放行增加 `toolCallId` 逐次比对（新增 ToolInterceptor 注入）
+
+### 问题与前置核实
+
+`hasHitlApproval` 原先只按「`f.getName()` 相等 + `FeedbackResult.APPROVED`」放行，
+`f.getId()`（即 toolCallId）完全未读。后果：同一 thread 内一旦某工具被批准过，
+后续模型再次发起**同名**工具调用时会复用那张旧单的批准结果 —— 一次批准等于永久放行该工具。
+
+核实结论（javap 实测 spring-ai 1.1.3 / spring-ai-alibaba 1.1.2.2）：
+
+- `ToolContext` 只有 `TOOL_CALL_HISTORY` 常量 + `getContext()`/`getToolCallHistory()`，**不带 toolCallId**；
+  且 `TOOL_CALL_HISTORY` 只由 `DefaultToolCallingManager.buildToolContext` 写入，graph 通道不产生。
+- `AgentToolNode` 常量池里的注入键只有 `_AGENT_STATE_`/`_AGENT_CONFIG_`/`_AGENT_STATE_FOR_UPDATE_`，
+  且仅对 StateAware/Function/Method 型回调注入；本项目是匿名 `ToolCallback`，三键也不注入。
+- `ToolCallRequest.builder().toolCall(tc)` 把 `tc.id()` 存进独立字段 `toolCallId`，**不写进 context map**。
+- 框架唯一能拿到当前 id 的位置是 `ToolInterceptor.interceptToolCall(ToolCallRequest, ToolCallHandler)`；
+  `AgentToolNode` 字节码 `:1452` 显示会把 `request.getContext()` 经 `putAll` 合入下游 `ToolContext`。
+
+因此**光改 `hasHitlApproval` 无法实现逐次比对**，必须补一个把 id 注入 context 的拦截器。
+
+### 改动（3 处生产代码 + 2 处测试装配）
+
+1. 新增 `company-rag-agent/.../approve/ToolCallIdInjectingInterceptor.java`：
+   读 `request.getToolCallId()`，复制一份 context 后写入自有键
+   `agentToolCallId`（`TOOL_CALL_ID_METADATA_KEY`），再 `handler.call(enriched)`。
+   - 必须复制 map：直接改 `request.getContext()` 会跨调用残留。
+   - id 缺失/空白时原样透传（`isSameAs`），不得因缺 id 中断工具调用。
+   - 本类只做透传增强，不做任何放行判定，审批判定口径仍单点在兜底门。
+   - `Interceptor` 接口有抽象方法 `getName()`，必须实现。
+2. `AgentFactory.java`：`ReactAgent.builder()` 增加 `.interceptors(new ToolCallIdInjectingInterceptor())`。
+   与 saver 同理，装配期冻结，不挂后续无法补挂。
+3. `AggregatedToolCallbackProvider.hasHitlApproval`：拿到注入的 id 时，额外要求
+   `toolCallId.equals(f.getId())`；拿不到 id 时打 `warn` 并退回原「按工具名匹配」口径。
+   **退化的只是「是哪一次调用」这一维度，不会放行任何未经批准的调用**（仍要求存在
+   同名 + APPROVED 的反馈），因此不会把 fail-open 引入原本 fail-closed 的门。
+
+### 测试与证据
+
+- 新增 `ToolCallIdInjectingInterceptorTest`（4 例：正常注入并保留原有键且不污染原 map、
+  id 缺失透传、id 空白透传、`getName()` 稳定）→ `Tests run: 4, Failures: 0`。
+- `AggregatedToolCallbackProviderTenantScopedTest` 增 2 例：id 匹配放行、
+  **id 不匹配必须拦截**（重放绕过防线）→ `Tests run: 10, Failures: 0`。
+  红灯验证：临时把 `toolCallId.equals(...)` 换成 `"call-1".equals(...)` → `Failures: 1`
+  （`hitlApprovedFeedbackForAnotherToolCallIdIsRejected` 判红），改回后转绿。
+- `AgentApprovalResumeFallbackGateIT` 同步挂上拦截器（保持与 `AgentFactory` 同源），
+  `-Pintegration-test` → `Tests run: 2, Failures: 0`，日志出现「携带 HITL 批准反馈续跑，放行执行」
+  与「按 fail-closed 拦截（未执行）」双向证据。
+  **端到端探针**：临时把比对改成 `("WRONG" + toolCallId).equals(...)` → `Failures: 1`，
+  且日志**没有**出现「缺少 toolCallId，退化为按工具名匹配」—— 证明真 graph 链路上
+  id 确实流到了工具的 `ToolContext`，走的是逐次比对分支而不是退化分支。
+- `AgentApprovalResumeProbeTest`（含 `AgentFactory` 源码契约探针）→ `Tests run: 6, Failures: 0`。
+
+### 三级结论（v19）
+
+- 🟢 **完成**：GRAPH/LLM 通道的审批放行从「按工具名」收紧为「按 toolCallId 逐次」，
+  单测 + 真 graph IT 双向证据齐全，红灯均已验证。
+- 🟡 **SYNC 通道不在本次覆盖内**：`AgentToolRegistry.executeTool(String, Map)`（MCP 适配器、
+  工作流显式调用）走同步 `createRequest + await`，该通道**没有 toolCallId 概念**，
+  仍是「调用即建单、等批准」的一次性语义，不存在跨调用复用批准的空间。
+- 🟡 **缺 id 时退化为按工具名匹配**：仅在拦截器未装配或非 graph 工具通道时发生，会打 `warn`。
+  灰度期可用该日志确认线上是否真的拿到了 id；若持续出现说明拦截器装配失效。
+- 🟡 **未纳入常规门禁**：新增拦截器单测在常规门禁内，IT 仍需 `-Pintegration-test`（T9 未决）。
+
+### 剩余缺口（v19 之后）
+
+- T4 续跑次数上限语义（正常「再次挂起」与异常「真失败」共用同一计数器）。
+- T5 `ExecuteTool` 技能脚本路径与工作目录不一致。
+- T6 审批中心页 UI 人工走查。
+- T7 文档口径订正（必须在最后做，不得把 §7 写成三十三类全部通过）。
+- T8 灰度放开 runbook；T9 集成 IT 是否纳入常规门禁；T10 走查脚本小改进；T11 推送 origin。
+- T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。

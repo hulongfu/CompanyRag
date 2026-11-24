@@ -6,6 +6,7 @@ import com.company.rag.agent.approve.AgentApprovalResumeService;
 import com.company.rag.agent.approve.AgentApprovalToolRegistry;
 import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalService;
+import com.company.rag.agent.approve.ToolCallIdInjectingInterceptor;
 import com.company.rag.agent.tool.AgentTool;
 import com.company.rag.agent.tool.AgentToolRegistry;
 import com.company.rag.agent.tool.TenantToolSource;
@@ -196,6 +197,12 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
              *
              * <p>不能用框架的 {@code HUMAN_FEEDBACK}：{@code HumanInTheLoopHook.beforeModel} 用
              * {@code getMetadataAndRemove} 读取即删除，工具执行时该键已被摘除（真机走查 D-3）。
+             *
+             * <p><b>toolCallId 逐次比对</b>：只按「工具名 + APPROVED」放行时，同一 thread 内后续
+             * 出现的同名工具调用会复用上一轮的批准结果（重放绕过）。因此当
+             * {@link ToolCallIdInjectingInterceptor} 已把本次 toolCallId 注入 ToolContext 时，
+             * 必须再要求反馈的 {@code id} 与之相等。id 取不到时（非 graph 工具通道、或拦截器未装配）
+             * 退回原口径，<b>不因此放行任何未经批准的调用</b>——缺 id 只影响「是哪一次调用」这一维度。
              */
             private boolean hasHitlApproval(ToolContext toolContext, String toolName) {
                 if (toolContext == null || toolContext.getContext() == null) {
@@ -205,8 +212,18 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
                 if (!(value instanceof InterruptionMetadata feedback)) {
                     return false;
                 }
+                Object currentCallId = toolContext.getContext()
+                        .get(ToolCallIdInjectingInterceptor.TOOL_CALL_ID_METADATA_KEY);
+                String toolCallId = currentCallId == null ? null : String.valueOf(currentCallId);
+                if (toolCallId == null || toolCallId.isBlank()) {
+                    log.warn("[APPROVAL] 工具 {} 的审批放行缺少 toolCallId，退化为按工具名匹配", toolName);
+                    return feedback.toolFeedbacks().stream()
+                            .anyMatch(f -> toolName.equals(f.getName())
+                                    && FeedbackResult.APPROVED == f.getResult());
+                }
                 return feedback.toolFeedbacks().stream()
                         .anyMatch(f -> toolName.equals(f.getName())
+                                && toolCallId.equals(f.getId())
                                 && FeedbackResult.APPROVED == f.getResult());
             }
 

@@ -8,6 +8,7 @@ import com.alibaba.cloud.ai.graph.agent.hook.skills.SkillsAgentHook;
 import com.alibaba.cloud.ai.graph.checkpoint.savers.postgresql.PostgresSaver;
 import com.alibaba.cloud.ai.graph.skills.registry.filesystem.FileSystemSkillRegistry;
 import com.company.rag.agent.approve.AgentApprovalToolRegistry;
+import com.company.rag.agent.approve.ToolCallIdInjectingInterceptor;
 import com.company.rag.agent.checkpoint.AgentGraphStateSerializer;
 import com.company.rag.agent.checkpoint.AgentTenantPostgresSaver;
 import com.company.rag.agent.tool.TenantToolCallbackProvider;
@@ -175,6 +176,8 @@ public class AgentFactory {
                 .toolCallbackProviders(merged)
                 .saver(saver)  // 挂起/续跑依赖：checkpoint 落到当前租户 schema
                 .hooks(hooks)
+                // 把本次 toolCallId 注入 ToolContext，审批兜底门才能做逐次比对（见该类 javadoc）
+                .interceptors(new ToolCallIdInjectingInterceptor())
                 .enableLogging(true)  // 启用内置日志输出，将 Agent 的思考过程、工具调用结果打印到控制台
                 .build();
 

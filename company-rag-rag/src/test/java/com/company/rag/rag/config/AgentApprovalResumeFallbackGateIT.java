@@ -14,6 +14,7 @@ import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalRequestMapper;
 import com.company.rag.agent.approve.ToolApprovalService;
 import com.company.rag.agent.approve.ToolApprovalStatus;
+import com.company.rag.agent.approve.ToolCallIdInjectingInterceptor;
 import com.company.rag.agent.checkpoint.AgentGraphStateSerializer;
 import com.company.rag.agent.checkpoint.AgentTenantPostgresSaver;
 import com.company.rag.agent.config.ApprovalProperties;
@@ -417,6 +418,9 @@ class AgentApprovalResumeFallbackGateIT {
                 .model(model)
                 .tools(List.of(callbackOf(TOOL_NAME)))
                 .hooks(List.of(HumanInTheLoopHook.builder().approvalOn(TOOL_NAME, "高危发布").build()))
+                // 与 AgentFactory 同源：必须挂上 id 注入拦截器，否则兜底门只能按工具名匹配，
+                // 本 IT 就无法证明「续跑反馈的 id 真的流到了工具的 ToolContext」
+                .interceptors(new ToolCallIdInjectingInterceptor())
                 .saver(saver)
                 .enableLogging(false)
                 .build();
