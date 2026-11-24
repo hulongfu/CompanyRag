@@ -5,6 +5,8 @@ import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
 import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
+import com.alibaba.cloud.ai.graph.checkpoint.Checkpoint;
+import com.alibaba.cloud.ai.graph.state.strategy.AppendStrategy;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
@@ -115,7 +117,9 @@ public class WorkflowInstanceService {
                 .addStateUpdate(updates)
                 .build();
         try {
-            NodeOutput out = cg.invokeAndGetOutput(resumeState(cg, inst.getGraphId(), rc, updates), rc).orElse(null);
+            OverAllState resumeState = resumeState(cg,
+                    registry.getSaver(inst.getGraphId()).get(rc), updates);
+            NodeOutput out = cg.invokeAndGetOutput(resumeState, rc).orElse(null);
 
             if (out instanceof InterruptionMetadata im) {
                 String node = resolveInterruptedNode(inst.getGraphId(), rc, im);
@@ -139,23 +143,33 @@ public class WorkflowInstanceService {
      * {@code input(checkpoint.getState())}，而 {@code input()} 只合并 {@code keyStrategies}
      * 里登记过的键，其余静默丢弃。图定义没有声明 KeyStrategy，所以直接传空 state 会让
      * checkpoint 里的 documentId / tenantContext 全部丢失，resume 后的节点只能看到空状态。
-     * 这里改为：自己读 checkpoint，把「checkpoint 状态 + 本次 updates」作为初始 data，并给
-     * 每个键登记 ReplaceStrategy，保证一个键都不会被过滤掉。</p>
+     * 这里改为：由本类读 checkpoint（在 {@code resume} 内取好后传入），把「checkpoint 状态 +
+     * 本次 updates」作为初始 data，并给每个键登记 ReplaceStrategy，保证一个键都不会被过滤掉。</p>
      *
      * <p>同时 updates 必须并入 data：框架的 {@code STATE_UPDATE} 通道只在目标节点实现
      * {@code InterruptableAction} 时才生效，本项目的审批门节点是普通 NodeAction，不走那条路。</p>
+     *
+     * <p><b>append 键必须留在基座外</b>（与 agent 侧 {@code ResumeInputs} 同源约束）：框架拿到本
+     * state 后还会把 checkpoint 再合并一次，{@code AppendStrategy} 允许重复且不去重，基座里预置过
+     * 的 append 键会被追加两遍并写回 checkpoint，多次续跑持续累积。当前 JSON 图未声明任何 append
+     * 键，故此处只为将来声明 append 键时不留隐患。</p>
      */
-    private OverAllState resumeState(CompiledGraph cg, String graphId, RunnableConfig rc,
-                                     Map<String, Object> updates) throws Exception {
+    private OverAllState resumeState(CompiledGraph cg, Optional<Checkpoint> checkpoint,
+                                     Map<String, Object> updates) {
+        Map<String, com.alibaba.cloud.ai.graph.KeyStrategy> strategies =
+                new HashMap<>(cg.getKeyStrategyMap());
+
         Map<String, Object> data = new HashMap<>();
-        registry.getSaver(graphId).get(rc)
-                .ifPresent(cp -> data.putAll(cp.getState()));
+        checkpoint.ifPresent(cp -> cp.getState().forEach((key, value) -> {
+            if (!(strategies.get(key) instanceof AppendStrategy)) {
+                data.put(key, value);
+            }
+        }));
         data.putAll(updates);
 
-        Map<String, com.alibaba.cloud.ai.graph.KeyStrategy> strategies = new HashMap<>();
+        // 未登记策略的键在框架合并时会被静默丢弃，故给基座里每个键兜底登记 ReplaceStrategy
         data.keySet().forEach(k ->
-                strategies.put(k, new com.alibaba.cloud.ai.graph.state.strategy.ReplaceStrategy()));
-        strategies.putAll(cg.getKeyStrategyMap());
+                strategies.putIfAbsent(k, new com.alibaba.cloud.ai.graph.state.strategy.ReplaceStrategy()));
 
         return new OverAllState(data).registerKeyAndStrategy(strategies);
     }
