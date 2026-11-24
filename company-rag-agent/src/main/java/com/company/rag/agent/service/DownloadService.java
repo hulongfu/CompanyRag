@@ -122,7 +122,12 @@ public class DownloadService {
         // 目录结构：baseDir/yyyyMMdd/tenant-xxx/session-xxx/filename
         String dateDir = LocalDate.now().format(DATE_FORMATTER);
         String tenantDir = "tenant-" + tenantId;
-        String sessionDir = (sessionId != null && !sessionId.isEmpty()) ? "session-" + sessionId : null;
+        // sessionId 无字符白名单（ChatRequest 仅校验非空与长度），却直接参与目录名拼接：
+        // 含 / \ .. 时 resolve 会跳出 tenant-N 目录，把文件写进其它租户可读的位置，
+        // 且生成的 fileId 带 ".." 又被 getFilePath 拒绝，文件写得出却永远下不动。
+        // 故目录片段必须与文件名同级清洗；普通 sessionId 不受影响，已下发链接保持有效。
+        String safeSessionId = sanitizeSessionId(sessionId);
+        String sessionDir = safeSessionId.isEmpty() ? null : "session-" + safeSessionId;
         
         Path filePath = buildFilePath(dateDir, tenantDir, sessionDir, safeFilename);
         
@@ -319,6 +324,26 @@ public class DownloadService {
         }
     }
     
+    /**
+     * 清理会话目录片段（保留安全字符）
+     *
+     * <p>与文件名同规则处理：sessionId 由客户端提供且入参侧无字符白名单，
+     * 分隔符会让目录越界，平台非法字符会让建目录当场失败。
+     *
+     * @return 清洗后的片段；sessionId 为空时返回空串（调用方据此不建会话子目录）
+     */
+    private String sanitizeSessionId(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return "";
+        }
+        // 白名单外一律替换：路径分隔符、控制符、Windows 非法字符（<>:"/\|?*）
+        String sanitized = sessionId.replaceAll("[^\\p{L}\\p{N}._\\-]", "_");
+        // 连续点收敛为单点，杜绝 ".." 相对段
+        sanitized = sanitized.replaceAll("\\.{2,}", "_");
+        // Windows 会静默丢弃目录名结尾的点/空格，与 fileId 里的字面量不一致，故先行剔除
+        return sanitized.replaceAll("[. ]+$", "");
+    }
+
     /**
      * 清理文件名（保留安全字符）
      */
