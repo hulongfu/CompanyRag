@@ -1428,3 +1428,113 @@ BUILD SUCCESS
 - 本轮改动未提交：新增 `ToolApprovalMetrics.java`；改动 `ToolApprovalService`、
   `ToolApprovalConverger`、`AgentApprovalResumeService`、`prometheus-rules.yml`
   及 7 个测试类（构造器适配 + 指标断言）。
+
+---
+
+## §16 计划文档 v18：T2 补一条真正穿过生产兜底门的续跑 IT
+
+### 为什么必须补（D-3 的测试空白区到底是什么）
+
+D-3（审批通过后仍被 fail-closed 拦截）当时**全部单测与两条 IT 全绿**，真机一跑却直接拦死。
+复盘后确认空白区的准确位置不是「没有集成测试」，而是**两条 IT 都不碰生产工具回调**：
+
+| 既有载体 | 真 graph | 真 saver | 真审批单表 | 真 `AggregatedToolCallbackProvider` |
+|---|---|---|---|---|
+| `AgentApprovalResumeEndToEndTest` | ✅ | ❌ 内存 | ❌ 内存 fake | ❌ 自建 `ToolCallback` |
+| `AgentApprovalResumeRealSaverIT` | ✅ | ✅ PG 容器 | ✅ | ❌ 自建 `ToolCallback` |
+| `AggregatedToolCallbackProviderTenantScopedTest` | ❌ | ❌ | ❌ | ✅ 但无链路 |
+
+兜底门（`hasHitlApproval` → fail-closed 拦截文案）长在 `AggregatedToolCallbackProvider` 里，
+而前两条 IT 的工具回调是测试自己 `new` 的、直接计数返回，**门整体不在执行路径上**；
+第三条虽然碰到门，却没有 graph、没有 saver、没有真续跑，`RESUME_FEEDBACK_METADATA_KEY`
+能否在真实 hook 消费顺序下活到工具侧，完全没被验证。三者互补后仍留下这个交叉空白。
+
+### 载体：新建 `AgentApprovalResumeFallbackGateIT`（`company-rag-rag`，`@Tag("integration-test")`）
+
+路径：`company-rag-rag/src/test/java/com/company/rag/rag/config/AgentApprovalResumeFallbackGateIT.java`
+
+放 `company-rag-rag` 而不是继续加在 `company-rag-agent`：兜底门在 rag 模块，
+而 `company-rag-agent` **不能反向依赖** `company-rag-rag`（违反铁律 R1 依赖方向）。
+故在 `company-rag-rag/pom.xml` 补 `org.testcontainers:postgresql`（test scope，版本由 BOM 管），
+装配复用 agent 模块已有的真 saver / 真执行器 / 真续跑服务。
+
+装配与 `AgentApprovalResumeRealSaverIT` 同构（真 PG 容器 + 真 `AgentTenantPostgresSaver`
++ `TenantAwareDataSource` + 真 Mapper + 真 `StreamingAgentExecutor` + 真 `AgentApprovalResumeService`），
+**唯一差别**是工具回调改由真 `AggregatedToolCallbackProvider` 产出（真 `AgentToolRegistry`
++ 真 `AgentApprovalToolRegistry` + 真 `ToolApprovalService`，`approval.enabled=true`）。
+DDL 不另抄：审批单表反射自生产唯一来源 `TenantServiceImpl.buildCreateTableSql/buildCreateIndexSql`，
+checkpoint 表取 `WorkflowDdl.build`。
+
+### 两个用例互为对照（缺一即失去判别力）
+
+1. `approvedResumeExecutesToolThroughProductionGateAndBackfillsExecuted`（放行侧）
+   首轮挂起 → 断言 `SUSPENDED`、工具零执行、**挂起点确实落在租户 schema 的 `graphthread`**
+   （否则续跑读的是内存态，结论不可迁移）、审批单 `PENDING` 且工具名匹配 →
+   `decideGraphBatch` 整批批准 → `isResumeReady` → 续跑。断言：
+   - 🔴 `toolHits == 1`：工具在续跑中**真实执行**；
+   - 执行入参含 `prod`：执行的是挂起那次的调用，不是新造一次；
+   - 🔴 任何一帧都不含 `被审批门拦截`；
+   - 末帧 `DONE` 且有 `ANSWER_DELTA`；
+   - 审批单回填 `EXECUTED` + `resume_state=DONE`。
+2. `sameGateStillBlocksWhenNoApprovalFeedbackPresent`（拦截侧）
+   取**同一个** provider 产出的回调、不携带批准反馈直接 `call`：必须返回拦截文案、
+   工具零执行。没有这条，第 1 条的「放行」可能只是因为门被写成空操作而假绿。
+
+### 红→绿验证（真实命令与失败断言）
+
+红灯做法：把 `AgentApprovalResumeService.buildConfig` 里的
+`.addMetadata(RESUME_FEEDBACK_METADATA_KEY, built)` 临时改名成 `REDLIGHT_TMP`
+（等价于回到 D-3 修复前的状态），跑同一条命令：
+
+```
+mvn -Dmaven.repo.local=D:/programFile/ai-repository -Pintegration-test \
+    -pl company-rag-rag -am -Dtest=AgentApprovalResumeFallbackGateIT \
+    -Dsurefire.failIfNoSpecifiedTests=false test
+→ Tests run: 2, Failures: 1
+  approvedResumeExecutesToolThroughProductionGateAndBackfillsExecuted <<< FAILURE!
+```
+
+即：**摘掉 D-3 修复，本 IT 立刻判红**，能真正兜住回归。随后已把该行原样改回
+（`git diff` 确认 `AgentApprovalResumeService.java` 无残留改动）。
+
+绿灯（恢复后重跑）：
+
+```
+Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 29.32 s
+-- in com.company.rag.rag.config.AgentApprovalResumeFallbackGateIT
+BUILD SUCCESS
+```
+
+日志同时出现两行，正好对上两个用例：
+`[APPROVAL] 工具 deployService 携带 HITL 批准反馈续跑，放行执行` 与
+`[APPROVAL] 工具 deployService 命中审批但未被 HITL 挂起，按 fail-closed 拦截（未执行）`，
+以及 `续跑成功回填 EXECUTED | rows=1`。
+
+### `@Tag` 排除生效验证
+
+```
+mvn -Dmaven.repo.local=D:/programFile/ai-repository -pl company-rag-rag -am \
+    -Dtest=AgentApprovalResumeFallbackGateIT -Dsurefire.failIfNoSpecifiedTests=false clean test
+→ Tests run: 0 ... BUILD SUCCESS（默认 mvn test 不执行该 IT）
+```
+
+不会把 Testcontainers 带进常规门禁。
+
+### 三级结论（v18）
+
+- 🟢 **建议** 级别完成：兜底门首次进入真 graph + 真 saver + 真审批单表的执行路径，
+  红→绿证据齐全，且附带拦截侧对照，D-3 从此有回归网。
+- 🟡 **本 IT 未纳入常规门禁**（T9 仍未决）：只在 `-Pintegration-test` 下执行，
+  默认 `mvn test` 与 pre-push 门禁都不会跑它。放开 GRAPH 灰度前建议手工跑一次。
+- 🟡 **IT 内 `provider.getToolCallbacks()` 每次调用都新建回调**（生产同样如此）：
+  用例 2 拿到的回调与图里挂的是不同实例，但门逻辑与状态无关系，不影响结论。
+
+### 剩余缺口（v18 之后）
+
+- T3 `hasHitlApproval` 增加 `toolCallId` 校验（需先核实 `ToolContext` 是否带当前 `toolCallId`）。
+- T4 续跑次数上限语义（正常「再次挂起」与异常「真失败」共用同一计数器）。
+- T5 `ExecuteTool` 技能脚本路径与工作目录不一致。
+- T6 审批中心页 UI 人工走查。
+- T7 文档口径订正（必须在最后做，不得把 §7 写成三十三类全部通过）。
+- T8 灰度放开 runbook；T9 集成 IT 是否纳入常规门禁；T10 走查脚本小改进；T11 推送 origin。
+- T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。

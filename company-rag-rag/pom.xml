@@ -74,5 +74,12 @@
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- 真 PG 集成测试：审批兜底门必须与真 checkpoint saver、真审批单表一起跑才有意义
+             （内存 fake 既不能证明挂起点能从库里读回，也不能证明 schema 路由正确；版本由 BOM 管理） -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>
