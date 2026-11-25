@@ -126,6 +126,15 @@ public class AgentFactory {
          * 1. 拦截请求，优先使用技能的指令模板来引导 LLM。
          * 2. 必要时调用 read_skill 工具读取技能的具体内容（SKILL.md）。
          * 3. 执行技能中定义的步骤（可能包含多次工具调用）
+         *
+         * <p><b>刻意不配 groupedTools（勿随手补上）</b>：框架的 SkillsInterceptor 会把
+         * groupedTools 里的工具动态加进本轮请求，并经 RunnableConfig 的
+         * {@code _DYNAMIC_TOOL_CALLBACKS_} 让 AgentToolNode 在构建期快照里找不到时直接取用执行。
+         * 这些回调不经过 {@code AggregatedToolCallbackProvider} 的审批门与审计包装，
+         * 也不在 HumanInTheLoopHook 按工具名配置的挂起集合里，等于开一条绕过审批的执行通道。
+         * 且本仓库技能 frontmatter 只有 name/description/read_when/version，
+         * 「技能→工具」根本没有机器可读来源，硬配只能凭猜测写死。
+         * 该结论由 AgentFactorySkillsHookAssemblyTest 守着，改前先读它的类注释。
          */
         this.skillsHook = SkillsAgentHook.builder()
                 .skillRegistry(skillRegistry)  // 注入 SkillRegistry
