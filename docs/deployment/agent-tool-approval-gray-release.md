@@ -82,13 +82,51 @@ IllegalStateException: Unable to find a @SpringBootConfiguration by searching pa
 
 ### 1.4 可观测性前置
 
+本机 PATH 里没有 `promtool`，但本地已有 `prom/prometheus:v2.53.1` 镜像，可直接借用其中的
+`promtool` 二进制。用 stdin 管道喂规则文件，可绕开 Docker Desktop 目录共享未授权的问题：
+
 ```bash
-# 告警规则必须已加载（含 5 条审批域告警，prometheus-rules.yml:95~160）
-promtool check rules prometheus-rules.yml
+# cwd = 仓库根目录
+docker run -i --entrypoint promtool prom/prometheus:v2.53.1 \
+  check rules /dev/stdin < prometheus-rules.yml
 ```
 
-> 🔴 **本项本轮未执行**（T1 遗留）。放开前必须补跑，且 `prometheus-rules.yml` 中
-> 审批域告警的表达式未经 `promtool` 校验，存在语法/函数不兼容的实际风险。
+**已实跑（v28 轮次，exit=0）**：
+
+```
+Checking /proc/self/fd/0
+  SUCCESS: 11 rules found
+```
+
+11 条 = 可用性 2 + 性能 2 + 容量 2 + **审批域 5**（`prometheus-rules.yml:91~161`），
+即审批域 5 条告警的 PromQL 语法、`for` 时长格式、annotation 模板函数全部通过校验。
+
+**判别力已验证**（对规则文件做临时变异、经管道送容器，仓库文件零改动）：
+
+| 变异 | 结果 |
+| --- | --- |
+| `agent_approval_pending > 10` 改成非法操作符 `~*` | `FAILED: could not parse expression: parse error: unexpected character: '~'`，exit=1 |
+| 审批组名改成与 `company-rag-availability` 重复 | `FAILED: groupname ... is repeated in the same file`，exit=1 |
+| `for: 5m` 改成 `for: 5xx` | `FAILED: unknown unit "xx" in duration "5xx"`，exit=1 |
+| annotation 里 `humanizePercentage` 改成不存在的函数 | `FAILED: function "humanizeBogus" not defined`，exit=1 |
+| 删掉某条 alert 的 `expr` 字段 | `FAILED: field 'expr' must be set in rule`，exit=1 |
+
+> 🔴 **promtool 的能力边界（必须在放开前用另一条命令兜住）**：把指标名改成根本不存在的
+> `agent_approval_pending_TYPO`，promtool **仍然返回 `SUCCESS: 11 rules found`、exit=0**。
+> 它不连接任何数据源，无法发现「规则引用的指标从未被应用暴露」——而这恰恰是审批告警
+> 唯一会**静默永久失效**的形态。该盲区由 `scripts/check-alert-metrics.sh` 对着真实
+> `/actuator/prometheus` 端点兜住（v28 起该脚本的抽取正则已扩到 `agent_approval_*`，
+> 此前只匹配 `rag_*`，审批域 7 个指标家族完全不在其覆盖面内）。放开前必须补跑：
+>
+> ```bash
+> bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus
+> # 期望 exit=0；exit=2 端点不可达；exit=3 存在规则引用但端点未暴露的指标
+> ```
+>
+> 本轮**未执行**该命令：应用未运行（`curl` 实测 `HTTP=000`，脚本按设计返回 exit=2）。
+> 静态对账已做过一轮并通过：规则里 7 个 `agent_approval_*` 引用名，与
+> `ToolApprovalMetrics` 的 Micrometer 注册名（点分名转下划线 + Timer/DistributionSummary
+> 的 `_seconds_sum/_count`、`_sum/_count` 后缀）逐一对上，无缺失。
 
 ---
 
@@ -163,7 +201,10 @@ promtool check rules prometheus-rules.yml
 
 ### 4.2 放开前必须清掉的人工待办
 
-- `promtool check rules prometheus-rules.yml` 未执行（见 1.4）。
+- ~~`promtool check rules prometheus-rules.yml` 未执行~~ → **已执行并通过**（v28，见 1.4：
+  `SUCCESS: 11 rules found`，含审批域 5 条；判别力已用 5 组变异验证）。
+  **但其盲区未闭合**：1.4 红框里的 `scripts/check-alert-metrics.sh` 仍需对着运行中的
+  应用补跑一次（本轮应用未启动，脚本返回 exit=2）。指标名写错 promtool 查不出来。
 - 多实例下 `agent_approval_pending` 聚合口径未确认（见 4.1）。
 - 若环境里存在**放开前遗留的 PENDING 审批单**，必须人工清理或决策掉，理由见 5.2 节。
 

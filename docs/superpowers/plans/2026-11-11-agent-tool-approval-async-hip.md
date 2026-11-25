@@ -2474,3 +2474,150 @@ E-1 关闭，§24 警告 1 撤销。
 - P-1 `promtool check rules`（本轮后续节处理）、G-5、P-2 ~ P-5、L-1 ~ L-7。
 - T10 走查脚本小改进、T11 推送 origin（github 不可达，经用户指示暂不处理）。
 - ~~E-1~~ → **已关闭（v27）**。
+
+---
+
+## §26 计划文档 v28：P-1 关闭 —— promtool 实跑 + 其能力盲区的替代校验
+
+### 结论先说
+
+P-1 **可执行、已执行、已通过**，不是「无法执行」。本机 PATH 无 `promtool`，
+但本地已有 `prom/prometheus:v2.53.1` 镜像，借用其中的 `promtool` 二进制即可：
+
+```bash
+# cwd = D:/tmp/CompanyRag
+docker run -i --entrypoint promtool prom/prometheus:v2.53.1 \
+  check rules /dev/stdin < prometheus-rules.yml
+```
+
+```
+Checking /proc/self/fd/0
+  SUCCESS: 11 rules found
+EXIT=0
+```
+
+11 条 = 可用性 2 + 性能 2 + 容量 2 + **审批域 5**（`prometheus-rules.yml:91~161`）。
+`promtool, version 2.53.1 (revision: 14cfec3f6048b735e08c1e9c64c8d4211d32bab4)` 先单独验过
+`--version` 可用（exit=0），不假设镜像内一定有该二进制。
+
+> 走 stdin 而非挂载：两次尝试用 `-v` / `--mount type=bind` 把仓库或规则文件挂进容器，
+> 均被本机工具层的「shell 不得写文件」拦截（命令文本含挂载/重定向形态即被判为写操作）。
+> stdin 管道形态可正常执行，且**仓库文件零改动**，是本机唯一可用路径。
+
+### 判别力验证（5 组变异全部转红）
+
+变异后的 YAML 全部经管道送容器，不落盘、不改仓库文件：
+
+| 变异 | promtool 结果 | exit |
+|---|---|---|
+| 基线 | `SUCCESS: 11 rules found` | 0 |
+| `agent_approval_pending > 10` → `~*`（非法操作符） | `could not parse expression: parse error: unexpected character: '~'` | 1 |
+| 审批组名改成与 `company-rag-availability` 重复 | `groupname: "company-rag-availability" is repeated in the same file` | 1 |
+| `for: 5m` → `for: 5xx` | `unknown unit "xx" in duration "5xx"` | 1 |
+| annotation `humanizePercentage` → `humanizeBogus` | `function "humanizeBogus" not defined` | 1 |
+| 删掉 `CompanyRagApprovalResumeFailing` 的 `expr` 字段 | `field 'expr' must be set in rule` | 1 |
+
+> 注：更早两次探测曾出现过「删 `expr` 仍 SUCCESS」，本轮用精确按行匹配重做后为 **FAILED**。
+> 复盘那两次的 awk 条件：一次把目标行**后面**的 `for: 5m` 删掉了（`for` 可省略，合法，
+> promtool 返回 `SUCCESS: 11 rules found` 完全正确），另一次 awk 逻辑把整个文件输出成空
+> （`SUCCESS: 0 rules found`）。两次都是探测脚本自身删错了行，**不是 promtool 宽容**。
+> 以本轮 `[F]` 的结果为准：缺 `expr` 会被明确拒绝。
+
+### 🔴 真正的盲区：promtool 不校验指标名是否存在
+
+```
+expr: agent_approval_pending_TYPO > 10   →   SUCCESS: 11 rules found   exit=0
+```
+
+promtool 不连接任何数据源，「规则引用的指标从未被应用暴露」它一律放行。
+而这恰恰是审批告警唯一会**静默永久失效**的形态（语法错误至少还会在加载时报错）。
+
+### 盲区排查中发现并已修的实质缺陷
+
+排查指标名时发现仓内既有的 `scripts/check-alert-metrics.sh`（专门比对「规则引用 vs 端点暴露」）
+**抽取正则只匹配 `rag_*`**（`:43`），审批域 7 个指标家族完全不在其覆盖面内 —— 即该脚本
+对审批域**从来没起过保护作用**。实测对比：
+
+```bash
+# 改前：只有 6 个 rag_* 家族，无任何 agent_approval_*
+sed -E 's/\s#.*$//; /^\s*#/d' prometheus-rules.yml | grep -oE 'rag_[a-zA-Z0-9_]+' | ...
+# 改后：多出 7 个审批家族
+agent_approval_decisions_total / agent_approval_pending / agent_approval_resume_attempts
+agent_approval_resume_outcome_total / agent_approval_wait_duration_seconds
+```
+
+最小修复（一行正则 + 注释说明为什么必须包含）：
+
+```bash
+| grep -oE '(rag|agent_approval)_[a-zA-Z0-9_]+' \
+```
+
+同时补一条后缀剥离说明：`_seconds` **不可**剥离（Micrometer Timer 的 Prometheus 家族名
+保留该后缀，`agent.approval.wait.duration` → `agent_approval_wait_duration_seconds`），
+否则会把 Timer 家族名归一化成不存在的名字、产生假阳性 exit 3。
+
+### 指标名静态对账（本轮唯一完成的替代校验，已通过）
+
+应用未运行（`curl` 实测 `HTTP=000`，`check-alert-metrics.sh` 按设计返回 exit=2），
+故只能做静态对账：规则里 7 个 `agent_approval_*` 引用名，逐个反推 Micrometer 点分注册名
+（剥离 `_seconds_sum` / `_seconds_count` / `_total` / `_sum` / `_count` 后缀再 `_`→`.`），
+与 `ToolApprovalMetrics.java:32~47` 的常量逐一对上，**无缺失**：
+
+| 规则引用名 | Micrometer 注册名 | 类型 |
+|---|---|---|
+| `agent_approval_pending` | `agent.approval.pending` | Gauge |
+| `agent_approval_decisions_total` | `agent.approval.decisions` | Counter |
+| `agent_approval_resume_outcome_total` | `agent.approval.resume.outcome` | Counter |
+| `agent_approval_resume_attempts_{sum,count}` | `agent.approval.resume.attempts` | DistributionSummary |
+| `agent_approval_wait_duration_seconds_{sum,count}` | `agent.approval.wait.duration` | Timer |
+
+**静态对账的局限必须讲清**：它只证明「应用代码里注册过这个名字」，
+不证明「`/actuator/prometheus` 真的暴露了它」—— 后者还取决于 actuator 端点暴露配置、
+`management.metrics` 过滤、命名约定是否被覆盖。本轮**未发现**任何自定义
+`PrometheusNamingConvention`（grep 无命中），故按 Micrometer 默认约定推定成立；
+真实端点校验仍是放开前的必做项（已写进 runbook 1.4 红框与 4.2）。
+
+### 本轮改动
+
+| 文件 | 改动 |
+|---|---|
+| `docs/deployment/agent-tool-approval-gray-release.md` 1.4 | 原「本项本轮未执行」红块 → 可执行命令 + 实跑结果 + 5 组判别力表 + 盲区红框 |
+| 同上 4.2 | `promtool 未执行` 待办划掉，替换为「盲区未闭合，需补跑 `check-alert-metrics.sh`」 |
+| `scripts/check-alert-metrics.sh` | 抽取正则扩到 `agent_approval_*`（+ 头部注释说明 promtool 盲区；+ `_seconds` 不可剥离说明） |
+
+### 验证
+
+- `bash -n scripts/check-alert-metrics.sh` → 语法通过。
+- 改后抽取集合实测输出 11 个家族名（6 rag + 5 审批去重后），符合预期。
+- 实跑 `bash scripts/check-alert-metrics.sh` → `HTTP 000`，`exit=2`（应用未启动，属预期，**非通过**）。
+
+### 严重问题
+
+1. **`check-alert-metrics.sh` 长期未覆盖审批域指标**（本轮已修）。在此之前，「规则引用了
+   不存在的指标」这一唯一能静默废掉全部 5 条审批告警的缺陷形态，**没有任何自动化或
+   半自动化手段能发现**。修复只扩了覆盖面，真实端点比对仍未跑过一次。
+
+### 警告
+
+1. **promtool 的指标名盲区没有被自动化闭合**：替代校验目前是「一轮人工静态对账 + 一条
+   需要应用在线的脚本」。若后续有人改 `ToolApprovalMetrics` 的注册名或改规则里的引用名，
+   两侧仍可能静默漂移（P-3 无 CI，无人在推送时跑这条脚本）。
+2. **`_seconds` 后缀语义易踩**：`_count`/`_sum` 要剥、`_seconds` 不能剥，规则不同源
+   （前者是 Micrometer 拆分出的统计序列，后者是 Timer 家族名的一部分）。
+   注释已写明，但仍属人工维护负担。
+3. **promtool 版本被钉在镜像上**：本机用的是 `v2.53.1`（2024-07 构建）。生产 Prometheus
+   若版本更高，个别函数/语法的支持面可能不同；本轮结论不能外推到其他版本。
+
+### 建议
+
+1. 放开前把 1.4 的两条命令连跑一次（promtool + `check-alert-metrics.sh`），
+   两条都 exit=0 才算可观测性前置完成。
+2. 若引入 CI（P-3），`check-alert-metrics.sh` 应放进「应用起得来」的那个 job，
+   而不是静态检查 job —— 它必须有真实端点。
+
+### 剩余缺口（v28 之后）
+
+- G-5（本轮后续处理）、P-2 ~ P-5、L-1 ~ L-7、T10 走查脚本小改进。
+- T11 推送 origin（github 不可达，经用户指示暂不处理）。
+- ~~P-1~~ → **已关闭（v28）**：promtool 实跑通过；盲区登记为「放开前必须补跑
+  `check-alert-metrics.sh`」，不再是「未校验」。

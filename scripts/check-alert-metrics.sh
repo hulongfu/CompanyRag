@@ -2,8 +2,13 @@
 # ================================================
 # 指标名自检脚本（设计 §3.4）
 #
-# 从 prometheus-rules.yml 抽取所有 rag_* 指标引用，与 /actuator/prometheus
+# 从 prometheus-rules.yml 抽取所有 rag_* 与 agent_approval_* 指标引用，与 /actuator/prometheus
 # 输出的 # TYPE 家族名集合比对，凡「规则引用但端点未暴露」→ 打印差异并以非零码退出。
+#
+# 为什么必须包含 agent_approval_*：promtool check rules 只校验 PromQL 语法与 annotation 模板，
+# 对「规则引用的指标名根本不存在」一律 SUCCESS（实测把 agent_approval_pending 改成
+# agent_approval_pending_TYPO 仍是 SUCCESS: 11 rules found）。指标名写错是审批告警唯一
+# 会静默永久失效的形态，只能靠本脚本对着真实端点兜。
 #
 # 退出码：
 #   0 = 全部规则引用指标均存在
@@ -33,14 +38,16 @@ fi
 # 形如 "# TYPE rag_llm_duration_seconds summary" -> rag_llm_duration_seconds
 grep -E '^# TYPE ' /tmp/rag-metrics.txt | awk '{print $3}' | sort -u > /tmp/rag-exposed-families.txt
 
-# ---- 3) 从规则文件提取 rag_* 引用并归并到家族名 ----
+# ---- 3) 从规则文件提取 rag_* / agent_approval_* 引用并归并到家族名 ----
 # 剥离 _bucket / _count / _sum / _max 后缀（设计 §3.4 名称归一化规则）
 # ⚠️ _total 不可剥离：Counter 在端点上暴露的家族名本身以 _total 结尾
+# ⚠️ _seconds 也不可剥离：Micrometer Timer 的 Prometheus 家族名保留该后缀
+#    （agent.approval.wait.duration → agent_approval_wait_duration_seconds_{sum,count}）
 extract_referenced() {
   # 先剔除注释（整行 # 与行内 #），否则规则文件头部注释里列举的指标名会被当成规则引用，
   # 产生"指标缺失"假阳性（实测 prometheus-rules.yml:5 的注释导致 exit 3）。
   sed -E 's/\s#.*$//; /^\s*#/d' "$RULES" \
-    | grep -oE 'rag_[a-zA-Z0-9_]+' \
+    | grep -oE '(rag|agent_approval)_[a-zA-Z0-9_]+' \
     | sed -E 's/_bucket$//; s/_count$//; s/_sum$//; s/_max$//' \
     | sort -u
 }
