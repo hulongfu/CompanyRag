@@ -11,7 +11,7 @@
 
 开关 `agent.approval.enabled` 默认 `false`（`application.yml:271`）。放开前必须完成
 第 1 节全部前置检查；放开按「单租户试点 → 观察窗口 → 全量」三档推进，
-每档的进入/退出条件见第 3 节。**回滚不是「关掉开关就完事」，见第 4 节。**
+每档的进入/退出条件见第 3 节。**回滚不是「关掉开关就完事」，见第 5 节。**
 
 ---
 
@@ -78,7 +78,7 @@ IllegalStateException: Unable to find a @SpringBootConfiguration by searching pa
 （引入自 `be06da60`，因默认 `excludedGroups=integration-test` 从未被执行过，缺陷长期不可见）。
 
 它与本方案的审批链路无关，但会让「整模块放开」的门禁命令恒定失败。
-处置建议见第 5 节。在其修复前，门禁一律用 1.2 的限定版命令。
+处置建议见第 6 节第 4 条与第 7 节。在其修复前，门禁一律用 1.2 的限定版命令。
 
 ### 1.4 可观测性前置
 
@@ -104,7 +104,7 @@ promtool check rules prometheus-rules.yml
 | `max-resume-attempts` | `AGENT_APPROVAL_MAX_RESUME_ATTEMPTS` | `3` | 同一审批轮次（按 `resume_epoch` 划断）的续跑重试上限。改后前端判定同步跟随：该值已由 `/decision` 下发 `maxResumeAttempts`（§20 v22 修复），前端不再硬编码 | `3` |
 | `resume-zombie-minutes` | `AGENT_APPROVAL_RESUME_ZOMBIE_MINUTES` | `5` | `RUNNING` 超过该时长打回 `FAILED` 并放行二次续跑。**必须大于续跑流总超时**，否则续跑还在进行就被判僵尸、放行第二条续跑 → 高危工具重复执行 | `5` |
 
-> 灰度期建议只动 `enabled`，其余三项保持默认。动 `resume-zombie-minutes` 前必须
+> 灰度期建议只动 `enabled`，其余各项保持默认。动 `resume-zombie-minutes` 前必须
 > 先确认续跑流总超时是多少，二者关系反了就是数据正确性事故。
 
 ---
@@ -150,7 +150,7 @@ promtool check rules prometheus-rules.yml
 
 | 指标（Prometheus 名） | 含义 | 健康 | 异常表现 → 处置 |
 | --- | --- | --- | --- |
-| `agent_approval_requests_created_total{mode}` | 待审批单创建数（按通道） | 随流量平稳增长 | `mode="graph"` 恒 0 → 高危工具集合为空，检查 `groupedTools` 配置；陡增 → 模型在反复重试同一工具，先查执行失败原因（§19 技能脚本路径类问题就表现为审批单增殖） |
+| `agent_approval_requests_created_total{mode}` | 待审批单创建数（按通道） | 随流量平稳增长 | `mode="graph"` 恒 0 → 高危工具集合为空，检查 `high-risk-tools` 配置与工具 `requiresApproval()`；陡增 → 模型在反复重试同一工具，先查执行失败原因（§19 技能脚本路径类问题就表现为审批单增殖） |
 | `agent_approval_decisions_total{decision}` | 生效决策数 | `approved`/`rejected` 为主 | `decision="timeout"` 占比 > 0.5（告警 `CompanyRagApprovalTimeoutRateHigh`）→ 审批基本没人看，链路形同虚设，先解决值班而非调参 |
 | `agent_approval_pending` | 当前 PENDING 总数，收敛器每 30s 刷新 | < 10 | > 10 持续 5m（`CompanyRagApprovalBacklogHigh`）→ 审批积压，120s 后会被自动拒绝 |
 | `agent_approval_wait_duration_seconds_{sum,count}` | PENDING 落单 → 决策落地均时 | 均值 < 60s | 均值 > 60（`CompanyRagApprovalWaitTooLong`）→ 等待已被超时截断，等价于「审批没人及时看」 |
@@ -165,7 +165,7 @@ promtool check rules prometheus-rules.yml
 
 - `promtool check rules prometheus-rules.yml` 未执行（见 1.4）。
 - 多实例下 `agent_approval_pending` 聚合口径未确认（见 4.1）。
-- 若环境里存在**放开前遗留的 PENDING 审批单**，必须人工清理或决策掉，理由见第 4 节。
+- 若环境里存在**放开前遗留的 PENDING 审批单**，必须人工清理或决策掉，理由见 5.2 节。
 
 ---
 
