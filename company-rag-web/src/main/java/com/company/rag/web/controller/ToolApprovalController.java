@@ -253,7 +253,9 @@ public class ToolApprovalController {
         return new ThreadDecision(threadId, first.getApprovalMode(), counts.total, counts.pending,
                 counts.approved, counts.rejected, counts.executed,
                 first.getResumeState(), first.getResumeAttempts() == null ? 0 : first.getResumeAttempts(),
-                toolApprovalService.isResumeReady(threadId));
+                toolApprovalService.isResumeReady(threadId),
+                // 上限一并下发：前端据此判「续跑已耗尽」，避免与后端可配值双轨分叉
+                toolApprovalService.maxResumeAttempts());
     }
 
     /** 一批审批单的状态计数；executed 仅用于展示，不参与 resumeReady 判定。 */

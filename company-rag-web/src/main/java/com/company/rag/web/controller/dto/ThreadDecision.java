@@ -25,6 +25,9 @@ package com.company.rag.web.controller.dto;
  * @param resumeState    续跑状态 NONE / RUNNING / DONE / FAILED
  * @param resumeAttempts 续跑尝试次数
  * @param resumeReady    是否可发起续跑（与 {@link DecideResult#resumeReady} 同源）
+ * @param maxResumeAttempts 续跑重试上限，取服务端生效配置（{@code approval.max-resume-attempts}）。
+ *                          必须下发：前端轮询靠它判断「续跑已耗尽、别再等了」，若前端自己硬编码，
+ *                          运维改配置后两边判定就会分叉。
  */
 public record ThreadDecision(
         String threadId,
@@ -36,5 +39,6 @@ public record ThreadDecision(
         int executed,
         String resumeState,
         int resumeAttempts,
-        boolean resumeReady) {
+        boolean resumeReady,
+        int maxResumeAttempts) {
 }

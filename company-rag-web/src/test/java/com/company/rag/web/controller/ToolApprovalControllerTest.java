@@ -452,6 +452,21 @@ class ToolApprovalControllerTest {
     }
 
     @Test
+    void decision_downloadsConfiguredMaxResumeAttempts() {
+        // 前端靠这个上限判「续跑已耗尽、停止轮询」。若不下发，前端只能硬编码 3，
+        // 运维改 agent.approval.max-resume-attempts 后两边判定就会分叉。
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of(
+                graphRow(1L, "call-1", ToolApprovalStatus.APPROVED)));
+        when(toolApprovalService.isResumeReady(THREAD_ID)).thenReturn(false);
+        when(toolApprovalService.maxResumeAttempts()).thenReturn(5);
+
+        ThreadDecision data = controller.decision(THREAD_ID, 7L).getData();
+
+        assertEquals(5, data.maxResumeAttempts(),
+                "🔴 上限必须取服务端生效配置，不能由前端硬编码");
+    }
+
+    @Test
     void decision_rejectsWhenThreadMissing() {
         when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of());
 

@@ -1170,7 +1170,8 @@ createApp({
         // resumeReady 由服务端唯一实现（ToolApprovalService.isResumeReady）计算，前端不自己拼条件。
         const DECISION_POLL_INTERVAL_MS = 3000;
         const DECISION_POLL_TIMEOUT_MS = 10 * 60 * 1000;
-        const MAX_RESUME_ATTEMPTS = 3;
+        // 续跑重试上限由服务端 /decision 下发（maxResumeAttempts）；此处仅为老后端未下发时的兜底值。
+        const FALLBACK_MAX_RESUME_ATTEMPTS = 3;
         // 按 threadId 各存一个定时器：一个会话可能同时有多条消息处于挂起等待审批，
         // 单例定时器会让后一条把前一条的轮询停掉，导致前一条永远等不到续跑。
         const decisionTimers = new Map();
@@ -1205,7 +1206,10 @@ createApp({
                         + encodeURIComponent(threadId));
                     if (!json || json.code !== 200 || !json.data) return;
                     const d = json.data;
-                    if (d.resumeAttempts >= MAX_RESUME_ATTEMPTS) {
+                    // 上限以服务端下发值为准；缺失（老后端）才回落本地常量，避免双轨分叉
+                    const maxAttempts = Number.isFinite(d.maxResumeAttempts) && d.maxResumeAttempts > 0
+                        ? d.maxResumeAttempts : FALLBACK_MAX_RESUME_ATTEMPTS;
+                    if (d.resumeAttempts >= maxAttempts) {
                         stopDecisionPollingFor(threadId);
                         msg.resumeHint = '';
                         msg.error = '续跑多次失败（已尝试 ' + d.resumeAttempts + ' 次），请联系管理员';
