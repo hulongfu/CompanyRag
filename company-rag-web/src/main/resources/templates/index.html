@@ -1116,7 +1116,7 @@ createApp({
                 // 已收到 DONE 说明答案完整，这种断连属于正常收尾，不能报网络错误。
                 // SUSPENDED 同理：挂起轮服务端也是立即 complete 释放线程，之后照样没有 DONE，
                 // 若此处只看 DONE，挂起轮会以「网络错误」面目出现，§7-14 的「不误报中断」就不成立。
-                if (!sawDone && !sawSuspended) throw e;
+                if (!isStreamTerminatedNormally(sawDone, sawSuspended)) throw e;
                 console.warn('SSE 连接在 DONE 后异常关闭，已按正常结束处理', e);
             }
             // 收尾：连接已断但仍有残留帧（末帧缺空行），补处理一次，避免丢掉 DONE 之后的内容
@@ -1171,7 +1171,69 @@ createApp({
         const DECISION_POLL_INTERVAL_MS = 3000;
         const DECISION_POLL_TIMEOUT_MS = 10 * 60 * 1000;
         // 续跑重试上限由服务端 /decision 下发（maxResumeAttempts）；此处仅为老后端未下发时的兜底值。
+        // ==== [FRONTEND-PURE-START] 审批轮询纯判定函数（frontend-tests 用同一份源码做断言，勿移动/删除本行锚点）====
+        /**
+         * SSE 读流抛异常时，判断是否属于「正常收尾」。
+         * 服务端发完 DONE 或 SUSPENDED 就 complete，chunked 连接可能非正常终止让 read() reject；
+         * 此时答案/挂起状态已完整送达，必须吞掉异常，否则挂起轮会被误报成「网络错误」。
+         */
+        function isStreamTerminatedNormally(sawDone, sawSuspended) {
+            return sawDone === true || sawSuspended === true;
+        }
+
         const FALLBACK_MAX_RESUME_ATTEMPTS = 3;
+
+        /**
+         * 续跑重试上限取值：服务端下发值优先，缺失或非法才回落本地常量。
+         * 灰度期「前端已更新、后端未更新」时下发字段会缺失，回落是为了不出现 undefined 比较。
+         */
+        function resolveMaxResumeAttempts(d) {
+            const n = d ? d.maxResumeAttempts : undefined;
+            return Number.isFinite(n) && n > 0 ? n : FALLBACK_MAX_RESUME_ATTEMPTS;
+        }
+
+        /** 轮询超时判定：超过 deadline 即停止轮询并给出文案。返回 null 表示未超时。 */
+        function decidePollTimeout(now, deadline) {
+            if (now <= deadline) return null;
+            return { action: 'stop', hint: '', error: '审批已超时，请重新提问' };
+        }
+
+        /**
+         * 单次 /decision 响应的轮询判定，返回 {action, hint?, error?}。
+         * action：stop=停轮询，continue=保持轮询，resume=决策齐备、发起续跑。
+         * hint 为 undefined 表示不改写当前提示文案（保持「等待审批中…」）。
+         */
+        function decidePollStep(d) {
+            if (!d) return { action: 'continue' };
+            const maxAttempts = resolveMaxResumeAttempts(d);
+            if (d.resumeAttempts >= maxAttempts) {
+                return { action: 'stop', hint: '',
+                    error: '续跑多次失败（已尝试 ' + d.resumeAttempts + ' 次），请联系管理员' };
+            }
+            if (d.resumeState === 'RUNNING') return { action: 'continue', hint: '正在继续执行…' };
+            if (d.resumeState === 'DONE') return { action: 'stop', hint: '' };
+            if (d.resumeReady !== true) return { action: 'continue' };
+            return { action: 'resume', hint: '审批已完成，正在继续执行…' };
+        }
+
+        /**
+         * 续跑流结束后的收尾判定，返回 {error?, rePoll?, refresh?}。
+         * sawDone/sawSuspended 用 === false 而非 !x：只有「明确没收到 DONE」才算中断，
+         * 字段缺失不参与判定；已有错误在身的不得再叠加第二条错误。
+         */
+        function decideResumeFollowUp(outcome, msgHasError) {
+            if (!outcome || !outcome.ok) {
+                return { error: (outcome && outcome.error) || '续跑失败，请稍后重试' };
+            }
+            if (outcome.sawDone === false && outcome.sawSuspended === false && !msgHasError) {
+                return { error: '续跑中断，未生成完整结果，请重试' };
+            }
+            if (outcome.sawSuspended === true) return { rePoll: true };
+            if (!msgHasError) return { refresh: true };
+            return {};
+        }
+        // ==== [FRONTEND-PURE-END] ====
+
         // 按 threadId 各存一个定时器：一个会话可能同时有多条消息处于挂起等待审批，
         // 单例定时器会让后一条把前一条的轮询停掉，导致前一条永远等不到续跑。
         const decisionTimers = new Map();
@@ -1196,52 +1258,38 @@ createApp({
             msg.resumeHint = '等待审批中…';
             decisionTimers.set(threadId, setInterval(async () => {
                 try {
-                    if (Date.now() > deadline) {
+                    const timeout = decidePollTimeout(Date.now(), deadline);
+                    if (timeout) {
                         stopDecisionPollingFor(threadId);
-                        msg.resumeHint = '';
-                        msg.error = '审批已超时，请重新提问';
+                        msg.resumeHint = timeout.hint;
+                        msg.error = timeout.error;
                         return;
                     }
                     const json = await apiRequest('/api/tool-approval/decision?threadId='
                         + encodeURIComponent(threadId));
                     if (!json || json.code !== 200 || !json.data) return;
-                    const d = json.data;
-                    // 上限以服务端下发值为准；缺失（老后端）才回落本地常量，避免双轨分叉
-                    const maxAttempts = Number.isFinite(d.maxResumeAttempts) && d.maxResumeAttempts > 0
-                        ? d.maxResumeAttempts : FALLBACK_MAX_RESUME_ATTEMPTS;
-                    if (d.resumeAttempts >= maxAttempts) {
+                    const step = decidePollStep(json.data);
+                    if (step.hint !== undefined) msg.resumeHint = step.hint;
+                    if (step.action === 'continue') return;
+                    if (step.error) {
                         stopDecisionPollingFor(threadId);
-                        msg.resumeHint = '';
-                        msg.error = '续跑多次失败（已尝试 ' + d.resumeAttempts + ' 次），请联系管理员';
+                        msg.error = step.error;
                         return;
                     }
-                    if (d.resumeState === 'RUNNING') {
-                        msg.resumeHint = '正在继续执行…';
-                        return;
-                    }
-                    if (d.resumeState === 'DONE') {
-                        // 答案已由服务端续跑落库，本页无需再动
+                    if (step.action !== 'resume') {
+                        // stop：DONE（答案已由服务端续跑落库，本页无需再动）
                         stopDecisionPollingFor(threadId);
-                        msg.resumeHint = '';
                         return;
                     }
-                    if (d.resumeReady !== true) return;
 
                     // 决策齐备：停掉决策轮询后由本请求接管渲染，避免并发重复续跑
                     stopDecisionPollingFor(threadId);
-                    msg.resumeHint = '审批已完成，正在继续执行…';
                     const outcome = await requestResumeChat(threadId, msg);
                     msg.resumeHint = '';
-                    if (!outcome.ok) {
-                        msg.error = outcome.error || '续跑失败，请稍后重试';
-                    } else if (outcome.sawDone === false && outcome.sawSuspended === false && !msg.error) {
-                        msg.error = '续跑中断，未生成完整结果，请重试';
-                    } else if (outcome.sawSuspended === true) {
-                        // 续跑后再次挂起（graph 会为新 tool_call 再落一批单）：继续轮询
-                        startDecisionPolling(msg, threadId);
-                    } else if (!msg.error) {
-                        await refreshLastRowId(msg);
-                    }
+                    const followUp = decideResumeFollowUp(outcome, !!msg.error);
+                    if (followUp.error) msg.error = followUp.error;
+                    else if (followUp.rePoll) startDecisionPolling(msg, threadId);
+                    else if (followUp.refresh) await refreshLastRowId(msg);
                 } catch (e) {
                     // 轮询属于辅助链路，异常只记日志，等下一轮
                     console.error('查询审批决策状态失败', e);

@@ -2621,3 +2621,122 @@ agent_approval_resume_outcome_total / agent_approval_wait_duration_seconds
 - T11 推送 origin（github 不可达，经用户指示暂不处理）。
 - ~~P-1~~ → **已关闭（v28）**：promtool 实跑通过；盲区登记为「放开前必须补跑
   `check-alert-metrics.sh`」，不再是「未校验」。
+
+---
+
+## §27 计划文档 v29：G-5 关闭（前端侧）—— 建立零依赖 JS 测试设施并出示判别力
+
+### 用户授权与选型偏离（必须先说清）
+
+本轮开工前用户批准的是「引入（如 vitest + 从 index.html 抽出的纯函数）」。
+实际落地**没有引入 vitest**，改用 Node 22 内置 `node:test` + `node:assert`：
+
+| | vitest | 最终方案 |
+|---|---|---|
+| 依赖 | 需 `npm install`，落 `node_modules` + `package-lock.json` | **零依赖** |
+| 运行 | `npx vitest run` | `node --test` |
+| 断言/用例组织 | 本用例集用到的能力 | `test()` + `assert/strict` 完全够用 |
+
+理由：被验收的是 6 个纯函数的分支逻辑，vitest 相对内置 runner 没有带来任何本用例集需要的
+能力，却会给一个纯 Java/Maven 仓库引入整个 npm 依赖树。「如 vitest」是用户给的举例而非硬性
+要求，且「不擅自引入更重的东西」是本项目既定约束，故按最小方案落地并在此登记偏离。
+npm registry 实测可达（`npm view vitest version` → `5.1.1`），**是主动不装，不是装不上**。
+
+### 核心设计：被测代码不可能是副本
+
+G-5 的真实风险不是「没有 JS 测试」，而是「写了 JS 测试但测的是副本，页面改坏不会红」。
+因此 `frontend-tests/src/pure-module.js` 不复制任何函数，而是：
+
+1. 读生产文件 `company-rag-web/src/main/resources/templates/index.html`；
+2. 按 `// ==== [FRONTEND-PURE-START]` / `[END]` 两个锚点切出纯判定块；
+3. `new Function(block + "return {...}")` 求值后交给用例断言。
+
+锚点缺失、顺序颠倒、块为空、导出名丢失 —— 四种情况全部**抛错**，绝不允许退化成空跑。
+
+### 从 index.html 抽出的 5 个纯函数（等价重构，无行为变更）
+
+| 函数 | 原位置 | 抽出的动机 |
+|---|---|---|
+| `isStreamTerminatedNormally` | `consumeSseStream` 的 `catch`（原 `if (!sawDone && !sawSuspended) throw e`） | §15 人工逐行走查修掉的误报路径，此前**零回归** |
+| `resolveMaxResumeAttempts` | 决策轮询内的上限三元式 | §20 修的下发上限，此前**零回归** |
+| `decidePollTimeout` | `Date.now() > deadline` 分支 | 10 分钟超时 |
+| `decidePollStep` | 上限耗尽 / RUNNING / DONE / 未齐备 / 齐备 五分支 | §7-14 轮询主判定 |
+| `decideResumeFollowUp` | 续跑后 `sawDone/sawSuspended` 四分支链 | 不误报中断 + 再挂起继续轮询 |
+
+调用点全部改为调用这些函数，`index.html` 的行为保持等价。逐项核对过的等价性要点：
+
+- 超时：原 `Date.now() > deadline`（严格大于）↔ 新 `now <= deadline` 返回 null，边界一致。
+- `hint`：新增 `if (step.hint !== undefined)` 守卫，`undefined` 不覆写 `msg.resumeHint`，
+  与原「未齐备分支不动 hint」一致。
+- 续跑收尾：原 `else if` 链的互斥性由 `if / else if` 消费返回值保持；
+  `msg.error` 在调用前求值（`!!msg.error`），与原链式判定中各分支读到的时点一致
+  （`msg.error` 在该 try 块内仅在收尾之后才被写，不存在中途变化）。
+- `msg.resumeHint = ''` 仍在 `requestResumeChat` 返回后统一执行，位置未动。
+
+### 用例：26 个，覆盖正常 / 边界 / 异常
+
+`cd frontend-tests && node --test` → `# tests 26  # pass 26  # fail 0`，exit=0。
+
+含三类易漏形态：非法上限（`0 / -1 / '3' / NaN / Infinity / {} / null / true` 全回落 3）、
+`undefined` 不得被当成「已正常收尾」、消息已带错误时不得叠加第二条错误。
+
+另有一条**语法守卫**：把 index.html 全部内联 `<script>` 交给 `vm.Script` 解析，
+保证这次「从页面里搬代码」的重构没有把页面改出语法错误。
+
+### 判别力证据（4 组变异，全部转红后已回滚）
+
+| 变异 | 结果 |
+|---|---|
+| `isStreamTerminatedNormally` 退回「只认 DONE」（即 §15 修复前的形态） | `not ok 4 - 正常收尾判定：SUSPENDED 后断连同样属正常` → `pass 24 / fail 1` |
+| `resolveMaxResumeAttempts` 无视下发值恒返回 3（即 §20 修复前的形态） | `not ok 7`、`not ok 14 - 决策判定：上限按服务端下发值算，本地常量 3 不得抢跑` → `pass 23 / fail 2` |
+| 破坏结束锚点 `[FRONTEND-PURE-END]` → `[ENDX]` | 整文件 `Error: index.html 缺少结束锚点 … 前端纯判定函数测试已失效`，fail |
+| 在纯函数块内注入 `function broken( {`（语法错误） | 语法守卫令整文件 fail |
+
+四组变异均只改 `index.html`，验证完 `git diff` 确认无残留；复跑回到 26/26 绿。
+
+### 严重问题
+
+1. **本轮改动的是生产前端文件**。`index.html` 净增 78 行、删 30 行，全部集中在决策轮询
+   与 SSE `catch` 两处。自动化只覆盖纯判定分支，**Vue 渲染、Element Plus 表格/按钮、
+   审批中心页决策提交、多会话定时器的真实计时行为完全未被覆盖**。语法守卫只证明「能解析」，
+   不证明「能跑对」。上线前 §7-14 的 Chrome 六检查点**仍必须真机走查一遍**，
+   不能因为有 26 个绿用例就跳过。
+
+### 警告
+
+1. **锚点是脆弱契约**。谁在纯函数块中间插入代码、或把锚点注释挪位/删掉，测试会以
+   「缺少锚点」红掉 —— 这是设计意图（宁可红也不空跑），但对不了解该契约的人是意外失败。
+   已在锚点行内写明「勿移动/删除本行锚点」并配 `frontend-tests/README.md`。
+2. **`new Function` 求值的隐式全局作用域**与页面内 `const` 同名标识符共存。当前块内
+   只引用自身定义的 5 个符号，无外部依赖；若后续往块里加入引用 `apiRequest` 等页面符号的
+   代码，测试会在求值期抛 `ReferenceError`（同样是响，不是静默）。
+3. **§7-13 生产装配侧本轮未动**。§7-13 的缺口是「生产 `AgentFactory` 创建
+   `SkillsAgentHook` 未配 `groupedTools`」，属 Java 装配问题，不是 JS 设施能覆盖的形态，
+   引入前端测试设施对它零帮助。该项状态保持「部分」。
+4. **`node --test` 需要 Node ≥ 18**（本机 v22.17.0）。CI 若引入需保证镜像 Node 版本；
+   当前无 CI（P-3），故该约束暂为口头约束。
+
+### 建议
+
+1. 若后续引入 CI（P-3），把 `cd frontend-tests && node --test` 放进**静态检查 job**
+   （不需要起后端），与 `check-alert-metrics.sh`（需要真实端点）分开放。
+2. `scripts/verify.sh` 目前不含 JS 测试。若要纳入，应确认其对 Node 缺失的环境能优雅跳过，
+   否则会把 Java 门禁绑死在 Node 上。本轮**未**改 `verify.sh`。
+
+### 本轮改动
+
+| 文件 | 改动 |
+|---|---|
+| `company-rag-web/src/main/resources/templates/index.html` | 抽出 5 个纯判定函数（锚点包裹），两处调用点改为调用；行为等价 |
+| `frontend-tests/package.json` | 新增（`type: module`，`npm test` = `node --test`，**无 dependencies**） |
+| `frontend-tests/src/pure-module.js` | 新增：锚点抽取 + 求值 + 内联脚本提取 |
+| `frontend-tests/test/approval-frontend.test.js` | 新增：26 用例（含语法守卫、抽取器自身守卫） |
+| `frontend-tests/README.md` | 新增：为何不复制代码、覆盖范围、明确的不覆盖清单 |
+
+### 剩余缺口（v29 之后）
+
+- ~~G-5 前端侧~~ → **已关闭（v29）**：§7-14 可用纯函数判定的部分已有 26 个自动化用例，
+  且对 §15 / §20 两处修复出示了「改回旧写法即红」的判别力。
+  **§7-14 整体状态仍为「部分」**：Vue 渲染与浏览器交互必须真机走查。
+- §7-13 生产装配（Java 侧，与 JS 设施无关）、P-2 ~ P-5、L-1 ~ L-7、T10 走查脚本小改进。
+- T11 推送 origin（github 不可达，经用户指示暂不处理）。

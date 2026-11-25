@@ -1,0 +1,10 @@
+{
+  "name": "company-rag-frontend-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "CompanyRag 前端纯判定函数的自动化回归（从 index.html 抽取同一段源码执行，杜绝双份实现漂移）",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
