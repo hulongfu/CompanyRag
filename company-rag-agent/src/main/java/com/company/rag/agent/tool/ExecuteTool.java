@@ -368,10 +368,28 @@ public class ExecuteTool implements AgentTool {
         if (allowedScriptRoots.isEmpty()) {
             return "未配置任何技能脚本目录，无法执行 python 脚本";
         }
+        if (resolveSkillScript(clean, allowedScriptRoots) != null) {
+            return null;
+        }
+        return "python 脚本必须位于某技能 scripts 目录且真实存在（cwd/默认工作目录/下载目录的脚本一律拒绝）：" + clean;
+    }
 
-        // 脚本候选：绝对路径直接取；相对路径按技能根与工作目录分别解析
-        // （此点已由上方 allowedScriptRoots 非空校验保证 skillBase 已配置）
-        java.io.File wd = resolveWorkingDirectory(scriptToken);
+    /**
+     * 把命令里的脚本 token 解析成「已通过信任校验」的 canonical 绝对路径，未命中返回 null。
+     * <p>
+     * 校验与执行必须共用同一套解析（{@link #rejectPythonScript} 与 {@link #runPython} 都调本方法）：
+     * 模型按 SKILL.md 的口径写「项目根相对」的 {@code {技能根}/{技能}/scripts/x.py}，
+     * 而子进程 cwd 是技能目录，若把该相对路径原样交给子进程，就会拼成
+     * {@code 技能目录/{技能根}/{技能}/scripts/x.py} 这种重复前缀而必然失败，
+     * 模型只能反复换路径重试（每次重试都是一张新审批单）。绝对化后两套口径统一。
+     *
+     * @param clean             已去引号的脚本 token
+     * @param allowedScriptRoots 信任锚：各技能 scripts 目录的 canonical 路径
+     */
+    private Path resolveSkillScript(String clean, List<Path> allowedScriptRoots) {
+        // 候选：绝对路径直接取；相对路径按技能根与工作目录分别解析
+        // （调用方已保证 skillBase 已配置）
+        java.io.File wd = resolveWorkingDirectory(clean);
         java.io.File skillBaseFile = new java.io.File(skillBaseDir());
         List<java.io.File> candidates = new ArrayList<>();
         java.io.File rawFile = new java.io.File(clean);
@@ -403,10 +421,33 @@ public class ExecuteTool implements AgentTool {
                 continue;
             }
             if (isWithinAny(real, allowedScriptRoots)) {
-                return null;
+                return real;
             }
         }
-        return "python 脚本必须位于某技能 scripts 目录且真实存在（cwd/默认工作目录/下载目录的脚本一律拒绝）：" + clean;
+        // 技能目录相对写法（如 scripts/x.py）：cwd 之外的兜底，按「技能目录名 + 相对路径」在
+        // 所有技能目录内查找，唯一命中才放行。多技能同名脚本视为歧义，fail-closed 拒绝。
+        // 信任锚不变：命中项仍必须 canonical 后落在某技能 scripts 目录内。
+        if (!rawFile.isAbsolute()) {
+            List<Path> matched = new ArrayList<>();
+            for (Path scriptsRoot : allowedScriptRoots) {
+                Path candidate = scriptsRoot.getParent().resolve(clean).normalize();
+                if (!Files.isRegularFile(candidate)) {
+                    continue;
+                }
+                try {
+                    Path real = candidate.toRealPath();
+                    if (isWithinAny(real, allowedScriptRoots) && !matched.contains(real)) {
+                        matched.add(real);
+                    }
+                } catch (IOException e) {
+                    // 忽略无法解析的候选
+                }
+            }
+            if (matched.size() == 1) {
+                return matched.get(0);
+            }
+        }
+        return null;
     }
 
     /**
@@ -442,6 +483,15 @@ public class ExecuteTool implements AgentTool {
     private String runPython(String command, String[] tokens) {
         // tokens[0] 已被 normalize 为 python 解释器路径，直接作为 argv
         String[] commandParts = tokens;
+
+        // 脚本 token 统一替换为「校验阶段已确认落在技能 scripts 内」的 canonical 绝对路径：
+        // 子进程 cwd 是技能目录，模型给的相对路径若原样传入会按 cwd 二次拼接（重复前缀必失败）。
+        // 解析失败时保持原样（校验阶段已放行，理论上不会走到这里），由子进程报错，不改变安全语义。
+        Path resolvedScript = resolveSkillScript(unquote(tokens[1]), skillScriptRoots());
+        if (resolvedScript != null) {
+            commandParts = tokens.clone();
+            commandParts[1] = resolvedScript.toString();
+        }
         log.debug("归一化后命令：{}", String.join(" ", commandParts));
 
         java.io.File workingDir = resolveWorkingDirectory(command);

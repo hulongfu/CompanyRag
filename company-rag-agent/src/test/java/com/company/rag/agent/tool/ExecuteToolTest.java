@@ -137,6 +137,94 @@ class ExecuteToolTest {
         }
     }
 
+    // ---------- T5：模型路径口径（项目根相对，带技能根前缀）与实际 cwd 一致性 ----------
+
+    /**
+     * 复现 T5：SKILL.md 教模型写「项目根相对」的 `{技能根}/{技能}/scripts/x.py`，
+     * 而 resolveWorkingDirectory 把子进程 cwd 落到技能目录。
+     * 旧实现校验阶段能用候选路径通过，但执行阶段把模型给的相对路径原样交给子进程，
+     * 于是 cwd(技能目录) + 带前缀的相对路径 拼成重复前缀 → python 报找不到文件，
+     * 模型只好反复换路径重试（每次重试都是一张新审批单）。
+     */
+    @Test
+    void skillScriptWithSkillRootPrefixedPath_reallyExecutes() throws IOException {
+        String python = localPythonOrSkip();
+        Path root = Files.createTempDirectory("skill-root");
+        try {
+            Path script = newSkillScript(root, "calculator", "probe_cwd.py");
+            Files.writeString(script,
+                    "import os\nprint('SCRIPT_OK')\nprint('CWD=' + os.path.basename(os.getcwd()))\n",
+                    StandardCharsets.UTF_8);
+            ExecuteTool tool = skillTool(root);
+            ReflectionTestUtils.setField(tool, "pythonExecPath", python);
+            String prefix = root.getFileName().toString();
+
+            String out = tool.executeCommand("python " + prefix + "/calculator/scripts/probe_cwd.py");
+
+            assertTrue(out.contains("SCRIPT_OK"),
+                    "带技能根前缀的相对脚本必须真的能执行（旧实现会拼成重复前缀），实际：" + out);
+            assertTrue(out.contains("CWD=calculator"),
+                    "cwd 仍应是技能目录（脚本相对资源口径不变），实际：" + out);
+        } finally {
+            deleteRecursively(root.toFile());
+        }
+    }
+
+    /**
+     * 回归保护：模型写「技能目录相对」的 `scripts/x.py` 形态也必须照旧可执行。
+     */
+    @Test
+    void skillScriptWithSkillRelativePath_reallyExecutes() throws IOException {
+        String python = localPythonOrSkip();
+        Path root = Files.createTempDirectory("skill-root");
+        try {
+            Path script = newSkillScript(root, "calculator", "probe_cwd.py");
+            Files.writeString(script, "print('SCRIPT_OK')\n", StandardCharsets.UTF_8);
+            ExecuteTool tool = skillTool(root);
+            ReflectionTestUtils.setField(tool, "pythonExecPath", python);
+
+            String out = tool.executeCommand("python scripts/probe_cwd.py");
+
+            assertTrue(out.contains("SCRIPT_OK"),
+                    "技能目录相对脚本必须照旧可执行，实际：" + out);
+        } finally {
+            deleteRecursively(root.toFile());
+        }
+    }
+
+    /** 安全边界：技能目录相对写法不得成为越权通道（../ 穿越、多技能同名歧义）。 */
+    @Test
+    void skillRelativeScript_doesNotWidenTrustAnchor() throws IOException {
+        Path root = Files.createTempDirectory("skill-root");
+        try {
+            newSkillScript(root, "calculator", "calculator.py");
+            // 技能根之外、但位于技能目录祖先的脚本
+            Files.writeString(root.resolve("outside.py"), "print('evil')", StandardCharsets.UTF_8);
+            ExecuteTool tool = skillTool(root);
+
+            // ../ 穿越出 scripts 目录 → 必须拒绝
+            String traversal = (String) ReflectionTestUtils.invokeMethod(tool, "rejectUnsafePath",
+                    "python scripts/../outside.py");
+            assertNotNull(traversal, "../ 穿越出技能 scripts 目录应被拒绝");
+
+            // 同名脚本存在于两个技能 → 歧义，fail-closed 拒绝
+            newSkillScript(root, "file-manager", "calculator.py");
+            String ambiguous = (String) ReflectionTestUtils.invokeMethod(tool, "rejectUnsafePath",
+                    "python scripts/calculator.py");
+            assertNotNull(ambiguous, "多技能同名脚本属歧义，应拒绝而不是任选其一");
+        } finally {
+            deleteRecursively(root.toFile());
+        }
+    }
+
+    /** 本机没有可用 Python 解释器时跳过（与既有「不 spawn python」的取舍一致）。 */
+    private static String localPythonOrSkip() {
+        String python = "D:/programFile/Python/python.exe";
+        org.junit.jupiter.api.Assumptions.assumeTrue(new File(python).isFile(),
+                "本机无 " + python + "，跳过真实执行用例");
+        return python;
+    }
+
     /**
      * 复现生产 bug：Windows 反斜杠绝对路径的 python 命令被 parseCommand 破坏导致误拒。
      * 正斜杠路径放行（基线），反斜杠路径修复前会被拒（parseCommand 把 \ 当转义符剥除）。
