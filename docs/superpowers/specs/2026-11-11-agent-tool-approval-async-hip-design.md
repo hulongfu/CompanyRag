@@ -1,8 +1,8 @@
 # Agent 工具审批异步化（方案 C：图挂起 + 框架原生 HITL）— 设计文档
 
-- 日期：2026-11-14（**v3.15**）
+- 日期：2026-11-14（**v3.16**）
 - 状态：**设计中，未实施**。框架能力已反编译实证，**Task 1 的 11 个探针已实跑全绿**（`AgentFrameworkHooksProbeTest`，v3.14）；**Task 2（租户 DDL 双轨）已实施完成并实跑绿**（v3.15）。探针总表 **13 项 = 12 项实施前必跑（P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′/P14/P15/P16/P17）+ 1 项降级回归（P2d）**；另有 P6′ 实施后回归，不计入本表。其中 **P1/P2a/P2c/P4′/P5′/P7′/P14/P15/P16/P17 为 P0（10 项）**，P2b/P3′ 为高优先级但非阻断（P3′ 已降为回归断言，v3.6；P16/P17 为 v3.7 修 R1/R2 新增，v3.8 收窄 P16 边界为「写入侧 + 传递侧」）
-- 本文取代 v2 与 v3；v1→v2→v3→v3.1→v3.2→v3.3→v3.4→v3.5→v3.6→v3.7→v3.8→v3.9→v3.10→v3.11→v3.12→v3.13→v3.14→v3.15 的全部缺陷与修订见 §12 修订记录。**修订依据全部内联在 §12，不依赖任何外部评审文件**（历史评审文档未纳入版本管理）
+- 本文取代 v2 与 v3；v1→v2→v3→v3.1→v3.2→v3.3→v3.4→v3.5→v3.6→v3.7→v3.8→v3.9→v3.10→v3.11→v3.12→v3.13→v3.14→v3.15→v3.16 的全部缺陷与修订见 §12 修订记录。**修订依据全部内联在 §12，不依赖任何外部评审文件**（历史评审文档未纳入版本管理）
 - 前置依赖：§2.4 的 **12 项实施前探针**必须先全部跑通（运行时 classpath），任一 P0 不成立即回退方案 A
 
 ## 1. 背景与问题
@@ -1395,7 +1395,7 @@ CREATE INDEX IF NOT EXISTS idx_%1$s_tool_approval_thread
 
 **执行路径必须改造（v3 只改了 DDL 文本，未处理执行路径，会静默失败）**。`SchemaMigrationConfig.migrateToolApprovalTable` 现状：
 
-- `:269-296` 一个 text block 内含 `CREATE TABLE` + 索引 + RLS + POLICY + GRANT，**一次 `jdbcTemplate.execute(ddl)` 整串提交**（新增 7 条 ALTER 会并入同一串）；
+- `:269-296` 一个 text block 内含 `CREATE TABLE` + 索引 + RLS + POLICY + GRANT，**一次 `jdbcTemplate.execute(ddl)` 整串提交**（新增 **8** 条 ALTER 会并入同一串，v3.16 修 I2）；
 - `:256` `try` 包住**整个 for 循环**、`:302` `catch` 在循环外 → 任一 schema 抛异常会**跳出循环，后续所有租户 schema 全部跳过**；
 - `isOwnerPrivilegeError`（`:302-306` + `:522-538`）匹配 `"permission denied"` → 42501 降为 **warn**、启动不失败、**列没加上且无任何阻断**；
 - 本 runner **无** `information_schema.columns` 列存在性检查（对比同文件 `:55-62`、`:133-138` 的其他 runner 有）。
@@ -1404,7 +1404,7 @@ CREATE INDEX IF NOT EXISTS idx_%1$s_tool_approval_thread
 
 1. **per-schema try/catch**：把 `try` 移进 for 循环内，单个租户失败不中断其余租户；失败要 `log.error` 并**汇总**，循环结束后统一决定是否 fail-fast。
 2. **逐条执行**：把 text block 拆成语句列表，逐条 `execute`，失败时能定位到具体语句（整串提交无法定位）。
-3. **列存在性校验 fail-fast**：迁移后查 `information_schema.columns` 断言 **7 个**新列（含 `resume_started_at`）齐全；缺失即抛异常终止启动（**不允许**降 warn 后继续跑）。
+3. **列存在性校验 fail-fast**：迁移后查 `information_schema.columns` 断言 **8 个**新列（含 `resume_started_at`、`resume_epoch`）齐全；缺失即抛异常终止启动（**不允许**降 warn 后继续跑）。（v3.16 修 I1：原写 7 个，T4 引入 `resume_epoch` 后实为 8 个，以代码为准）
 4. **`isOwnerPrivilegeError` 不适用于本 runner**：`tool_approval_request` 的迁移失败属阻断，不得降级为 warn。
 
 另一侧 `TenantServiceImpl.buildCreateTableSql` 有 **23 个 `%s` 实参计数硬约束**（`:185-326`，实测 23 个占位符 / 23 个实参），新增带 `%s` 的语句必须同步补参，否则 `MissingFormatArgumentException`；`TenantServiceImplSchemaTest.java:94-109` 只断言表名/策略名/无残留 `%s`，**无任何列名或跨文件一致性断言**。
@@ -1413,11 +1413,11 @@ CREATE INDEX IF NOT EXISTS idx_%1$s_tool_approval_thread
 
 | 位置 | 风格 | 现状 | 本次改造 |
 |---|---|---|---|
-| `SchemaMigrationConfig.migrateToolApprovalTable` | `%1$s`（单实参复用） | `:270-296` 一个 text block + `formatted(schemaName)` | 7 条 ALTER + 2 个索引全部用 `%1$s`，实参仍只有 1 个，**计数不变** |
-| `TenantServiceImpl.buildCreateTableSql` | `%s`（顺序实参） | `:185-326`，**23 占位 / 23 实参** | 只加 7 条 ALTER（索引归索引段）→ 新增 **7 个占位符** → 23 → **30** |
-| `TenantServiceImpl.buildCreateIndexSql` | `%s`（顺序实参） | `:351-377`，**24 占位 / 24 实参** | 新增 **2 个**索引（`idx_%s_tool_approval_toolcall`、`idx_%s_tool_approval_thread`），每个索引名 + 表名各 1 个 `%s` → 新增 **4 个占位符** → 24 → **28** |
+| `SchemaMigrationConfig.migrateToolApprovalTable` | `%1$s`（单实参复用） | `:270-296` 一个 text block + `formatted(schemaName)` | **8** 条 ALTER + 2 个索引全部用 `%1$s`，实参仍只有 1 个，**计数不变**（v3.16 修 I2：ALTER 条数 7 → 8） |
+| `TenantServiceImpl.buildCreateTableSql` | `%s`（顺序实参） | `:185-326`，**23 占位 / 23 实参** | 只加 **8** 条 ALTER（索引归索引段）→ 新增 **8 个占位符** → 23 → **31**（v3.16 修 I2：原写「7 条 → 30」，T4 引入 `resume_epoch` 后实为 8 条；实测 `:185-327` 段 **31 占位**、`:328-336` 实参 **31 个**，成对成立） |
+| `TenantServiceImpl.buildCreateIndexSql` | `%s`（顺序实参） | `:351-377`，**24 占位 / 24 实参** | 新增 **2 个**索引（`idx_%s_tool_approval_toolcall`、`idx_%s_tool_approval_thread`），每个索引名 + 表名各 1 个 `%s` → 新增 **4 个占位符** → 24 → **28**（实测 `:364-389` 段 **28 占位**、`:390-397` 实参 **28 个**，与预测一致） |
 
-**合计新增 11 个 `%s`（建表段 7 + 索引段 4）**，与「7 条 ALTER + 2 个索引」一一对应，**不存在 9 或 32 的口径**（v3.7 修 R3：v3.6 的 `:1240` 写 30/26、`:1258` 写「9 个 `%s` → 32」，两处互相矛盾且都与实际不符）。
+**合计新增 12 个 `%s`（建表段 8 + 索引段 4）**，与「**8** 条 ALTER + 2 个索引」一一对应（v3.16 修 I2：原写「合计 11 个（7 + 4）」随 `resume_epoch` 一并订正），**不存在 9 或 32 的口径**（v3.7 修 R3：v3.6 的 `:1240` 写 30/26、`:1258` 写「9 个 `%s` → 32」，两处互相矛盾且都与实际不符）。
 
 ```java
 // TenantServiceImpl.buildCreateTableSql 内，紧随 tool_approval_request 建表语句之后插入（7 个 %s）
@@ -1603,11 +1603,13 @@ CREATE INDEX IF NOT EXISTS idx_%s_tool_approval_thread
 8. **并发幂等**：同一 threadId 并发 decide，只有一次成功；并发 resume 只有一次抢占成功（threadId 整体抢占），工具不重复执行。
 9. **补偿回滚**：resume 失败时 `status` 保持 `APPROVED`、`resume_state='FAILED'`（可重试），不留「已批准但永不续跑」的悬挂单。
 10. **resume API 负向断言**：HITL 场景下 `.resume()` / `.withResume()` 必抛 `IllegalArgumentException("Human feedback metadata must be of type InterruptionMetadata.")`；**同时断言 workflow 普通门节点的 `.resume()` 不抛**（防止禁令被过度泛化）。
+    > **v3.16 修 I5**：后半条「workflow 普通门节点 `.resume()` **不抛**」**当前无自动化载体**（`AgentFrameworkHooksProbeTest.p3prime_resumePreconditionsAndResumeFlagBan` 只断言了「必须抛」前半条）。缺口编号 **G-1**，补齐前不得把本项判为完全覆盖。
 11. **整批约束**：只提交部分 `decisions` 时接口 400 拒绝；若强行续跑，`validateFeedback` 返回 false 重新挂起（断言不重复落 PENDING 单）。
+    > **v3.16 修 I5**：后半条「强行续跑时 `validateFeedback` 重新挂起且**不重复落 PENDING 单**」**当前无自动化载体**（`ToolApprovalControllerTest.decide_rejectsPartialCoverage_ofPendingBatch` / `decide_rejectsDuplicatedToolCallId` 只覆盖 `/decide` 的 400 前半条；后半条需绕过 400 才触达）。缺口编号 **G-2**，补齐前不得把本项判为完全覆盖。
 12. **总开关**：`agent.approval.enabled=false` 时零挂起、`AgentApprovalToolRegistry` 返回空集。
 13. **skillsHook 不丢**：默认配置下 `SkillsAgentHook` 仍生效（技能可被调用）。
 14. **前端收尾语义**：`SUSPENDED` 时前端不误报「回答中断」，且转入 `decision` 轮询而非停止轮询。
-15. **DDL 一致性**：`SchemaMigrationConfig` 与 `TenantServiceImpl` 两份 DDL 的**列名集合、索引名集合**逐项一致（不只是表名/策略名）；对存量 schema 执行 `ADD COLUMN IF NOT EXISTS` 后 **7 个**新列存在；`information_schema.columns` 校验失败时启动**必须失败**（不得降 warn）。
+15. **DDL 一致性**：`SchemaMigrationConfig` 与 `TenantServiceImpl` 两份 DDL 的**列名集合、索引名集合**逐项一致（不只是表名/策略名）；对存量 schema 执行 `ADD COLUMN IF NOT EXISTS` 后 **8 个**新列存在（v3.16 修 I1：原写 7 个）；`information_schema.columns` 校验失败时启动**必须失败**（不得降 warn）。
 16. **DDL 不中断**：模拟第 1 个租户 schema 迁移抛异常，断言后续租户 schema **仍被迁移**（per-schema try/catch 生效）。
 17. **脱敏唯一出口**：构造含密钥的参数，断言 ① `APPROVAL_REQUIRED` 事件的 `frames[].redactedArguments` 已脱敏；② 同一挂起帧只产出**一条** `APPROVAL_REQUIRED`（无重复事件）；③ `StreamingAgentExecutor` 源码不出现 `ToolFeedback` / `getArguments`（可用架构测试断言 import 白名单）。
 18. **threadId 字符安全**：`sessionId` 含 `/`、`.`、`%`、中文时，decide / decision / resume 三个接口均正常工作（body/query 传参 + 结构白名单校验），不出现路径截断或 400 之外的异常。**注意 v3.3 已不内嵌 sessionId，本用例实际验证的是「sessionId 任意字符不影响 threadId 生成与传参」**。
@@ -1698,10 +1700,10 @@ CREATE INDEX IF NOT EXISTS idx_%s_tool_approval_thread
 | web | `templates/index.html`：消费 `APPROVAL_REQUIRED`/`SUSPENDED`；`sawDone` 判定；`SUSPENDED` 后切 `decision` 轮询并自动发起 resume；工具卡状态 | 改 |
 | web | `templates/approval-center.html`：工具表格**新增 status 列**（`:46-71` 当前无此列）、GRAPH 单隐藏逐单 approve/deny 按钮（`:339/356`）改走整批决策、按 `approval_mode` 分流文案、`:341` 文案更正；doc 发布历史 tab（`:119-121`/`:620`）**不改** | 改 |
 | bootstrap | `SchemaMigrationConfig`：`tool_approval_request` **+7 列**（含 `resume_started_at`）；**per-schema try/catch + 逐条执行 + 列存在性 fail-fast**，本 runner 不降 warn | 改 |
-| tenant | `TenantServiceImpl`：同 DDL 同步改（`buildCreateTableSql` 实参 **23 → 30**，+7 条 ALTER；`buildCreateIndexSql` **24 → 28**，+2 个索引共 4 个 `%s`；**合计新增 11 个 `%s`**，见 §6.3 对照表。**必须补 `idx_%s_tool_approval_toolcall` 唯一索引**，v3.6 漏建该索引导致跨文件一致性测试必挂） | 改 |
+| tenant | `TenantServiceImpl`：同 DDL 同步改（`buildCreateTableSql` 实参 **23 → 31**，+**8** 条 ALTER；`buildCreateIndexSql` **24 → 28**，+2 个索引共 4 个 `%s`；**合计新增 12 个 `%s`**，见 §6.3 对照表。**必须补 `idx_%s_tool_approval_toolcall` 唯一索引**，v3.6 漏建该索引导致跨文件一致性测试必挂。v3.16 修 I2：原写 30/+7/合计 11，随 T4 新增 `resume_epoch` 订正为 31/+8/合计 12） | 改 |
 | 测试 | §7 **三十三类**（v3.5 新增 28~32 五项；v3.9 新增 33 项「resume 端点 SSE 兜底与返回类型」）+ §8 **十二项实施前探针**（P1/P2a/P2b/P2c/P3′/P4′/P5′/P7′/P14/P15/P16/P17）+ 1 项附带测量 + P2d/P6′ 实施后回归 | 新增 |
 | 测试 | `StreamingAgentExecutorStreamTest`（**5 处** `executeStream(...)`：`:115/247/273/307/335`）、`RagAgentServiceStreamTest`（**7 处** `processWithHistoryStream(...)`：`:96/113/127/139/154/172/187` + **9 处** `executeStream(...)` mock matcher：`:88/123/135/149/159/169/174/181/192`）与 `ChatControllerStreamTest`（**11 处** `processWithHistoryStream(...)`：`:100/112/122/134/145/154/164/170/247/278/321`，web 模块）因签名扩参必须同步改（§5.4.3.2），**合计 32 处** | 改 |
-| 测试 | **DDL 跨文件一致性测试单列（v3.4，Y8）**：新增 `ToolApprovalDdlConsistencyTest`，解析 `SchemaMigrationConfig` 与 `TenantServiceImpl` 两份 DDL 文本，断言 `tool_approval_request` 的**列名集合（含 7 个新列）与索引名集合逐项相同**。现有 `TenantServiceImplSchemaTest:94-102` 只断言表名/策略名/无残留 `%s`，**无法防列名漂移**，不能替代 | 新增 |
+| 测试 | **DDL 跨文件一致性测试单列（v3.4，Y8）**：新增 `ToolApprovalDdlConsistencyTest`，解析 `SchemaMigrationConfig` 与 `TenantServiceImpl` 两份 DDL 文本，断言 `tool_approval_request` 的**列名集合（含 8 个新列，v3.16 修 I1）与索引名集合逐项相同**。现有 `TenantServiceImplSchemaTest:94-102` 只断言表名/策略名/无残留 `%s`，**无法防列名漂移**，不能替代 | 新增 |
 | 测试 | `GraphCoreApiProbeTest.java:130`：去掉 `\|\| true` 恒真断言、修正 `isAssignableFrom` 方向（当前不构成任何约束）。**实施前必须先修**，否则 P1 探针结论不可信（Y6）。文件实际路径：`company-rag-workflow/src/test/java/com/company/rag/workflow/engine/GraphCoreApiProbeTest.java`。**✅ v3.10 已修完并实跑通过**（1 用例 0 失败），本条转为「已闭环」记录 | 改 |
 
 **熔断门控在 resume 链路的落点（v3.10 修 B3）**：`CallNotPermittedException` 只由 `RagAgentService.java:252-255` 的手动门控抛出（`circuitBreaker.tryAcquirePermission()` 失败即抛），而 resume 链路**不经** `processWithHistoryStream(...)`，故 v3.9 在 resume 端点登记 `catch (CallNotPermittedException)` 时**没有异常来源**。两种收法只能选一，本方案选 A：
@@ -1760,7 +1762,11 @@ CREATE INDEX IF NOT EXISTS idx_%s_tool_approval_thread
 1. §8 **十二项实施前探针**（含 P1/P2a/P2c/P4′/P5′/P7′/P14/P15/P16/P17 十个 P0）全部通过（**前置门槛**，运行时 classpath）；P2d/P6′ 为实施后回归。
 2. 受影响模块 `mvn -o test-compile` 通过（签名扩参会让既有 matcher 编译失败，`compile` 不足以暴露，见 §5.4.3.2）。
 3. scoped 单测：`ToolApprovalServiceTest`、`NodeOutputMapperTest`（新增 `InterruptionMetadata` 用例 + 脱敏断言）、`ToolApprovalStatus` 状态机、新增 resume 相关单测（含 §7 第 33 项的**五项断言**：**建流前失败按两条出口分别断言**（校验失败 HTTP 403/500、降级 HTTP 200 + body `code`，v3.10 修 B1）、断连不落库、异常不穿透、`finally` 清上下文、**⑤ 熔断建流即归还许可**（`resume(...)` 返回后立即用 `CircuitBreaker.Metrics` 断言 `onSuccess` 已同步记账、不等 DONE；建流异常走 `onError` 使 `getNumberOfFailedCalls()` 递增，v3.11 修 D1））、`ToolApprovalDdlConsistencyTest`、改造后的 `StreamingAgentExecutorStreamTest`、`RagAgentServiceStreamTest` 与 `ChatControllerStreamTest` 全绿。
+
+   > **v3.16 修 I3（执行口径，非设计变更）**：上述五项断言中，「异常不穿透」与「`finally` 清上下文」两项当前**只有 Service 层等价断言**（`AgentApprovalResumeServiceTest.resume_appliesSnapshotForOwnQueriesAndClearsThreadContextOnExit`、`AgentApprovalResumeServiceTest.resume_clearsThreadContextEvenWhenAuthorizationFails`），**Controller 层（`ChatController.resume()` 的 `finally` 清理、SSE 流内异常不落到 `GlobalExceptionHandler`）尚无任何正向断言**。故本项应表述为「**实质满足、两项子断言待补 Controller 层载体**」，**不得**表述为「§7-33 五项断言全绿」。补齐前 G-4 保持打开（缺口清单见计划文档 §23 v25）。
 4. 集成测试 §7 **第 2~33 项**（共 32 项）通过。**第 1 项（§8 十二项实施前探针组）不在本项范围**：它是探针，已单列在验收第 1 项「十二项实施前探针」中，不重复计入（v3.8 修 Y5；v3.9 修 G1 更正括注——原写「P1 挂起帧可见性」实为 §8 第 1 项，§7 第 1 项是整组探针；v3.9 新增第 33 项后同步为 2~33）。
+
+   > **v3.16 修 I4（门禁归属，非设计变更）**：本项 32 项中，**§7-2/5/6/8/28/29/30 共 7 项**的载体是 Testcontainers 集成 IT，需 `-Pintegration-test` 才执行，**日常 `scripts/verify.sh`（第 6 项门禁）不含集成 IT**。按 T9 决策，这 7 项归**灰度前门禁**（runbook `docs/deployment/agent-tool-approval-gray-release.md` 第 1.2 节白名单命令），不得表述为「每次推送前已验证」；其余 25 项由日常门禁覆盖。
 5. 全链路走读：`APPROVAL_REQUIRED`（一条事件带整批 `requestIds`/`frames`）→ 前端 awaiting → 整批 decide → `decision` 轮询 `resumeReady` → 新 SSE resume → 答案落库闭环。
 6. 门禁 `scripts/verify.sh` 实跑 exit=0。`VERIFY_BASE` 由 `.githooks/pre-push:26-28` 从 stdin 的 `<remote_oid>` 注入；手工执行时回退 `@{upstream}`（`scripts/verify.sh:48`），不能表述为「当前 tip」。
 
@@ -2262,3 +2268,17 @@ Task 2（租户 DDL 双轨）已实施完成，窄跑全绿 + `scripts/verify.sh
 **新增构建约束**：workflow 通过**仓库 jar** 依赖 tenant，跨模块改 tenant 后须先 `mvn -o -pl company-rag-tenant -am -DskipTests install`，否则窄跑 workflow 报 `ClassNotFoundException: com.company.rag.tenant.db.TenantAwareDataSource`（`-am` 只编不装）。
 
 **未变更**：探针 13 项 / 实施前 12 项 / P0 10 项、§7 三十三类、§11 32 项、32 处签名影响、`ResumeStream` 5 字段、方案 C 主链路结论。**本轮无新增依赖**。
+
+### v3.15 → v3.16（T4~T7 落地后的文档口径订正，无设计变更）
+
+本轮修订**全部由实码回查驱动**：spec 的 DDL 计数停留在 Task 2 时点，T4 引入 `resume_epoch` 后未同步；另有一项验收口径需按实际验证层级下调。**不改任何代码**。
+
+| 级别 | 项 | 实证 | 修订 |
+|---|---|---|---|
+| 🟡 I1 | **新列数是 8 不是 7**。spec 三处写「7 个新列」（§6.3-3 fail-fast 校验、§7-15 DDL 一致性、§9 测试行），漏了 T4 为修「决策延迟误杀」新增的 `resume_epoch` | 代码唯一来源 `SchemaMigrationConfig.java:310-312` 的 `TOOL_APPROVAL_NEW_COLUMNS` 实测 **8 项**：`tool_call_id`/`thread_id`/`approval_mode`/`resume_state`/`resume_attempts`/`resume_epoch`/`resume_started_at`/`query_text`；`ToolApprovalDdlConsistencyTest` 亦按 8 列断言且实跑绿 | 三处统一改为 **8 个新列**，显式点名 `resume_epoch`；**以代码为准，代码不改** |
+| 🟡 I2 | **建表段占位符是 31 不是 30，合计新增是 12 不是 11**。§6.3 对照表与 §9 tenant 行均按「7 条 ALTER → 23+7=30、合计 +11」登记 | 实测 `TenantServiceImpl`：建表段 `:185-327` **31 个 `%s`**、实参 `:328-336` **31 个 `schemaName`**（成对成立，无 `MissingFormatArgumentException`）；索引段 `:364-389` **28 个**、实参 `:390-397` **28 个**（与 spec 预测一致）；建表段 `ADD COLUMN IF NOT EXISTS` 实测 **8 条** | 建表段 23 → **31**（+8）、索引段 24 → **28**（+4，不变）、**合计新增 12 个 `%s`**；§9 tenant 行同步为 31/+8/合计 12。**注**：v3.15 的「实测 30/30」是 Task 2 时点的真实值，非笔误，随 T4 失效 |
+| 🟡 I3 | **§11-3 对 §7-33 五项断言的满足程度被高估**。§11-3 要求五项断言全绿，其中「流内异常不穿透」与「`finally` 清上下文」实际只有 **Service 层**等价断言 | `AgentApprovalResumeServiceTest.resume_appliesSnapshotForOwnQueriesAndClearsThreadContextOnExit`（`:427`）与 `resume_clearsThreadContextEvenWhenAuthorizationFails`（`:440`）覆盖 Service 侧；`ChatControllerResumeHttpTest` 现有 8 个用例（`:106` 跨租户 403、`:121` 跨用户 403、`:136` 单不存在 403、`:155` `query_text` 缺失 500、`:172` 熔断打开 200+body code、`:193` 池满 200+body code、`:207` 缺租户头 400、`:221` 透传鉴权信息）**全部集中在建流前两条出口**，**无任何**「流内异常不穿透到 `GlobalExceptionHandler`」或「端点返回后请求线程 `TenantContext` 已清理」的正向断言 | §11-3 追加执行口径说明：该两项表述为「**实质满足、两项子断言待补 Controller 层载体**」，**不得**称「§7-33 五项断言全绿」；缺口 `G-4` 保持打开，载体与补齐方案见计划文档 §23 v25 |
+| 🟢 I4 | **§11-4 的 32 项未区分门禁归属**，易被读成「32 项每次推送前都已验证」 | 其中 §7-2/5/6/8/28/29/30 共 **7 项**载体是 Testcontainers 集成 IT，需 `-Pintegration-test` 才执行；日常 `scripts/verify.sh`（验收第 6 项门禁）不含集成 IT（T9 决策已登记于计划文档与灰度 runbook） | §11-4 追加门禁归属限定：该 7 项归**灰度前门禁**（`docs/deployment/agent-tool-approval-gray-release.md` 第 1.2 节白名单命令），其余 25 项由日常门禁覆盖；**32 项计数不变** |
+| 🟢 I5 | **§7-10 / §7-11 各含一条「后半条」子断言无自动化载体**，条目本身以整体待验口径书写，易被读成已闭环 | §7-10 后半条「workflow 普通门节点 `.resume()` **不抛**」无载体（缺口 G-1，探针 `p3prime_resumePreconditionsAndResumeFlagBan` 只断言前半条）；§7-11 后半条「强行续跑时 `validateFeedback` 重新挂起且不重复落 PENDING 单」无载体（缺口 G-2，`ToolApprovalControllerTest` 两支只覆盖 `/decide` 的 400） | 两条项下各加缩进续行引用块，显式标注「当前无自动化载体」并绑定缺口编号 G-1 / G-2；**§7 三十三类计数不变** |
+
+**未变更（显式登记，防被本轮改动误伤）**：探针总表 **13 项**、实施前探针 **12 项**、P0 **10 项**、§7 **三十三类**、§11 第 2~33 项共 **32 项**、签名影响 **32 处**、`ResumeStream` **5 字段**、方案 C 主链路结论、§12 历史修订记录内的原值（v3.7 修 R3 的 30/+7/+11、v3.14 修 X4 的「列数 6→7」均为**当时时点的真实结论，不回改**）。**本轮无代码改动、无新增依赖**。
