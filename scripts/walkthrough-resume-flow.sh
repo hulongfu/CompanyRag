@@ -3,7 +3,164 @@
 # 单脚本执行是为了让 token 不落盘；输出全部打到 stdout，由调用方收集。
 set -uo pipefail
 BASE=http://localhost:8080
-Q="${1:-use the calculator skill to compute 555 * 666}"
+DEFAULT_QUERY='use the calculator skill to compute 555 * 666'
+Q=""
+
+# ============================================================
+# 走查前清理历史 PENDING 审批单（计划 §20 建议 4 → T10）
+#
+# 为什么必须清：/pending 按 requesterUserId 过滤后仍会带回同用户的跨会话历史单，
+# 构造 /decide 请求体时必须再按 threadId 二次过滤，否则整批决策会带上历史单、
+# 或凑不齐本轮整批反馈而让框架重新挂起（§20 实测踩过）。
+#
+# 清理口径（**不得放宽，不得改成全表删**）：
+#   ① 租户维度：只删 WALKTHROUGH_TENANT_ID 指定租户的 schema 与 tenant_id 行；
+#      schema 名一律反查 public.sys_tenant，绝不按 tenant_<id> 猜（README:510 明确否定该形式）。
+#   ② 状态维度：只删 status='PENDING'。APPROVED/EXECUTED/DENIED 是已落地决策，
+#      resume_state='RUNNING' 的单按 runbook 5.2 第 2 条需人工核对结局，一律不碰。
+#   ③ 时间维度：只删 requested_at 早于 PENDING_MAX_AGE_MINUTES 之前的（默认 60 分钟），
+#      本轮走查刚产生的单必然在窗口内，不会被自己删掉。
+#      注意时间列是 requested_at —— 本表没有 created_at/updated_at。
+#   ④ 会话维度：--keep-thread-id 可显式保留指定 threadId（含其本轮整批单）。
+#
+# 默认 dry-run：只打印将要删除的行，不落 DELETE。必须显式
+#   WALKTHROUGH_CLEAN_PENDING_APPLY=1 才真正删除。
+# ============================================================
+WALKTHROUGH_TENANT_ID="${WALKTHROUGH_TENANT_ID:-1}"
+PENDING_MAX_AGE_MINUTES="${PENDING_MAX_AGE_MINUTES:-60}"
+WALKTHROUGH_CLEAN_PENDING_APPLY="${WALKTHROUGH_CLEAN_PENDING_APPLY:-0}"
+KEEP_THREAD_ID="${KEEP_THREAD_ID:-}"
+PG_CONTAINER="${PG_CONTAINER:-docker-pgvector-1}"
+PG_DB="${POSTGRES_DB:-company_rag}"
+PG_USER="${POSTGRES_USER:-company_rag_app}"
+PG_PASS="${POSTGRES_PASSWORD:-}"
+CLEAN_ONLY=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --apply)      WALKTHROUGH_CLEAN_PENDING_APPLY=1 ;;
+        --clean-only) CLEAN_ONLY=1 ;;
+        --keep-thread-id=*) KEEP_THREAD_ID="${arg#*=}" ;;
+        *) [ -z "$Q" ] && Q="$arg" ;;
+    esac
+done
+# 走查话术取第一个非选项参数；缺省沿用原脚本的计算器话术。
+Q="${Q:-$DEFAULT_QUERY}"
+
+psql_tenant() {
+    # 统一走 docker exec 里的 psql，与 scripts/run-it.sh:79-82 同一范式；
+    # 密码经 -e PGPASSWORD 传入，不进命令行、不落盘。
+    # --single-transaction 让整段成为单事务，SET LOCAL 的 app.tenant_id 才生效且不泄漏；
+    # -q 抑制 BEGIN/SET/COMMIT 标签，否则计数会被这些行污染成不可解析的输出。
+    docker exec -i -e PGPASSWORD="$PG_PASS" "$PG_CONTAINER" \
+        psql -q -v ON_ERROR_STOP=1 --single-transaction -t -A -U "$PG_USER" -d "$PG_DB" -c "$1"
+}
+
+clean_stale_pending() {
+    case "$WALKTHROUGH_TENANT_ID" in
+        ''|*[!0-9]*) echo "[clean] 错误：WALKTHROUGH_TENANT_ID 必须是纯数字（当前='$WALKTHROUGH_TENANT_ID'）" >&2; return 1 ;;
+    esac
+    case "$PENDING_MAX_AGE_MINUTES" in
+        ''|*[!0-9]*) echo "[clean] 错误：PENDING_MAX_AGE_MINUTES 必须是纯数字（当前='$PENDING_MAX_AGE_MINUTES'）" >&2; return 1 ;;
+    esac
+    if [ -n "$KEEP_THREAD_ID" ] && ! printf '%s' "$KEEP_THREAD_ID" | grep -Eq '^ag:[0-9]{1,19}:[0-9a-fA-F-]{36}$'; then
+        # 与 ToolApprovalController:53 的 THREAD_ID_PATTERN 同口径，避免异常值拼进 SQL。
+        echo "[clean] 错误：--keep-thread-id 不符合 ag:{tenantId}:{UUID} 形态" >&2
+        return 1
+    fi
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "[clean] 跳过：本机无 docker，无法连库清理。历史 PENDING 需人工按 runbook 5.2 处理。" >&2
+        return 0
+    fi
+    if [ -z "$PG_PASS" ]; then
+        echo "[clean] 跳过：未提供 POSTGRES_PASSWORD（先 source .env 或显式传入）。" >&2
+        return 0
+    fi
+
+    # schema 反查 + 白名单：只接受 public.sys_tenant 里登记过、且形如 tenant_xxx 的名字。
+    local schema
+    schema="$(psql_tenant "SELECT schema_name FROM public.sys_tenant
+                           WHERE id = $WALKTHROUGH_TENANT_ID
+                             AND schema_name ~ '^tenant_[a-z0-9_]+$'")"
+    if [ -z "$schema" ]; then
+        echo "[clean] 错误：租户 id=$WALKTHROUGH_TENANT_ID 在 public.sys_tenant 无合法 schema_name，拒绝清理" >&2
+        return 1
+    fi
+    if ! docker ps --format '{{.Names}}' | grep -qx "$PG_CONTAINER"; then
+        echo "[clean] 跳过：PG 容器 $PG_CONTAINER 未运行（可用 PG_CONTAINER=... 覆盖）" >&2
+        return 0
+    fi
+
+    # FORCE ROW LEVEL SECURITY 的坑：该表对 company_rag_app 启用了 FORCE RLS，
+    # 不清 app.tenant_id 时 current_tenant_id() 返回 0，DELETE 会**静默影响 0 行**
+    # 且不报错。故每段 SQL 都在事务内先 SET LOCAL，作用域不泄漏到会话其它语句。
+    local keep_clause="1=1"
+    [ -n "$KEEP_THREAD_ID" ] && keep_clause="(thread_id IS NULL OR thread_id <> '$KEEP_THREAD_ID')"
+
+    local age_pred="requested_at < localtimestamp - make_interval(mins => $PENDING_MAX_AGE_MINUTES)"
+    local where="tenant_id = $WALKTHROUGH_TENANT_ID AND status = 'PENDING' AND $age_pred AND $keep_clause"
+
+    echo "[clean] schema=$schema tenant_id=$WALKTHROUGH_TENANT_ID 状态=PENDING 年龄>${PENDING_MAX_AGE_MINUTES}min 保留 threadId=${KEEP_THREAD_ID:-<无>}"
+
+    local total hit
+    total="$(psql_tenant "SET LOCAL app.tenant_id = '$WALKTHROUGH_TENANT_ID';
+                          SELECT count(*) FROM $schema.tool_approval_request
+                           WHERE tenant_id = $WALKTHROUGH_TENANT_ID AND status = 'PENDING';")"
+    hit="$(psql_tenant "SET LOCAL app.tenant_id = '$WALKTHROUGH_TENANT_ID';
+                        SELECT count(*) FROM $schema.tool_approval_request WHERE $where;")"
+    echo "[clean] 当前 PENDING 总数=$total，命中清理条件=$hit"
+
+    # 计数必须是纯数字：psql 报错时命令替换会给出空串或多行文本，
+    # 若不加这道校验，空串会被当成「未命中」而静默跳过清理（走查带着脏数据继续跑）。
+    case "$total$hit" in
+        ''|*[!0-9]*)
+            echo "[clean] 错误：计数查询未返回纯数字（total='$total' hit='$hit'），数据库状态不可信，拒绝继续" >&2
+            return 1 ;;
+    esac
+
+    if [ "$hit" = "0" ]; then
+        echo "[clean] 无需清理"
+        return 0
+    fi
+
+    # 先打印待删明细（id 升序，最多 20 行），让「删的是哪些单」在删之前就可核对。
+    psql_tenant "SET LOCAL app.tenant_id = '$WALKTHROUGH_TENANT_ID';
+                 SELECT id, tenant_id, thread_id, tool_name, requested_at
+                   FROM $schema.tool_approval_request WHERE $where
+                  ORDER BY id LIMIT 20;" | sed 's/^/[clean]   待删 /'
+
+    if [ "$WALKTHROUGH_CLEAN_PENDING_APPLY" != "1" ]; then
+        echo "[clean] dry-run：未执行删除。确认无误后加 WALKTHROUGH_CLEAN_PENDING_APPLY=1 或 --apply 重跑"
+        return 0
+    fi
+
+    local deleted deleted_ids
+    # 用 RETURNING 取回被删主键而不是依赖 psql 的「DELETE n」标签：
+    # 上面 psql 带 -q（为了不让 BEGIN/SET/COMMIT 污染计数输出），该标签会被一起抑制，
+    # 删除条数就变成不可观测的空行 —— 清理脚本报「删了但不知道删了几条」是不可接受的。
+    deleted="$(psql_tenant "SET LOCAL app.tenant_id = '$WALKTHROUGH_TENANT_ID';
+                            DELETE FROM $schema.tool_approval_request WHERE $where
+                            RETURNING id;")"
+    deleted_ids="$(printf '%s' "$deleted" | grep -c '[0-9]')"
+    echo "[clean] 实际删除 $deleted_ids 行，id: $(echo $deleted)"
+
+    local after
+    after="$(psql_tenant "SET LOCAL app.tenant_id = '$WALKTHROUGH_TENANT_ID';
+                          SELECT count(*) FROM $schema.tool_approval_request
+                           WHERE tenant_id = $WALKTHROUGH_TENANT_ID AND status = 'PENDING';")"
+    echo "[clean] 清理后该租户 PENDING 总数=$after（清理前 $total，预期减少 $hit）"
+    if [ "$deleted_ids" != "$hit" ]; then
+        # 预检与实删之间若有并发落单，两者会不一致；这里必须响，不能静默当成成功。
+        echo "[clean] 错误：预检命中 $hit 行，实删 $deleted_ids 行，两者不一致（期间有并发写入？），请人工复核" >&2
+        return 1
+    fi
+}
+
+clean_stale_pending || { echo "CLEAN FAILED"; exit 1; }
+if [ "$CLEAN_ONLY" = "1" ]; then
+    echo "== clean-only 模式，不发起走查 =="
+    exit 0
+fi
 
 TOKEN=$(curl -s -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"admin123"}' \

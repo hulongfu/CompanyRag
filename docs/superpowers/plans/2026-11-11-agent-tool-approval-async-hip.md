@@ -2740,3 +2740,253 @@ G-5 的真实风险不是「没有 JS 测试」，而是「写了 JS 测试但�
   **§7-14 整体状态仍为「部分」**：Vue 渲染与浏览器交互必须真机走查。
 - §7-13 生产装配（Java 侧，与 JS 设施无关）、P-2 ~ P-5、L-1 ~ L-7、T10 走查脚本小改进。
 - T11 推送 origin（github 不可达，经用户指示暂不处理）。
+
+---
+
+## §28 计划文档 v30：T10 走查脚本小改进 —— 走查前停实例 + 历史 PENDING 精确清理
+
+> **节号说明**：任务书要求「从 §30 / v30 起」，但本文档自身的编号映射一直是
+> `§N ↔ v(N+2)`（§23↔v25、§24↔v26、§25↔v27、§26↔v28、§27↔v29）。按「文档与既有事实不符时
+> 以既有事实为准并登记差异」的纪律，本轮版本号取 **v30**、节号顺延为 **§28**，不跳号到 §30。
+>
+> 计数纪律不变：探针 13 项 / 实施前探针 12 项 / P0 10 项 / spec §7 三十三类 /
+> §11 第 2~33 项共 32 项 / 签名影响 32 处 / `ResumeStream` 5 字段 / DDL 8 列与 31/28/+12 占位符。
+
+### 1. 本轮范围
+
+§23 第 3 节 A 组遗留的 **T10**（§20 建议 2 与建议 4 合并落地）：
+
+| 建议 | 出处 | 本轮落地 |
+| --- | --- | --- |
+| 走查前停实例 | §20 建议 2（旧实例占 8080 导致「换了 jar 却看不到效果」） | `walkthrough-run-app.sh` 启动前按端口精确定位并停掉残留实例 |
+| 先清理过期 PENDING | §20 建议 4（`/pending` 带回同用户跨会话历史单，构造 `/decide` 需二次过滤） | `walkthrough-resume-flow.sh` 走查前按「租户 + 状态 + 年龄 + threadId」四条件清理 |
+
+P-2 ~ P-5、L-1 ~ L-7 的结论见 §29 / §30（同轮后续小节，各自单独提交）。
+
+### 2. T10 的实现口径（先钉口径，再看证据）
+
+#### 2.1 停实例：只按监听端口定位，绝不按进程名批量杀
+
+`scripts/walkthrough-run-app.sh`：`pids_listening_on_port()` 用
+`netstat -ano -p tcp` 取「协议=TCP + 状态=LISTENING + 本地地址后缀=:8080 + PID 为纯数字」的行，
+`sort -u` 去重；`stop_instance_on_port()` 先温和 `taskkill /PID`、5s 内轮询端口，超时再
+`taskkill /F /T`，最后再查一次端口，仍占用则**拒绝启动**（返回 1）而不是带着旧实例继续走查。
+
+- **为什么不按名字杀**：`taskkill /IM java.exe` 会连带命中 IDE、Gradle/Maven daemon 等无关 JVM。
+- **实测得到的平台事实**（非推断）：Windows 下 `taskkill` 不带 `/F` 对控制台进程一律失败
+  （实测输出「PID=3056 温和停止未生效」），故温和分支实际只对 GUI 启动器有效；等待窗口据此
+  从 20s 缩到 5s，避免每次走查为注定失败的尝试干等。
+- **代价已写进注释**：强杀跳过 Spring 优雅关闭钩子。仅适用于本地走查实例；
+  生产实例禁止用本脚本停。
+- 新增 `WALKTHROUGH_STOP_ONLY=1`：只停不启，让这段可被单独验证，也匹配「先清环境、稍后再起」的节奏。
+
+#### 2.2 清理历史 PENDING：四个条件缺一不可
+
+`scripts/walkthrough-resume-flow.sh` 新增 `clean_stale_pending()`，删除谓词是**四个条件的合取**：
+
+| 维度 | 条件 | 依据（读码所得） |
+| --- | --- | --- |
+| ① 租户 | `tenant_id = $WALKTHROUGH_TENANT_ID` **且** 表名用 `$schema.tool_approval_request` 全限定 | 该表**每个租户 schema 各一份物理副本**（`TenantServiceImpl.java:275-306`），不是 public 共享 + 行级过滤 |
+| ② 状态 | `status = 'PENDING'` | `status` 字面量只有 `PENDING/APPROVED/EXECUTED/DENIED`（`ToolApprovalStatus.java:23-39`）；`RUNNING` 属 `resume_state`，runbook 5.2 第 2 条明确其结局需人工核对 → **不碰** |
+| ③ 时间 | `requested_at < localtimestamp - make_interval(mins => $PENDING_MAX_AGE_MINUTES)`（默认 60） | 本表**没有** `created_at`/`updated_at`，只有 `requested_at`（`TenantServiceImpl.java:283`）；本轮走查刚产生的单必然在窗口内 |
+| ④ 会话 | `--keep-thread-id` 可显式保留（默认不保留） | 与 `/pending` 的 `threadId` 二次过滤口径对齐，允许「不清本轮、只清更早的」 |
+
+配套安全约束（都是实测踩出来的）：
+
+1. **schema 名一律反查 `public.sys_tenant`**，且要求匹配 `^tenant_[a-z0-9_]+$`；查不到即拒绝清理并
+   返回 1。租户 schema 是 `tenant_` + `tenant_code.toLowerCase()`（`TenantServiceImpl.java:56-58`），
+   **不可按 `tenant_<id>` 推算**（README:510 明确否定该形式）。
+2. **`WALKTHROUGH_TENANT_ID` / `PENDING_MAX_AGE_MINUTES` 必须是纯数字**，否则拒绝执行；
+   `--keep-thread-id` 必须匹配 `ag:{tenantId}:{UUID}`（与 `ToolApprovalController.java:53` 的
+   `THREAD_ID_PATTERN` 同口径）。这三个参数会拼进 SQL，是脚本里唯一的注入面，全部前置白名单。
+3. **FORCE RLS 的静默 0 行陷阱**：该表对 `company_rag_app` 启用了
+   `ENABLE + FORCE ROW LEVEL SECURITY` + `FOR ALL ... USING (tenant_id = current_tenant_id())`
+   （`TenantServiceImpl.java:287-295`）。不清 `app.tenant_id` 时 `current_tenant_id()` 返回 0，
+   **DELETE 影响 0 行且不报错**——脚本会「成功」而数据没动。故每段 SQL 都在
+   `--single-transaction` 内先 `SET LOCAL app.tenant_id`（作用域不泄漏）。
+4. **默认 dry-run**：必须 `WALKTHROUGH_CLEAN_PENDING_APPLY=1` 或 `--apply` 才落 DELETE。
+5. **删除条数必须可观测**：用 `DELETE ... RETURNING id` 取回主键，而不是依赖 psql 的 `DELETE n` 标签
+   （上面为了计数干净加了 `-q`，该标签会被一起抑制）。并校验「预检命中数 == 实删数」，
+   不一致即返回 1（预检与实删之间有并发落单时必须响，不能静默当成功）。
+6. **计数查询结果必须是纯数字**：psql 报错时命令替换给出空串/多行文本，若不校验，空串会被
+   当成「未命中」而静默跳过清理，走查带着脏数据继续跑。
+7. 无 docker / 无 `POSTGRES_PASSWORD` / PG 容器未运行时**跳过并明确提示**（返回 0，
+   不阻断走查），提示语指向 runbook 5.2 的人工处理路径。
+
+### 3. 实测证据（命令 + 退出码 + 输出原文）
+
+#### 3.1 语法检查
+
+```
+$ bash -n scripts/walkthrough-resume-flow.sh   → SYNTAX_EXIT=0
+$ bash -n scripts/walkthrough-run-app.sh       → SYNTAX_EXIT=0
+```
+
+#### 3.2 清理功能：可控数据 + 边界核对
+
+本地开发库（`docker-pgvector-1`:5433，`company_rag`）8 个 `tenant_*` schema 的 PENDING 实测**全为 0**，
+不造数据删不出证据。经用户确认后插入 5 条带 `tool_name='wt_probe_t10'` 标记的探针行：
+
+| 探针行 | 租户 | status | requested_at | 期望 |
+| --- | --- | --- | --- | --- |
+| id=123 | 1 | PENDING | -120 min | **应删** |
+| id=124 | 1 | PENDING | -5 min | 保留（时间窗内） |
+| id=125 | 1 | DENIED | -120 min | 保留（非 PENDING） |
+| id=126 | 1 | PENDING | -120 min | 保留（`--keep-thread-id` 命中） |
+| tenant_test_company id=1 | 3 | PENDING | -120 min | 保留（跨租户） |
+
+**(a) dry-run —— 默认不删**
+
+```
+$ set -a && . ./.env && set +a && bash scripts/walkthrough-resume-flow.sh --clean-only
+[clean] schema=tenant_default tenant_id=1 状态=PENDING 年龄>60min 保留 threadId=<无>
+[clean] 当前 PENDING 总数=3，命中清理条件=2
+[clean]   待删 123|1|ag:1:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|wt_probe_t10|2026-11-25 10:04:04.364959
+[clean]   待删 126|1|ag:1:11111111-2222-3333-4444-555555555555|wt_probe_t10|2026-11-25 10:04:04.364959
+[clean] dry-run：未执行删除。确认无误后加 WALKTHROUGH_CLEAN_PENDING_APPLY=1 或 --apply 重跑
+== clean-only 模式，不发起走查 ==
+DRYRUN_EXIT=0
+```
+命中集恰为 {123,126}，新鲜单 124 与 DENIED 125 未进命中集，租户 3 的行未出现在租户 1 的输出里。
+
+**(b) `--keep-thread-id` —— 会话维度收窄生效**
+
+```
+$ bash scripts/walkthrough-resume-flow.sh --clean-only --keep-thread-id=ag:1:11111111-...-555555555555
+[clean] 当前 PENDING 总数=3，命中清理条件=1
+[clean]   待删 123|...
+KEEP_EXIT=0
+```
+命中数由 2 降为 1（126 被保留）。
+
+**(c) `--apply` —— 实删，且只删命中行**
+
+```
+$ bash scripts/walkthrough-resume-flow.sh --clean-only --apply --keep-thread-id=ag:1:11111111-...-555555555555
+[clean] 当前 PENDING 总数=3，命中清理条件=1
+[clean]   待删 123|1|ag:1:aaaaaaaa-...|wt_probe_t10|2026-11-25 10:04:04.364959
+[clean] 实际删除 1 行，id: 123
+[clean] 清理后该租户 PENDING 总数=2（清理前 3，预期减少 1）
+APPLY_EXIT=0
+```
+再跑一轮不带 `--keep-thread-id` 的 `--apply`：`实际删除 1 行，id: 126`，
+`清理后该租户 PENDING 总数=1（清理前 2，预期减少 1）`，`APPLY2_EXIT=0`。
+
+删除后按 `id` 逐行核对残留（`tool_name='wt_probe_t10'` 探针行）：
+
+```
+T1|124|PENDING|...      ← 新鲜单，未被删
+T1|125|DENIED|...       ← 非 PENDING，未被删
+T3|1|PENDING|...        ← 他租户，未被删
+```
+同时逐 schema 复查：`tenant_default PENDING=1`（即 124），其余 7 个 schema 全为 0。
+**「不误删非本轮数据」由此得证，不是推断。**
+
+**(d) 参数白名单 —— 非法输入拒绝执行**
+
+```
+$ WALKTHROUGH_TENANT_ID=999 bash scripts/walkthrough-resume-flow.sh --clean-only --apply
+[clean] 错误：租户 id=999 在 public.sys_tenant 无合法 schema_name，拒绝清理
+CLEAN FAILED                                              EXIT=1
+
+$ WALKTHROUGH_TENANT_ID='1;DROP TABLE' bash scripts/walkthrough-resume-flow.sh --clean-only --apply
+[clean] 错误：WALKTHROUGH_TENANT_ID 必须是纯数字（当前='1;DROP TABLE'）
+CLEAN FAILED                                              EXIT=1
+
+$ bash scripts/walkthrough-resume-flow.sh --clean-only --keep-thread-id='1; DROP TABLE x'
+[clean] 错误：--keep-thread-id 不符合 ag:{tenantId}:{UUID} 形态
+CLEAN FAILED                                              EXIT=1
+```
+
+#### 3.3 停实例：用占位监听进程验证（不真起/真杀 Spring 实例）
+
+用 python 起一个占住 127.0.0.1:8080 的监听进程当替身：
+
+```
+=== 2) netstat 看到的 8080 监听 PID ===
+  TCP    127.0.0.1:8080    0.0.0.0:0    LISTENING    3056
+=== 3) 跑停实例逻辑（WALKTHROUGH_STOP_ONLY=1）===
+[walkthrough] 端口 8080 上存在残留实例，PID: 3056
+[walkthrough] PID=3056 温和停止未生效（控制台 JVM 属预期），将强制结束
+[walkthrough] 5s 内端口仍被占用，强制结束 PID: 3056
+[walkthrough] 端口 8080 已释放
+STOP_EXIT=0
+=== 4) 停后再查 8080（应为空）===
+(8080 已无监听)
+=== 5) 幂等：无残留实例时再跑一次 ===
+[walkthrough] 端口 8080 无监听实例，无需停
+SECOND_STOP_EXIT=0
+```
+
+#### 3.4 探针数据已按精确路径清除
+
+teardown 只按 `tool_name='wt_probe_t10'` + 显式 schema 删（`DELETE 2` / `DELETE 1`，
+`TEARDOWN_EXIT=0`），未用 TRUNCATE、未用全表 DELETE。事后复查残留计数：
+
+```
+tenant_default.tool_approval_request    WHERE tool_name='wt_probe_t10' → 0
+tenant_test_company.tool_approval_request WHERE tool_name='wt_probe_t10' → 0
+```
+两个临时探测脚本（`t10-probe.sh`、`t10-stop-probe.sh`）写在仓库外，验证完即删；
+`git status --short` 终态只有两个 `M scripts/walkthrough-*.sh`，无临时文件混入提交。
+
+### 4. 顺带订正：runbook 5.2 的示例 SQL 用了不存在的列名
+
+`docs/deployment/agent-tool-approval-gray-release.md:242-243` 的清理示例写
+`SELECT ... created_at FROM tool_approval_request WHERE status='PENDING' ORDER BY created_at;`。
+按代码事实，`tool_approval_request` **没有 `created_at`**（`TenantServiceImpl.java:275-284` 的建表列
+只有 `requested_at`），照抄该 SQL 会直接 `column "created_at" does not exist`。已订正为 `requested_at`。
+属文档与代码不符、以代码为准，不涉及计数改动。
+
+### 5. 严重问题
+
+1. **清理走的是直连数据库路径，绕过了应用的一切业务约束**。该表没有软删除、没有审计日志，
+   `DELETE` 不可回滚。删掉的 PENDING 单对应的 **checkpoint 不会被释放**
+   （runbook 5.4：删审批单不等于删 checkpoint，那些 threadId 变成「审批单已不存在但 checkpoint 还在」
+   的悬垂状态）。因此本清理**只适用于本地/走查环境**；若有人把它接到生产，
+   等于批量制造孤儿 checkpoint 且无任何审计痕迹。已在脚本注释与本节明确该边界，
+   但脚本本身**无法区分**本地与生产（连的都是 `POSTGRES_HOST`），使用纪律靠人。
+
+### 6. 警告
+
+1. **停实例的强杀分支跳过优雅关闭**。实测 Windows 下温和 `taskkill` 对控制台 JVM 必然失败，
+   故实际路径几乎总是 `/F /T`。连接池、调度器、未完成的续跑流都不会正常关闭。
+   本地走查可接受，生产禁止。
+2. **`PENDING_MAX_AGE_MINUTES` 默认 60 是经验值，不是从代码推出的**。若某次走查的两轮之间
+   间隔超过 60 分钟，前一轮**尚未决策的合法 PENDING 单会被后一轮的清理事先删掉**，
+   表现为「上一轮突然无法续跑」。跨小时级的长走查应显式传大值或用 `--keep-thread-id` 保住目标轮次。
+3. **预检与实删是两次独立事务**，中间存在并发窗口。已用「预检命中数 == 实删数」兜底，
+   但这只能**发现问题**（返回 1 让人复核），不能防止误删——真正并发落单时仍可能删掉
+   刚产生却已过 60 分钟窗口的行（现实中不会发生，但口径上说清）。
+4. **`--clean-only` 之外的正常走查路径本轮未实跑**。本轮验证的是清理与停实例两段；
+   完整 HTTP 链路（挂起→decide→resume）需要应用起来，依赖真实 LLM 与技能脚本，
+   属 §14/§20 的真机走查范畴，**本轮未跑，不声称已验**。
+5. **端口探测只覆盖 TCP LISTENING**。若实例以 UDS 或异常状态占端口，本检测不到。
+
+### 7. 建议
+
+1. 若后续给审批域加「管理端清理过期单」的正式能力，应走应用层 + 审计日志，
+   而不是复用这个直连数据库的脚本。
+2. `scripts/` 下目前只有 `run-it.sh` 与本脚本用 psql，两处范式已统一为
+   `docker exec -i -e PGPASSWORD=... psql -q --single-transaction`。若再加第三处，
+   值得抽一个共用函数（本轮不抽，两处不值得为此加抽象层）。
+
+### 8. 本轮改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `scripts/walkthrough-run-app.sh` | 新增 `pids_listening_on_port` / `stop_instance_on_port`（按端口精确停实例，失败即拒绝启动）；新增 `WALKTHROUGH_STOP_ONLY` 只停不启开关 |
+| `scripts/walkthrough-resume-flow.sh` | 新增 `clean_stale_pending`（四条件合取 + schema 反查白名单 + FORCE RLS 的 `SET LOCAL` + 默认 dry-run + `RETURNING` 可观测计数）；参数解析改为支持 `--apply` / `--clean-only` / `--keep-thread-id=` 且仍兼容原「第一个参数是走查话术」 |
+| `docs/deployment/agent-tool-approval-gray-release.md` | 5.2 示例 SQL 的 `created_at` → `requested_at`（该表无 `created_at`） |
+| 本文件 | 新增 §28（v30） |
+
+**未动**：任何 Java 生产代码、任何测试代码、任何断言、任何配置、`prometheus-rules.yml`、前端。
+本轮无 Java 改动，故**未跑 Maven 门禁**（无代码可验，跑不产生新信息）。
+
+### 9. 剩余缺口（v30 之后）
+
+- ~~T10 走查脚本小改进~~ → **已关闭（v30）**。
+- P-2 ~ P-5、L-1 ~ L-7（见 §29 / §30）。
+- §7-13 生产装配（`AgentFactory` 创建 `SkillsAgentHook` 未配 `groupedTools`，Java 侧）：状态保持「部分」。
+- `check-alert-metrics.sh` 对真实端点的比对仍未跑过一次（应用未起，脚本按设计 exit=2）。
+- T11 推送 origin（github 不可达，经用户指示本轮仍不 push）。

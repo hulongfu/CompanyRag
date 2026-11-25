@@ -239,8 +239,12 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
 
 1. **处理残留单**：对每个租户 schema，把仍为 `PENDING` 的审批单人工决策掉
    （拒绝并写清原因），或在确认无业务影响后按单清理。
-   查：`SELECT id, tenant_id, thread_id, tool_name, status, created_at
-   FROM tool_approval_request WHERE status='PENDING' ORDER BY created_at;`
+   查：`SELECT id, tenant_id, thread_id, tool_name, status, requested_at
+   FROM tool_approval_request WHERE status='PENDING' ORDER BY requested_at;`
+   （列名是 `requested_at`，本表**没有** `created_at`/`updated_at`；
+   另需 `SET app.tenant_id` 或用 schema 全限定名，否则 FORCE RLS 下查不到也删不掉。）
+   走查环境可用 `scripts/walkthrough-resume-flow.sh --clean-only [--apply]` 按
+   租户 + 状态 + 年龄 + threadId 四条件精确清理，见计划文档 §28。
 2. **确认无进行中的续跑**：`resume_state='RUNNING'` 的单在关开关后不再被僵尸回收，
    会永久停在 `RUNNING`。需人工核对其真实结局后再改状态。
 
