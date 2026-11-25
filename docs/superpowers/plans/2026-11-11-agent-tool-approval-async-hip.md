@@ -1714,3 +1714,122 @@ RUNNING 只可能来自最近一次抢占，跨轮命中在时序上不成立；
 - T7 文档口径订正（必须在最后做，不得把 §7 写成三十三类全部通过）。
 - T8 灰度放开 runbook；T9 集成 IT 是否纳入常规门禁；T10 走查脚本小改进；T11 推送 origin。
 - T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
+
+---
+
+## §19 计划文档 v21：T5 技能脚本相对路径与 cwd 口径统一（改执行侧绝对化，不动 cwd）
+
+### 问题与根因
+
+模型按 `agent_skills/*/SKILL.md` 的口径写「项目根相对」的脚本路径：
+
+```
+python agent_skills/calculator/scripts/calculator.py 50 + 50
+```
+
+而 `ExecuteTool` 内部是**两套路径口径**：
+
+| 阶段 | 口径 |
+| --- | --- |
+| 校验（`rejectPythonScript`） | 多候选试探：`{skillBase}/{剥前缀}`、`{skillBase}/{原样}`、`{wd}/{原样}`，任一命中技能 scripts 即放行 |
+| 执行（`runPython`） | `ProcessBuilder.directory(wd)`，wd = `detectSkillWorkingDirectory` 命中的**技能目录**；脚本 token **原样**交给子进程 |
+
+于是校验通过、执行必失败：子进程把「项目根相对」的路径按 cwd（技能目录）再拼一次，
+得到 `…/agent_skills/calculator/agent_skills/calculator/scripts/calculator.py`（重复前缀）。
+python 报 `can't open file`，模型据此判断「路径写错了」→ 换一种写法重试 →
+**每次重试都是一张新审批单**，把 §18（T4）刚修掉的「多轮审批」在源头又放大一遍。
+
+> 初判「cwd 落到技能目录 + 模型路径带 `agent_skills/` 前缀，两套口径不一致」**成立**；
+> 补充一点：校验阶段其实「假装」兼容了两种口径（候选列表），所以问题不在准入，
+> 而在**准入用的解析结果没有传递给执行**。这是本次修法的落点。
+
+### 方案（最小改动，优先统一口径而非加候选兜底）
+
+1. 抽出 `resolveSkillScript(clean, allowedScriptRoots)`：把「脚本 token → 已通过信任校验的
+   canonical 绝对路径」这一件事收敛到一个方法，**校验与执行共用**。
+   - `rejectPythonScript`：`resolveSkillScript(...) != null` 即放行（行为等价于原候选列表）。
+   - `runPython`：命中后把 `tokens[1]` 替换成该 canonical 绝对路径再交给 `ProcessBuilder`。
+     子进程拿到的永远是绝对路径，**cwd 口径不再参与路径拼接**，重复前缀从根上消失。
+2. 顺带补一个「技能目录相对写法」的唯一命中解析：`python scripts/x.py`（无技能前缀）在
+   生产配置（`app.default-work-dir=D:/workspace`）下**校验就过不去**——
+   旧用例 `testRejectUnsafePath_AllowSkillScriptRelativeFromCwd` 之所以绿，是因为它把
+   `defaultWorkDir` 手工设成了技能目录，与生产配置不符，属**测试假绿**。
+   现改为：在所有技能目录下按 `scriptsRoot.getParent()/clean` 查找，**唯一命中**才放行；
+   多技能同名脚本视为歧义，fail-closed 拒绝。
+3. **不动 cwd**：cwd 保持「技能目录」。原因——`pwd` / `ls` / `cat` 的受信任根、
+   `file-manager` 等脚本的 `Path.cwd()` 语义、既有诊断命令的信任边界都建立在
+   「命中技能 → cwd=技能目录」上；把 cwd 改成项目根会让 `ls` 的信任根整体上移，
+   属**放大**只读可见面，与「不削弱安全边界」的要求冲突，收益也不如执行侧绝对化直接。
+
+### 风险点（路径信任边界，单列）
+
+1. **信任锚未变**：`allowedScriptRoots`（各技能 `scripts` 目录 canonical 路径）仍是唯一判据，
+   所有候选（含新增的唯一命中解析）最后都要过 `isWithinAny(real, allowedScriptRoots)`。
+   **未**放宽到 cwd / `app.default-work-dir` / 下载目录 / 项目根。
+2. **`../` 穿越**：新增解析先 `normalize()` 再 `toRealPath()` 再 `isWithinAny`，
+   `scripts/../outside.py` 会被解析到技能目录下、落在 scripts 之外 → 拒绝（已有用例钉住）。
+3. **多技能同名脚本歧义**：唯一命中才放行，否则拒绝。副作用是「两个技能都有 `scripts/x.py`
+   时裸相对写法不可用」，需改用带技能前缀或绝对路径——这是有意的 fail-closed，不是回归。
+4. **`runPython` 替换 `tokens[1]`**：只在 `resolveSkillScript` 返回非 null 时替换，
+   且该路径刚经过同一套信任校验；返回 null 时保持原样，不引入新的放行面。
+   参数 `tokens[2..]` 不受影响。
+5. **符号链接**：`toRealPath()` 解析后再判根，符号链接指向 scripts 之外会被拒（与修复前一致）。
+6. **未覆盖**：`runDiagnostic`（ls/cat）的路径解析口径未动，仍以 cwd 为基准；
+   若模型对 `ls` 也用「项目根相对」写法，仍会失败（见遗留警告 2）。
+
+### 验证（窄范围，均实跑）
+
+| 命令范围 | 结果 |
+| --- | --- |
+| `mvn -o -Dmaven.repo.local=D:/programFile/ai-repository -pl company-rag-agent -am test -Dtest=ExecuteToolTest`（修复前） | `Tests run: 33, Failures: 2`（两条新用例红） |
+| 同上（修复后） | `Tests run: 33, Failures: 0` |
+| 同上（补安全边界用例后） | `Tests run: 34, Failures: 0`，`BUILD SUCCESS` |
+| 临时 `git stash` 生产实现后只跑两条新用例 | `Tests run: 2, Failures: 2`（红灯归属确认） |
+
+> 注：`-Dtest=ExecuteToolTest` 在 `-am` 下会先跑 common / tenant 模块，
+> 需加 `-Dsurefire.failIfNoSpecifiedTests=false`，否则 common 模块报
+> `No tests matching pattern "ExecuteToolTest" were executed!`。
+
+红灯证据（真实子进程，非 mock）：
+
+1. `skillScriptWithSkillRootPrefixedPath_reallyExecutes`（修复前）：
+   ```
+   D:\programFile\Python\python.exe: can't open file
+   '…\Temp\skill-root…\calculator\skill-root…\calculator\scripts\probe_cwd.py': [Errno 2] No such file or directory
+   ```
+   → 直接复现生产里「重复前缀 → 模型换路径重试」的起点。
+2. `skillScriptWithSkillRelativePath_reallyExecutes`（修复前）：
+   `错误：python 脚本必须位于某技能 scripts 目录…：scripts/probe_cwd.py`
+   → 证明「技能目录相对写法」在真实配置下**校验就过不去**，旧用例属假绿。
+3. 临时 `git stash` 掉 `ExecuteTool.java` 改动后重跑上述两条：`Tests run: 2, Failures: 2`；
+   恢复后同命令 `Failures: 0`。→ 红灯确实由本次这条语义把关，不是空跑。
+
+安全边界变化结论：**无变化**。放行判据仍是「canonical 后落在某技能 `scripts` 目录」，
+新增的唯一命中解析只影响「相对 token 如何被定位」，不改变「定位后必须落在哪」。
+
+### 🟡 遗留警告（本轮未改，登记）
+
+1. **旧用例 `testRejectUnsafePath_AllowSkillScriptRelativeFromCwd` 保留未删**（它把
+   `defaultWorkDir` 设成技能目录，属人工构造场景），语义已被新用例覆盖且更严；
+   保留是为不缩小 `default-work-dir` 相关回归面。
+2. **只读诊断命令（`ls` / `cat` / `dir`）仍是 cwd 基准**，模型若对它们也用「项目根相对」
+   写法同样会失败并可能触发重试。本轮不动：`diagnosticRoots` 直接决定只读可见面，
+   改动需单独评估（是否引入项目根作为只读根、是否泄露源码目录）。
+3. **`SKILL.md` 文案未改**：仍写「`{skills_dir}` — 从当前项目根目录到 skills 目录的相对路径」。
+   现在两种写法都能跑（带前缀 / 不带前缀唯一命中），文案与实现不再冲突；
+   若后续想彻底消除模型的路径试探，建议在 `@Tool` description 里显式推荐
+   「绝对路径或 `{技能根}/{技能}/scripts/x.py`」并说明 cwd 是技能目录。
+4. **未验证真实模型链路**：本轮只有 `ExecuteToolTest` 级别的真实子进程证据，
+   未跑浏览器/真机走查确认「模型不再换路径重试」，该项依赖 T6 人工走查。
+5. **审批链路未改动**：本次只动 `ExecuteTool`，未触及 `ToolApprovalService` /
+   `AgentApprovalResumeService`，故未补跑
+   `ToolApprovalServiceTest` / `AgentApprovalResumeServiceTest`。
+
+### 剩余缺口（v21 之后）
+
+- T6 审批中心页 UI 人工走查（含前端 `MAX_RESUME_ATTEMPTS` 硬编码一并复核）；
+  建议顺带真机确认 T5 修复后模型不再重复换路径。
+- T7 文档口径订正（必须在最后做，不得把 §7 写成三十三类全部通过）。
+- T8 灰度放开 runbook；T9 集成 IT 是否纳入常规门禁；T10 走查脚本小改进；T11 推送 origin。
+- T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
+- T5 遗留：只读诊断命令的 cwd 口径（见上 🟡 2）。
