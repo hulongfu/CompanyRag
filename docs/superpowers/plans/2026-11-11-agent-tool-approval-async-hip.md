@@ -1958,3 +1958,82 @@ record 均无上限字段；全仓 `maxResumeAttempts` 命中点无任何 Contro
 - T5 遗留：只读诊断命令的 cwd 口径（见 §19 🟡 2）。
 - T6 遗留：`doc`/`flow` Tab 非空渲染、同一轮多 tool_call 的整批决策、
   `showDocDetail` 弹窗未做真机走查（见本节「未覆盖项」）。
+
+---
+
+## §21 计划文档 v23：T9 集成 IT 的门禁归属（决策项，无代码改动）
+
+### 决策
+
+**审批域集成 IT 纳入「灰度前门禁」，由 T8 runbook 作为强制步骤执行；日常 `scripts/verify.sh`
+不含集成 IT。** 本项**无任何代码/配置改动**，只登记决策与其依据。
+
+### 取证（决定选项的关键事实）
+
+| 事实 | 出处 |
+| --- | --- |
+| 仓库**无 CI**（无 `.github/workflows`），「常规门禁」实际只指本地 `scripts/verify.sh` | `ls .github/workflows` 为空 |
+| 默认排除集成测试标签，`-Pintegration-test` 才放开 | `pom.xml:50` `excludedGroups=integration-test`；`pom.xml:310~318` profile 覆盖为 `none` |
+| `verify.sh` 的默认窄范围是「只编译并测试有改动的模块」，不含 `-Pintegration-test` | `scripts/verify.sh:7`、`:68`、`:77~78` |
+| 审批域 IT 用 **Testcontainers 自带 PG**，不依赖本机 5433 容器 | `ToolApprovalConcurrencyIT:35`、`AgentApprovalResumeRealSaverIT:54` 均 import `PostgreSQLContainer` |
+| `*IT` 必须显式进 surefire `includes` 才会被发现，且必须打标签，否则会被默认 `mvn test` 起容器断构建 | `pom.xml:270~275` 注释（历史上因此长期「只编译、从未执行」，掩盖过真实缺陷） |
+
+审批域相关 IT 共 7 个：`ToolApprovalConcurrencyIT`、`AgentApprovalResumeRealSaverIT`、
+`AgentApprovalResumeFallbackGateIT`、`TenantAgentIsolationIT`、`JsonGraphWorkflowIT`、
+`WorkflowDefinitionDdlIT`、`DocumentPublishApprovalPipelineIT`。
+
+### 三个选项的取舍
+
+| 方案 | 利 | 弊 | 结论 |
+| --- | --- | --- | --- |
+| A 保持现状 | 零成本 | §7-8 并发抢占 / RLS 跨租户这类断言只在有人手动 `-Pintegration-test` 时才跑，等于没有网 | 否 |
+| **B 纳入灰度前门禁** | 高危断言在放开前**必跑一次**；日常提交的窄反馈不被 Docker 拖累 | 依赖人工执行 runbook | **采用** |
+| C 纳入 `verify.sh` 默认 | 最严 | 每次改动都要起 Docker + Testcontainers，`verify.sh:7` 承诺的「最快反馈」被破坏；无 Docker 环境直接断构建 | 否 |
+
+选 B 的实质理由：这些 IT 覆盖的是「错了就会重复执行高危工具 / 跨租户读到别人的审批单」
+一类的断言（并发 `claimResume` 恰 1 成功、RLS 跨租户读写、真 saver 端到端续跑），
+值得在灰度前强制跑一次；但运行成本与 Docker 硬依赖不适合塞进每次提交的窄验证。
+
+### 灰度前必须执行的门禁命令（T8 runbook 须原样收录）
+
+```bash
+# 前置：Docker 守护进程必须在运行（IT 用 Testcontainers 自起 PG，不需要本机 5433 容器）
+JAVA_HOME=D:/programFile/java/jdk-17 \
+  D:/programFile/java/apache-maven-3.6.3/bin/mvn -o \
+  -Dmaven.repo.local=D:/programFile/ai-repository \
+  -Pintegration-test -pl company-rag-agent,company-rag-rag,company-rag-web,company-rag-workflow -am test
+```
+
+> 该命令**本轮未执行**（属灰度前动作，非本次改动所需）。T8 写 runbook 时应实跑一次并把
+> surefire 摘要贴进 runbook，不得只写命令不附结果。
+> 注意 `-Pintegration-test` 会放开**全部**标签为 `integration-test` 的用例，
+> 其中含需要外网大模型 key 的条目；若只想跑审批域，改用
+> `-Pintegration-test -Dtest='ToolApproval*IT,AgentApproval*IT'` 并确认无跳过。
+
+### 严重问题
+
+无。
+
+### 警告
+
+1. **B 方案的强度取决于 runbook 是否真被执行**：仓库无 CI，「灰度前门禁」目前是流程约束
+   而非技术约束。若要变成技术约束，需要先引入 CI runner（本计划范围外，建议单独立项）。
+2. **`-Pintegration-test` 是标签级放开，不是目录级**：一旦有人新增未打标签的 `*IT`，
+   它会进默认 `mvn test` 并尝试起容器（`pom.xml:274~275` 已把这条约束写成注释，
+   但仍靠人工遵守）。
+
+### 建议
+
+1. T8 runbook 除门禁命令外，建议同时收录「Docker 未起时的报错长什么样」，
+   避免执行者把 Testcontainers 的连接失败误读成审批逻辑缺陷。
+2. 若后续引入 CI，优先把审批域 IT 放进 CI 而不是把 `-Pintegration-test` 塞进 `verify.sh`
+   ——前者有隔离环境承载 Docker 成本，后者会拖累本地窄验证。
+
+### 剩余缺口（v23 之后）
+
+- **T8 灰度放开 runbook**：须原样收录上面的门禁命令并**实跑附结果**（见本节警告 1）。
+- T7 文档口径订正（必须在最后做，**不得把 §7 写成三十三类全部通过**）。
+- T10 走查脚本小改进（含 §20 建议 2/4）；T11 推送 origin（当前 `main` 领先 `origin/main` 36 个提交）。
+- T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
+- T5 遗留：只读诊断命令的 cwd 口径（见 §19 🟡 2）。
+- T6 遗留：`doc`/`flow` Tab 非空渲染、同一轮多 tool_call 的整批决策、`showDocDetail` 未真机走查。
