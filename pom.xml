@@ -272,7 +272,8 @@
                     候选集），只能靠 -Dtest=XxxIT 手工点名才生效——集成测试长期「只编译、从未执行」，
                     掩盖了中断节点解析错位、DDL 表名折叠等真实缺陷。
                     配套约束：所有 *IT 必须打 @Tag("integration-test")（或用 @IntegrationTest 组合注解），
-                    否则会被默认 mvn test 直接执行而去起 Testcontainers / 连真库并断构建。 -->
+                    否则会被默认 mvn test 直接执行而去起 Testcontainers / 连真库并断构建。
+                    该约束由 scripts/check-it-tags.sh 机器校验（已接入 scripts/verify.sh），不再只靠人工遵守。 -->
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>

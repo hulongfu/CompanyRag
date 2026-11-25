@@ -63,6 +63,9 @@ changed_modules() {
 }
 
 step "模块依赖方向（R1）" bash scripts/check-module-deps.sh
+# 集成测试标签纪律（P-4）：漏标的 *IT 会进默认 mvn test 起 Testcontainers / 连真库，
+# 破坏面是全仓库默认构建。该约束原先只写在 pom 注释里靠人遵守，此处改为机器拦。
+step "集成测试标签纪律（P-4）" bash scripts/check-it-tags.sh
 
 if [ "$FULL" -eq 1 ]; then
     step "全仓测试" mvn "${MVN_ARGS[@]}" test
