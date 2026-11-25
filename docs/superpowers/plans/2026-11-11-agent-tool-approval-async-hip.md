@@ -1996,19 +1996,28 @@ record 均无上限字段；全仓 `maxResumeAttempts` 命中点无任何 Contro
 
 ### 灰度前必须执行的门禁命令（T8 runbook 须原样收录）
 
+> **v23 原文的命令已订正**：原写「`-Pintegration-test` 整模块放开、不加 `-Dtest`」，
+> 实跑 `BUILD FAILURE`——`company-rag-rag` 的 `SiliconFlowRerankClientIntegrationTest`
+> 带 `@IntegrationTest` 却无可用 `@SpringBootConfiguration`（历史遗留坏测试，早于本方案，
+> 因默认排除标签从未执行过故缺陷不可见）。以下为实跑通过的审批域限定版：
+
 ```bash
 # 前置：Docker 守护进程必须在运行（IT 用 Testcontainers 自起 PG，不需要本机 5433 容器）
 JAVA_HOME=D:/programFile/java/jdk-17 \
   D:/programFile/java/apache-maven-3.6.3/bin/mvn -o \
   -Dmaven.repo.local=D:/programFile/ai-repository \
-  -Pintegration-test -pl company-rag-agent,company-rag-rag,company-rag-web,company-rag-workflow -am test
+  -Pintegration-test \
+  -pl company-rag-agent,company-rag-rag,company-rag-web,company-rag-workflow -am \
+  -Dtest='ToolApproval*IT,AgentApproval*IT,TenantAgentIsolationIT,JsonGraphWorkflowIT,WorkflowDefinitionDdlIT,DocumentPublishApprovalPipelineIT' \
+  -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 
-> 该命令**本轮未执行**（属灰度前动作，非本次改动所需）。T8 写 runbook 时应实跑一次并把
-> surefire 摘要贴进 runbook，不得只写命令不附结果。
-> 注意 `-Pintegration-test` 会放开**全部**标签为 `integration-test` 的用例，
-> 其中含需要外网大模型 key 的条目；若只想跑审批域，改用
-> `-Pintegration-test -Dtest='ToolApproval*IT,AgentApproval*IT'` 并确认无跳过。
+**已实跑**（2026-11-25，cwd `D:/tmp/CompanyRag`，`real 1m52.773s`，`BUILD SUCCESS`，
+7 个 IT 共 35 例、`Failures: 0, Errors: 0, Skipped: 0`）。逐类结果与门禁坑说明见
+`docs/deployment/agent-tool-approval-gray-release.md` 第 1.2~1.3 节（T8 产出）。
+
+> `-Pintegration-test` 会放开**全部**标签为 `integration-test` 的用例，其中含需要外网
+> 大模型 key 的条目，故门禁必须用上面的 `-Dtest` 白名单形式，不能整模块放开。
 
 ### 严重问题
 
@@ -2032,8 +2041,84 @@ JAVA_HOME=D:/programFile/java/jdk-17 \
 ### 剩余缺口（v23 之后）
 
 - **T8 灰度放开 runbook**：须原样收录上面的门禁命令并**实跑附结果**（见本节警告 1）。
+  → **已完成，见 §22 v24。**
 - T7 文档口径订正（必须在最后做，**不得把 §7 写成三十三类全部通过**）。
-- T10 走查脚本小改进（含 §20 建议 2/4）；T11 推送 origin（当前 `main` 领先 `origin/main` 36 个提交）。
+- T10 走查脚本小改进（含 §20 建议 2/4）；T11 推送 origin。
 - T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
 - T5 遗留：只读诊断命令的 cwd 口径（见 §19 🟡 2）。
 - T6 遗留：`doc`/`flow` Tab 非空渲染、同一轮多 tool_call 的整批决策、`showDocDetail` 未真机走查。
+
+---
+
+## §22 计划文档 v24：T8 灰度放开 runbook 产出 + 门禁命令实跑订正
+
+### 产出
+
+新建 `docs/deployment/agent-tool-approval-gray-release.md`（7 节：前置检查 / 配置影响面 /
+三档灰度节奏 / 观察指标 / 回滚步骤 / 已知缺口 / 门禁长期建议）。
+命名沿用 `docs/deployment/` 下既有 kebab-case 惯例（同目录已有
+`docker-deployment-guide.md`、`production-deployment-checklist.md`）。
+
+### 门禁命令实跑（T9 要求的「实跑附结果」已兑现）
+
+cwd `D:/tmp/CompanyRag`，两次实跑，均为真实命令与真实退出码：
+
+| 命令形态 | 耗时 | 结果 |
+| --- | --- | --- |
+| `-Pintegration-test -pl agent,rag,web,workflow -am test`（§21 原样，无 `-Dtest`） | `real 2m31.814s` | **BUILD FAILURE** |
+| 同上 + `-Dtest='ToolApproval*IT,AgentApproval*IT,TenantAgentIsolationIT,JsonGraphWorkflowIT,WorkflowDefinitionDdlIT,DocumentPublishApprovalPipelineIT' -Dsurefire.failIfNoSpecifiedTests=false` | `real 1m52.773s` | **BUILD SUCCESS**，7 IT / 35 例全绿 |
+
+逐类：`DocumentPublishApprovalPipelineIT` 8、`AgentApprovalResumeRealSaverIT` 5、
+`ToolApprovalConcurrencyIT` 8、`AgentApprovalResumeFallbackGateIT` 2、
+`JsonGraphWorkflowIT` 4、`WorkflowDefinitionDdlIT` 4、`TenantAgentIsolationIT` 4；
+全部 `Failures: 0, Errors: 0, Skipped: 0`。
+
+**§21 原样命令失败原因（已据此订正 §21）**：`company-rag-rag` 的
+`SiliconFlowRerankClientIntegrationTest:14` 带 `@IntegrationTest` 却无可用
+`@SpringBootConfiguration`，报
+`IllegalStateException: Unable to find a @SpringBootConfiguration by searching packages upwards from the test.`
+该类引入自 `be06da60`（早于本方案），因默认 `excludedGroups=integration-test` 长期不被执行，
+缺陷不可见。**与本方案审批链路无关，本轮未修改它**（不在 T8 范围，且不得为让门禁「看起来通过」而删测试）。
+
+### 顺带取证的代码事实（写进 runbook 的回滚章节，均为读码所得）
+
+| 事实 | 出处 |
+| --- | --- |
+| 总开关关闭 → 新请求不挂起 | `ToolApprovalService.needsApproval:273` |
+| 总开关关闭 → 高危工具集合恒空 | `AgentApprovalToolRegistry:45~47` |
+| 高危工具集合来源：`high-risk-tools` 清单 ∪ 工具自报 `requiresApproval()` | `ToolApprovalService:276`、`:558~566`；默认值 `execute`（`application.yml:277`） |
+| 超时收敛器随开关停启 → **关开关后残留 PENDING 变孤儿，不会自动转 DENIED** | `ToolApprovalConverger.start():80` |
+| checkpoint 回收作业同样随开关停启 → `RUNNING` 不再被僵尸回收 | `CheckpointReclaimJob.start():91` |
+| 决策/续跑链路**不读**总开关 → 回滚不等于停止处理已挂起轮次 | `AgentApprovalResumeService` 全文无 `enabled` 引用 |
+
+### 严重问题
+
+无（本轮只新增文档，未改生产代码与配置）。
+
+### 警告
+
+1. **`SiliconFlowRerankClientIntegrationTest` 是坏的**：只要有人用「整模块放开」的
+   `-Pintegration-test` 就会断构建。建议单独立项修复（加 `@SpringBootTest(classes=…)`
+   或改为需要外网 key 时显式跳过），**不要**为过门禁删测试或放宽断言。
+2. **回滚不是「关掉开关就完事」**：关开关会同时停掉超时收敛与 checkpoint 回收，
+   已挂起的 PENDING / `RUNNING` 单成为孤儿且永不收敛。runbook 第 5.2 节给了必须补的两步，
+   执行者若只改环境变量会留下脏数据。
+3. **§21 原样命令已被证明不可用并订正**：后续引用门禁命令一律以 runbook 第 1.2 节的
+   `-Dtest` 白名单版为准。
+
+### 建议
+
+1. 灰度第 1 档必须确认 `agent_approval_requests_created_total{mode="graph"}` **增长**：
+   它是「高危工具集合是否真的配上」的唯一真机信号，集合为空时整条审批链路静默失效。
+2. `resume-zombie-minutes` 必须**大于**续跑流总超时，二者关系反了会导致续跑进行中即被判僵尸、
+   放行第二条续跑 → 高危工具重复执行。灰度期不要动这一项。
+3. 引入 CI 后把白名单版门禁命令放进 CI，并把「`*IT` 必须打标签」做成脚本级校验。
+
+### 剩余缺口（v24 之后）
+
+- T7 文档口径订正（必须在最后做，**不得把 §7 写成三十三类全部通过**）。
+- T10 走查脚本小改进（含 §20 建议 2/4）；T11 推送 origin。
+- T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
+- T5 遗留：只读诊断命令的 cwd 口径（见 §19 🟡 2）。
+- T6 遗留：`doc`/`flow` Tab 非空渲染、同一轮多 tool_call 的整批决策、`showDocDetail` 未真机走查。
+- 新增：`SiliconFlowRerankClientIntegrationTest` 待修复（见本节警告 1）。
