@@ -2122,3 +2122,188 @@ cwd `D:/tmp/CompanyRag`，两次实跑，均为真实命令与真实退出码：
 - T5 遗留：只读诊断命令的 cwd 口径（见 §19 🟡 2）。
 - T6 遗留：`doc`/`flow` Tab 非空渲染、同一轮多 tool_call 的整批决策、`showDocDetail` 未真机走查。
 - 新增：`SiliconFlowRerankClientIntegrationTest` 待修复（见本节警告 1）。
+
+---
+
+## §23 计划文档 v25：T7 文档口径订正 —— spec §7 三十三类终版对照表、四类口径统计与最终缺口清单
+
+> 本轮**只改文档**：未改任何生产代码、测试代码与配置，因此**未重跑门禁**（无代码改动可验），
+> 引用的测试结果一律指向本文档已登记的实跑记录（节号在表内注明），不重述、不换算、不凭记忆写数字。
+>
+> **本节的存在理由**：spec §11-4 把「§7 第 2~33 项（共 32 项）通过」写成验收项，但计划执行过程中
+> 各条目的验证强度差异极大（单元 / 最小图探针 / 需 `-Pintegration-test` 的 IT / 人工真机走查）。
+> 若不逐条钉住口径，「32 项通过」会被读成「全绿」。本节给出**终版逐条口径**，并据此判定
+> spec 是否需要 v3.13（结论见第 4 节）。
+>
+> **计数纪律（本节一律不改）**：13 探针 / 12 项实施前探针 / 10 个 P0 / §7 三十三类 /
+> §11 第 2~33 项共 32 项 / 32 处签名影响 / `ResumeStream` 5 字段。
+
+### 口径定义（四类，互斥归一）
+
+| 口径 | 含义 | 默认门禁是否执行 |
+| --- | --- | --- |
+| ① | 有自动化载体且实跑绿（单元 / `MockMvc` 控制器链路，`mvn test` 内执行） | 是 |
+| ② | 仅机制层 / 最小图探针覆盖，端到端（真 PG + 运行时 graph + 真 saver）未复现 | 是（探针本身在 `mvn test` 内） |
+| ③ | 有 IT 载体，但默认门禁不执行 —— **门禁归属：灰度前，见 runbook 第 1.2 节** | **否** |
+| ④ | 无自动化，靠人工逐行走查或浏览器真机走查 | 否 |
+
+跨口径的条目按「**证明该项核心断言所必需的最强载体**」归主类，其余在表内以 `(+①)` 形式标注。
+
+### 1. spec §7 三十三类逐条终版对照表
+
+| 类别 | 验证载体（类名 · 用例） | 验证层级 | 口径 | 覆盖 | 未覆盖部分与原因 |
+|---|---|---|---|---|---|
+| 1（§8 探针组） | `AgentFrameworkHooksProbeTest`（11 例：P1/P2a/P2a′/P2b/P2c/P3′/P4′/P4″/P4‴/P5′/P7′）、`AgentApprovalResumeProbeTest`（P14×2/P15/P16/P17）、`GraphCoreApiProbeTest`（1 例，`‖ true` 恒真式已清除）、第 13 个探针 P18 同在前者 | 最小图 + 运行时 classpath 单元层 | ② | 部分 | 「附带测量：续跑线程占用」**未做**（§8 明确不计入十二项）；P2d/P6′ 属实施后回归，已分别转为 §7-17 源码级断言与 §7-15/19 载体 |
+| 2 | `AgentApprovalResumeRealSaverIT.suspensionLandsCheckpointInTenantSchemaAndResumeRunsFromIt`（真 PG saver）、`AgentApprovalResumeFallbackGateIT.approvedResumeExecutesToolThroughProductionGateAndBackfillsExecuted`（真兜底门）、`AgentApprovalResumeEndToEndTest.approvedBatchResumes…`（内存 fake，+①） | Testcontainers IT | ③ | 完全 | — |
+| 3 | `AgentApprovalResumeEndToEndTest.rejectedBatchStillResumesAndKeepsReasonOutOfToolExecution`、`AgentApprovalResumeFallbackGateIT.sameGateStillBlocksWhenNoApprovalFeedbackPresent`（+③）、`AgentFrameworkHooksProbeTest.p2c_rejectedFeedbackWhetherToolExecuted`（P2c 口径来源） | 单元 + IT | ① | 完全 | — |
+| 4 | `ToolApprovalConvergerTest.convergeTenant_expiredPending_usesConditionalUpdateNotUpdateById`、`convergeTenant_timeoutConverged_countsTimeoutDecisionAndWait`、`converger_hasNoGraphOrStreamingDependency_timeoutNeverRunsResumeInScheduler` | 单元（mock mapper + 构造依赖反射） | ② | 部分 | spec 要求「**用线程名断言** Converger 未在调度线程内跑 graph」；实际用「构造器参数类型白名单」等价替代（反射断言不含 `StreamingAgentExecutor`/`RagAgentService`/`AgentApprovalResumeService`）。等价但不等于线程名断言，登记为偏离 |
+| 5 | `ToolApprovalConcurrencyIT.rlsHidesOtherTenantApprovalsFromReadAndClaim`（RLS 真库）、`ChatControllerResumeHttpTest.resume_crossTenant_returnsHttp403_notStreamFailBody`（+①）、`AgentApprovalResumeEndToEndTest.resumeWithOtherTenantHeaderIsRejectedWithoutTouchingApproval`（+①） | IT（RLS 只有 IT 能证） | ③ | 完全 | — |
+| 6 | `AgentApprovalResumeRealSaverIT.twoRoundsOnSameSessionGetIndependentCheckpointsAndConsistentThreadId`（真 PG 核对两轮 `checkpoint_id` 不同行）、`AgentApprovalResumeEndToEndTest.twoSuspendedRoundsInSameSession…`（+①） | IT | ③ | 完全 | — |
+| 7 | `AgentToolRegistryTest.executeTool_deniedVerdict_neverRunsToolNorRecordsAudit` / `approvedVerdict_runsToolAndRecordsAudit` / `withoutApprovalService_stillExecutes`（SYNC/MCP 通道）、`AggregatedToolCallbackProviderTenantScopedTest`（GRAPH 通道逐次 `toolCallId` 比对，见 §17）、`TenantAgentIsolationIT.workflowToolNeverEntersSharedAgentToolRegistry`（+③） | 单元 + IT | ① | 完全 | — |
+| 8 | `ToolApprovalConcurrencyIT`（8 例：并发 `claimResume` 恰 1 成功、整批 RUNNING、幂等落单、二次抢占落空等） | IT | ③ | 完全 | — |
+| 9 | `AgentApprovalResumeServiceTest.resume_whenStreamSuspendedAgain_marksFailedSoNextRoundCanResume` / `resume_whenStreamBuildFailsAfterClaim_marksFailedInsteadOfStuckRunning` / `markResumeFailedSql_keepsStatusForRetry` | 单元（含 SQL 文本契约） | ① | 完全 | — |
+| 10 | `AgentFrameworkHooksProbeTest.p3prime_resumePreconditionsAndResumeFlagBan`（断言 ①`saver.get` 非空 ②`toolFeedbacks` 非空 ③HITL `.resume()` 抛 `IllegalArgumentException`） | 最小图探针 | ② | 部分 | **后半条「workflow 普通门节点的 `.resume()` 不抛」无任何载体** —— 探针只断言了「必须抛」这一半，防「禁令被过度泛化」的那半未落地（缺口 G-1） |
+| 11 | `ToolApprovalControllerTest.decide_rejectsPartialCoverage_ofPendingBatch`、`decide_rejectsDuplicatedToolCallId` | 单元（`MockMvc`/standalone） | ① | 部分 | 后半条「**若强行续跑，`validateFeedback` 返回 false 重新挂起且不重复落 PENDING 单**」无载体：`validateFeedback` 是框架内部行为，绕过 `/decide` 的 400 才能触达，当前无该路径的用例（缺口 G-2） |
+| 12 | `ToolApprovalServiceTest.needsApproval_whenDisabled_returnsFalse`、`AgentApprovalToolRegistryTest.whenDisabled_returnsEmptySet`、`ToolApprovalConvergerTest.start_whenDisabled_doesNotSchedule`、`CheckpointReclaimJobTest.start_whenApprovalDisabled_doesNotSchedule` | 单元（四个停启点逐个） | ① | 完全 | — |
+| 13 | **真机走查**（§14：生产 `AgentFactory` 装配链路，`read_skill` 真实执行，`TOOL_START/TOOL_END read_skill`）；辅助自动化 `SkillsHookRuntimeTest` 2 例（**自建** `ReactAgent`，非生产装配） | 人工真机 + 单元 | ④ | 部分 | 生产 `AgentFactory` 创建 `SkillsAgentHook` 时**未配 `groupedTools`**，故目标日志 `SkillsInterceptor: added N tool(s) for skill …` 在生产不出现；技能绑定工具的「动态解锁」只在自建 Agent 上被自动化证明（口径限定，不得表述为完全满足） |
+| 14 | **真机走查**（§14 Chrome 六检查点：不含「网络错误」/不补「回答中断」/`decision` 轮询累计 10 次/续跑后再挂起继续轮询/上限文案/多会话不互顶）；§15 人工逐行走查 `index.html` 并修掉 `catch` 分支误报路径 | 人工 + 浏览器 | ④ | 部分 | 仓库无 JS 测试设施（无 vitest/jest），修复本身**无自动化回归**；审批中心页 UI 的表格渲染与按钮交互未逐项走查（决策由页面同源 `fetch` 完成） |
+| 15 | `ToolApprovalDdlConsistencyTest`（**两个同名类**：tenant 7 例单侧 + bootstrap 7 例跨文件集合比对）、`SchemaMigrationToolApprovalInterruptTest.migrateToolApproval_missingColumn_failsFastAndStillCoversOtherSchemas` | 单元（DDL 文本解析 + 集合比对） | ① | 完全 | — （但 spec 口径本身与代码不符，见第 4 节偏离 D-1：spec 写「7 个新列」，代码为 **8 列**） |
+| 16 | `SchemaMigrationToolApprovalInterruptTest.migrateToolApproval_firstSchemaFails_stillMigratesRemainingSchemas`、`migrateToolApproval_allSchemasSucceed_executesPerSchemaAndDoesNotThrow` | 单元 | ① | 完全 | — |
+| 17 | `NodeOutputMapperTest.extractApproval_redactsSensitiveArguments` / `extractApproval_redactsKeyValueForm` / `map_interruptionFrame_emitsSingleApprovalRequiredCarryingAllFrames` / `streamingExecutor_neverReadsRawToolFeedbackArguments`（源码级 import 白名单）、`StreamingAgentExecutorStreamTest.executeStream_interruptionFrame_emitsSingleApprovalRequiredWithAlignedRequestIds`、`ToolApprovalServiceTest.createRequest_masksSecretInCommandValue_beforePersist` | 单元 + 源码级架构断言 | ① | 完全 | — |
+| 18 | `ChatControllerSpecialSessionIdChainTest`（11 例：`/`、`.`、`%`、中文等特殊 `sessionId` 逐字符抵达三个消费点 + 长度 128/129 边界）、`DownloadServiceSessionIdPathTest`（19 例目录清洗）、`ToolApprovalControllerTest.decide_rejectsMalformedThreadId` | 单元（`MockMvc` 控制器链路） | ① | 部分 | 未做**浏览器端到端**（真实前端发起 + 真实刷新恢复）；本轮口径是「控制器链路 + 下载目录层」，与 spec「三个接口均正常工作」相比，`resume` 接口侧靠 `ChatControllerResumeHttpTest` 的 `threadId` 白名单间接覆盖 |
+| 19 | `StreamingAgentExecutorStreamTest.executeStream_interruptionFrame_finishesWithSuspendedAndNoDone`（①`SUSPENDED` 确实发出）、`ChatControllerStreamTest`（②挂起轮不落库）、`executeStream_interruptionFrame_emitsSingleApprovalRequiredWithAlignedRequestIds`（③恰好一条 + `requestIds`/`frames` 同序等长） | 单元 | ① | 完全 | — |
+| 20 | `ToolApprovalControllerTest.pending_withoutMode_doesNotFilterByApprovalMode`、`pending_withMode_filtersByThatMode`、`pending_rejectsUnknownMode` | 单元 | ① | 完全 | — |
+| 21 | `CheckpointReclaimJobTest.reclaimZombieResume_thresholdFromResumeStartedAt_notDecidedAt`、`zombieReclaimSql_judgesOnlyByResumeStartedAt_neverDecidedAt`；`resumeReady` 恢复侧 `ToolApprovalServiceTest.isResumeReady_failedBelowLimit_returnsTrue` | 单元（SQL 文本 + 调度逻辑，mock mapper） | ① | 部分 | 未做「**伪造 `resume_started_at` 早于 5 分钟 → 跑清理任务 → 查真库为 `FAILED`**」的端到端；真库侧仅 `ToolApprovalConcurrencyIT` 覆盖了相邻语义（缺口 G-3） |
+| 22 | `CheckpointReclaimJobTest.zombieReclaimSql_judgesOnlyByResumeStartedAt_neverDecidedAt`（SQL 只判 `resume_started_at`）、`ToolApprovalConcurrencyIT.secondClaimFailsWhileFirstRoundStillRunning`（+③） | 单元 SQL 契约 + IT | ② | 部分 | spec 要求「伪造 `decided_at` 早于 10 分钟、`resume_started_at` 为当前时刻的 `RUNNING` 单，跑清理后**仍为 `RUNNING`**」的**真库伪造用例**无载体 —— 现以「SQL 文本不含 `decided_at`」等价替代（缺口 G-3） |
+| 23 | `ToolApprovalServiceTest.isResumeReady_attemptsExhausted_returnsFalse`、`CheckpointReclaimJobTest.claimResumeSql_enforcesRetryCap`、`ToolApprovalConcurrencyIT.claimIsRefusedOnceAttemptsReachCap`（+③） | 单元 + IT | ① | 完全 | — |
+| 24 | `ToolApprovalControllerTest.decide_mapsApiVocabularyToDbVocabulary`、`decision_countsStatuses_withExecutedAlsoCountedAsApproved`、`ToolApprovalServiceTest.deny_whenPending_returnsTrueAndSetsRejected`、`ToolApprovalStatusTest.literals_matchDatabaseVocabulary` | 单元 | ① | 完全 | — |
+| 25 | `AgentApprovalResumeProbeTest.p14_firstRunConfigReachesGraphWithFullTenantSnapshot`（首次链路 `graph.stream(inputs, config)`）、`p14_resumeContextComesFromForResumeNotCaptureNow`（resume 侧 `forResume`）、`p15_stateConstructionHappensExactlyOnceInsideGraphStream`（`streamFromInitialNode` 恰 1 次） | 单元探针 | ① | 完全 | — |
+| 26 | `StreamingAgentExecutorStreamTest.executeStream_suspension_keepsSameThreadIdAcrossAllFivePlaces`、`AgentApprovalResumeRealSaverIT.twoRoundsOnSameSessionGetIndependentCheckpointsAndConsistentThreadId`（+③，真库 `thread_id` 列） | 单元 + IT | ① | 完全 | — |
+| 27 | 写入侧 `StreamingAgentExecutorStreamTest.executeStream_interruptionFrame_persistsWithThreadIdAndOriginalQuery` + `ToolApprovalServiceTest.createGraphRequests_persistsEveryFrameInOrder`；传递侧 `AgentApprovalResumeProbeTest.p16_queryTextRoundTripsFromDatabaseIntoResumeStream`；落库侧 `ChatControllerResumeHttpTest.resume_done_persistsConversation_withHeaderTenantValue_notThreadLocal` | 单元（三段各自闭合） | ① | 完全 | — |
+| 28 | `AgentApprovalResumeRealSaverIT.resumeMustNotDuplicateSuspendedMessages`（真 PG，D-1 的守卫，`45f1f65` 修复后转绿）、`AgentApprovalResumeProbeTest.p18_resumePathFeedsCheckpointMessagesWithoutDoubling`（+②）、`AgentFrameworkHooksProbeTest.p4prime` / `p4triplePrime`（机制层，+②） | IT | ③ | 完全 | — |
+| 29 | `AgentApprovalResumeRealSaverIT.resumeMustNotReinjectRequestInputs`、`StreamingAgentExecutorStreamTest.executeStream_resumeBranch_neverInjectsMessages_andKeepsCheckpointHistoryIntact`（+①） | IT | ③ | 完全 | — |
+| 30 | `AgentApprovalResumeRealSaverIT.resumeReusesFirstGraphExecutionId`（真库双向）、`AgentFrameworkHooksProbeTest.p7prime_graphExecutionIdReuseOrRegenerate`（机制层，+②） | IT | ③ | 完全 | — |
+| 31 | `AgentApprovalResumeServiceTest.resume_passesControllerCancelledFlagAndForResumeContextUnchanged`（`ctx.userId()` = 发起人）、`ChatControllerResumeHttpTest.resume_done_persistsConversation_withHeaderTenantValue_notThreadLocal`（快照 `userId=42` vs 登录审批人 `7`，落库记发起人）、`resume_crossTenant_returnsHttp403_notStreamFailBody`（`headerTenantId` 被消费）、`resume_whenRowBelongsToOtherTenant_throwsAccessDenied` | 单元 + `MockMvc` | ① | 完全 | — |
+| 32 | `ChatControllerThreadIdChainTest.threadIdArrivesUnchangedAtEveryLayer_andDiffersFromSessionId`（真 Controller → 真 Service spy → 真 Executor → mock `CompiledGraph` 四层打点） | 单元 | ① | 完全 | — |
+| 33 | ①两条出口：`ChatControllerResumeHttpTest`（403×3 / 500 / 200+body code×2 / 400）；②同一 `cancelled` 对象：`AgentApprovalResumeServiceTest.resume_passesControllerCancelledFlagAndForResumeContextUnchanged`（`assertSame`）+ `resume_whenStreamCancelled_leavesRunningForZombieReclaimInsteadOfFailing`；⑤熔断建流即归还：`resume_recordsCircuitSuccessImmediatelyWithoutWaitingForStream` / `resume_returnsStreamWithCircuitPermissionAlreadyAccountedAsSuccess` / `resume_whenStreamBuildThrows_recordsFailedCallInMetrics` / `sourceCode_neverWritesCircuitResultFromStreamTermination` | 单元 + `MockMvc` | ① | 部分 | **③「流内回调抛不可预期异常 → `.onErrorResume` 吞掉、不穿透到 `GlobalExceptionHandler`」无载体**；**④「端点返回后请求线程 `TenantContext` 已 `clear()`」只在 Service 层有正向断言**（`resume_appliesSnapshotForOwnQueriesAndClearsThreadContextOnExit`、`resume_clearsThreadContextEvenWhenAuthorizationFails`，均断 `getSchema()` 为 null），**Controller 侧 `finally`（`ChatController:424-425`）无断言**；`ChatControllerStreamTest:312/467` 的同类断言针对 `chatStream`，不能替代。**③⑤的 `.onErrorResume`（`ChatController:454`）穿透性亦为读码所得，非被测证据**（缺口 G-4） |
+
+### 2. 四类口径统计
+
+| 口径 | 条目 | 数量 | 占 33 |
+| --- | --- | --- | --- |
+| ① 自动化载体且实跑绿（默认门禁执行） | 3、7、9、11、12、15、16、17、18、19、20、21、23、24、25、26、27、31、32、33 | **20** | 60.6% |
+| ② 仅机制层 / 最小图探针，端到端未复现 | 1、4、10、22 | **4** | 12.1% |
+| ③ 有 IT 载体但**默认门禁不执行**（门禁归属：灰度前，runbook 第 1.2 节） | 2、5、6、8、28、29、30 | **7** | 21.2% |
+| ④ 无自动化，靠人工 / 浏览器真机走查 | 13、14 | **2** | 6.1% |
+
+按「是否覆盖」再切一刀（与上表是**两个正交维度**，同一条目在两张表各出现一次）：
+
+| 覆盖度 | 条目 | 数量 |
+| --- | --- | --- |
+| 完全覆盖 | 除下行外的全部 | **23** |
+| 部分覆盖（存在明确的未落地子断言） | 1、4、10、11、13、14、18、21、22、33 | **10** |
+| 未覆盖 | 无 | **0** |
+
+> **口径结论（不得越线）**：§7 三十三类中，**0 项未覆盖、10 项部分覆盖、23 项完全覆盖**；
+> 其中 7 项（21.2%）的核心断言**只在 `-Pintegration-test` 下执行**，日常 `scripts/verify.sh` 不跑
+> （T9 决策 B，见 §21）。因此**任何场合都不得把 §7 表述为「三十三类全部通过」**，
+> 也不得把「灰度前门禁已跑绿」等同于「回归门禁覆盖」—— 后者目前不存在（仓库无 CI）。
+
+### 3. 最终缺口清单（收口时点全量登记，按处置方式分三组）
+
+**A. 断言缺口（spec 写了、代码里没有载体；补测试即可关闭）**
+
+| 编号 | 缺口 | 影响 | 建议处置 |
+| --- | --- | --- | --- |
+| G-1 | §7-10 后半条：workflow 普通门节点 `.resume()` **不抛** 无断言 | HITL 禁令被过度泛化到普通门节点时无人报警，会打断既有工作流审批 | 在 `AgentFrameworkHooksProbeTest` 或 workflow 侧补一条「普通门 `.resume()` 不抛」的对照用例 |
+| G-2 | §7-11 后半条：绕过 `/decide` 400 强行续跑时 `validateFeedback` 重新挂起且**不重复落 PENDING 单** | 整批约束的第二道防线只存在于框架内部，无回归网 | 在 `AgentApprovalResumeRealSaverIT` 基座上补「部分反馈续跑 → 仍挂起且不新增单」用例 |
+| G-3 | §7-21 / §7-22 的真库伪造用例（僵尸回收阈值、决策延迟不误杀）现以 SQL 文本等价替代 | `resume_started_at` 与 `decided_at` 的语义颠倒只能靠读 SQL 文本发现，改 SQL 拼装方式即失效 | 复用 `ToolApprovalConcurrencyIT` 基座补两条真库伪造用例 |
+| G-4 | §7-33③④：resume 端点「流内异常不穿透到 `GlobalExceptionHandler`」无载体；`finally` 清 `TenantContext` **只有 Service 层断言，Controller 层 `finally` 无断言** | 若 Controller 的 `finally` 被误改成 `doFinally`（异步线程上执行），Tomcat 线程复用时残留租户上下文且无测试报警 | `ChatControllerResumeHttpTest` 补两条（Service 返回 `Flux.error` 时端点不产生 500、端点返回后 `TenantContext.getTenantId()` 为 null） |
+| G-5 | §7-14 / §7-13 的生产装配与前端行为**无自动化回归** | 前端改动（含 §15 修的 `catch` 分支、§20 修的下发上限）退化不会被发现 | 需先与用户确认是否引入最小 JS 测试设施；本轮不动 |
+
+**B. 环境 / 流程缺口（不是代码缺陷，放开前必须有归属人）**
+
+| 编号 | 缺口 | 出处 |
+| --- | --- | --- |
+| P-1 | `promtool check rules prometheus-rules.yml` **仍未执行**（本机无该二进制），审批域 5 条告警表达式未经校验 | T1 遗留；runbook 1.4 已标红 |
+| P-2 | 多实例下 `agent_approval_pending` 的聚合口径未定（各实例各自上报 or 取其一） | T1 遗留；runbook 4.1 |
+| P-3 | 「灰度前门禁」是**流程约束而非技术约束**：仓库无 CI，靠人执行 runbook 第 1.2 节 | §21 警告 1；runbook 第 6 节第 2 条 |
+| P-4 | `-Pintegration-test` 是标签级放开，新增未打标签的 `*IT` 会进默认 `mvn test` 并起容器断构建 | §21 警告 2；runbook 第 6 节第 3 条 |
+| P-5 | `SiliconFlowRerankClientIntegrationTest` 是历史坏测试（引入自 `be06da60`），整模块放开 `-Pintegration-test` 恒定 `BUILD FAILURE`；**不得为过门禁删测试或放宽断言** | §22 警告 1；runbook 1.3 |
+
+**C. 已登记的行为遗留（本轮判定不改，需产品/运维口径确认）**
+
+| 编号 | 遗留 | 出处 |
+| --- | --- | --- |
+| L-1 | 只读诊断命令（`ls`/`cat`/`dir`）仍按 cwd 基准，模型用「项目根相对」写法会失败并重试，表现为审批单增殖 | §19 🟡 2 |
+| L-2 | 同一轮内「再次挂起」与「真失败」共用 `resume_attempts`；epoch 只解决跨轮累积，彻底区分需扩 `resume_state` 状态机 | §18 🟡 2 |
+| L-3 | 单条入口 `createGraphRequest` 无 `@Transactional`，`epoch = MAX+1` 与 insert 非同一事务（生产链路只走整批入口） | §18 🟡 5 |
+| L-4 | `toolStatusText` 的 APPROVED 分支在审批中心页不可达（`/pending` 服务端强制 `status=PENDING`），该文案未经真机验证 | §20 🟡 1 |
+| L-5 | 前端权限判定依赖可篡改的 `localStorage.role`（服务端有 `@PreAuthorize` 兜底，属体验层，审计时不得当访问控制） | §20 建议 2 |
+| L-6 | 审批中心页 `doc`/`flow` Tab 非空渲染、`showDocDetail` 弹窗、同一轮多 `tool_call` 的多行整批决策，**仅单测覆盖，未真机走查** | §20 未覆盖项；runbook 第 6 节第 5 条 |
+| L-7 | GRAPH 通道缺 `toolCallId` 时放行判定退化为「按工具名匹配」（打 `warn`）；灰度期需靠该日志确认拦截器装配是否生效 | §17 🟡 |
+
+### 4. spec §11 验收口径与实际执行的偏离，及是否需要 spec v3.13
+
+逐条比对 spec §11（6 项）：
+
+| spec §11 | 计划实际执行 | 偏离判定 |
+| --- | --- | --- |
+| 1：十二项实施前探针全部通过（前置门槛，运行时 classpath） | 12 项实施前探针 + 第 13 个探针 P18 + `GraphCoreApiProbeTest` 全绿；P2d/P6′ 按 spec 自身口径转为实施后回归 | **无偏离**（计数不变） |
+| 2：受影响模块 `mvn -o test-compile` 通过 | 六模块 `test-compile` 通过（本文 Task 7 小节登记） | **无偏离** |
+| 3：scoped 单测全绿（点名 6 类 + 3 个改造测试类，含 §7-33 **五项断言**） | 全部点名类均有载体并实跑绿（`RagAgentServiceStreamTest` 8 例、`ChatControllerStreamTest` 等，见 Task 7/8 登记）；`ToolApprovalDdlConsistencyTest` 实际落成**两个同名类**（tenant 单侧 + bootstrap 跨文件），比 spec 更强 | **偏离 D-2（实现优于 spec）**，建议 v3.13 写清两个类的分工。**但 §11-3 内嵌的 §7-33 五项断言中「异常不穿透」与「`finally` 清上下文」两项按本节口径无 Controller 层载体（G-4），故 §11-3 只能判「实质满足、两项子断言待补」，不得判完全通过** |
+| 4：集成测试 §7 第 2~33 项（共 32 项）通过 | 23 项完全 / 10 项部分 / 0 项未（见第 1、2 节）；且 7 项核心断言只在 `-Pintegration-test` 下执行，日常门禁不跑 | **最大偏离 D-3**：spec 未区分门禁归属，也未标注子断言未落地。计数 32 不变 |
+| 5：全链路走读（挂起 → 前端 awaiting → 整批 decide → 轮询 → resume → 落库） | 已由 §14 真机走查 + §20 审批中心页走查覆盖，并因此发现并修复 D-3；审批中心页 UI 三项未走查（L-6） | **无实质偏离**，走查残留登记为 L-6 |
+| 6：门禁 `scripts/verify.sh` 实跑 exit=0 | Task 7/8 均记录 exit=0；§21 决策后 `verify.sh` **明确不含集成 IT** | **偏离 D-4**：spec §11-6 未登记「IT 不在日常门禁」这一门禁归属 |
+
+事实性偏离（读码所得，**必须同步、但不属于计数改动**）：
+
+| 编号 | spec 原文 | 代码实际 | 证据 |
+| --- | --- | --- | --- |
+| D-1 | §7-15（`:1610`）「执行 `ADD COLUMN IF NOT EXISTS` 后 **7 个**新列存在」；§6.3（`:1407`）「断言 **7 个**新列」；§6.3 表（`:1417-1420`）「+7 条 ALTER」「实参 **23 → 30**」「**合计新增 11 个 `%s`**」；§9（`:1688`）实体「**+7 字段**」、`:1700` bootstrap「**+7 列**」 | `tool_approval_request` 新列为 **8 个**（T4 引入 `resume_epoch`），实体 `ToolApprovalRequest` 同步为 **8 个新字段**；`buildCreateTableSql` 占位符/实参实测 **31**（即 23 → **31**），`buildCreateIndexSql` 实测 **28**（与 spec 一致），故合计新增 **12 个 `%s`** | `TenantServiceImpl.java:296-305`（8 条 `ADD COLUMN IF NOT EXISTS`）、`buildCreateTableSql` 的 `.formatted(...)` 实参 31 个；`ToolApprovalRequest.java:57-98`（8 个新字段）；两个 `ToolApprovalDdlConsistencyTest` 的 `EXPECTED_NEW_COLUMNS` 均为 8 项 |
+
+**是否需要 spec v3.13 的判定：需要，但只做「口径同步」，不做计数改动。** 具体应同步三处：
+
+1. **D-1**：§7-15 的「7 个新列」→「8 个新列」；§6.3 的「断言 7 个新列」「+7 条 ALTER / 23 → 30 / 合计 11 个 `%s`」
+   → 「8 个 / +8 条 ALTER / 23 → 31 / 合计 12 个 `%s`」；§9 的 bootstrap「+7 列」与实体「+7 字段」→「+8」。
+   并保留 §6.3 既有纪律「不存在 9 或 32 的口径」不动（该纪律针对的是 v3.6 的自相矛盾，与本次加列无关）。
+2. **D-3 / D-4**：§11-4 补一句门禁归属限定 —— 「其中 §7-2/5/6/8/28/29/30 共 7 项依赖 `-Pintegration-test`，
+   按 T9 决策归**灰度前门禁**（runbook 第 1.2 节白名单命令），日常 `scripts/verify.sh` 不含集成 IT」。
+3. **G-1 / G-2 / G-4**：§7-10、§7-11、§7-33③④ 的子断言标注「当前无自动化载体」，避免被读成已闭环。
+
+**明确不做**：不改 §7 三十三类、§11 第 2~33 项共 32 项、12 项实施前探针、10 个 P0、32 处签名影响、
+`ResumeStream` 5 字段这些计数；不在本轮擅自改动 spec 文件（v3.13 需用户确认后再落）。
+
+### 严重问题
+
+无。本轮只订正文档口径，未触碰生产代码、测试代码与配置。
+
+### 警告
+
+1. **「0 项未覆盖」不等于「可放开」**：10 项部分覆盖里有 4 项（1/4/10/22）的核心防线靠机制层等价替代，
+   3 项（13/14/18）靠人工，G-2 与 G-4 的子断言在**生产装配层**没有载体（G-4 仅 Service 层有等价断言）。
+   放开决策应针对**具体缺口**判断，
+   而不是看统计数字。
+2. **spec 的 DDL 计数与代码不符（D-1）是本轮新发现的**：此前各轮引用 spec 时未复核列数，
+   直到 T4 加 `resume_epoch` 后代码变成 8 列。按「文档与代码不符时以代码为准并登记差异」的纪律处理，
+   代码侧无需改动（两个 DDL 一致性测试已钉住 8 列，且两侧同步）。
+3. **本轮未重跑任何测试**：无代码改动，重跑不产生新信息；所有测试结论均指向本文档已登记记录。
+   若需要以当前 tip 重证，须按 runbook 第 1.2 节白名单命令实跑，并注意 `VERIFY_BASE` 回退 `@{upstream}`
+   而非「当前 tip」（`scripts/verify.sh:48`）。
+4. **G-4 是缺口清单里唯一牵连验收项的**：spec §11-3 明确把「异常不穿透」「`finally` 清上下文」写进
+   §7-33 的五项断言并要求全绿，因此它不是「spec 没写的加分项」，而是**当前无法出示证据的验收子项**。
+   若只补一条缺口，应先补 G-4。
+
+### 建议
+
+1. 缺口 G-1 ~ G-4 合并成**一轮补测**（都是「往既有测试类加 1~2 条断言」，共用现成载体，
+   不需要新建基座），比分散开轮更省上下文。
+2. spec v3.13 与「引入 CI runner」（P-3）可一并立项：CI 就绪后，D-3/D-4 的门禁归属表述才有技术约束支撑。
+3. 灰度第 1 档执行时，把第 3 节 B 组（P-1 ~ P-5）作为**逐项打勾**清单，而不是散落在 runbook 各处。
+
+### 剩余缺口（v25 之后）
+
+- T10 走查脚本小改进（§20 建议 2/4：自动清理历史 PENDING、走查前停实例）。
+- T11 推送 origin（**需用户确认**，本文档与前述提交目前仅在本地，`main` 领先 `origin/main`）。
+- 断言缺口 G-1 ~ G-5、流程缺口 P-1 ~ P-5、行为遗留 L-1 ~ L-7（见第 3 节）。
+- spec v3.13 的三处口径同步（见第 4 节，待用户确认后落地）。
