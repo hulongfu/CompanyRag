@@ -63,22 +63,37 @@ JAVA_HOME=D:/programFile/java/jdk-17 \
 > `AgentApprovalResumeRealSaverIT:103` 用非特权应用身份连接，该报错正是被测行为的证据之一。
 > 不要因它判定失败，判定只看 surefire 计数与 `BUILD` 结果。
 
-### 1.3 已知的门禁命令坑（务必按上面的限定版执行）
+### 1.3 整模块放开曾恒定失败（P-5，已修复）
 
-**不要**直接用「`-Pintegration-test` 不加 `-Dtest`」的整模块放开。实跑证据
-（同参数去掉 `-Dtest` 后 `real 2m31.814s`）显示：`company-rag-rag` 模块会因
-`SiliconFlowRerankClientIntegrationTest` 报
+**历史症状**：直接用「`-Pintegration-test` 不加 `-Dtest`」的整模块放开时，`company-rag-rag`
+会因 `SiliconFlowRerankClientIntegrationTest` 报
 
 ```
 IllegalStateException: Unable to find a @SpringBootConfiguration by searching packages upwards from the test.
 ```
 
-而 **BUILD FAILURE**。该类带 `@IntegrationTest`（`company-rag-rag/.../rerank/SiliconFlowRerankClientIntegrationTest.java:14`）
-却没有可用的 `@SpringBootConfiguration`，属**早于本方案存在的历史遗留坏测试**
-（引入自 `be06da60`，因默认 `excludedGroups=integration-test` 从未被执行过，缺陷长期不可见）。
+而 **BUILD FAILURE**。该类当时带 `@IntegrationTest`（含 `@SpringBootTest`）却无可用
+`@SpringBootConfiguration`，属早于本方案的历史遗留缺陷（引入自 `be06da60`，因默认
+`excludedGroups=integration-test` 从未被执行过，缺陷长期不可见）。
 
-它与本方案的审批链路无关，但会让「整模块放开」的门禁命令恒定失败。
-处置建议见第 6 节第 4 条与第 7 节。在其修复前，门禁一律用 1.2 的限定版命令。
+**已修复（P-5 关闭）**：该类不再起 Spring 容器 —— 被测对象本就只是一个由
+`RerankConfigProperties` 构造的 `RestClient`，故改为直接 new；并加类级
+`@EnabledIfEnvironmentVariable`，未配置真实 `SILICONFLOW_API_KEY`（未设置，或值等于
+yml 占位符 `default_siliconflow_api_key`）时整类**跳过**而非失败。三态实测：
+
+| 环境 | 结果 |
+|------|------|
+| 无 `SILICONFLOW_API_KEY` | `tests=4 skipped=4 failures=0`，EXIT=0 |
+| 值为占位符 `default_siliconflow_api_key` | 同上（负向预查生效，不会拿占位符打真机） |
+| 假的 `sk-…` 值 | `skipped=0 errors=4`（`401 Unauthorized`）—— 证明守卫确有放行能力，不是永久跳过 |
+
+**修复后的实跑范围（务必照此理解）**：仅 `company-rag-rag` 单模块整模块放开复跑过，
+结果 `Tests run: 222, Failures: 0, Errors: 0, Skipped: 4` / **BUILD SUCCESS**。
+**四模块联合放开（1.2 的 `-pl` 组合）未据此重跑**，因此 1.2 的 `-Dtest` 白名单版
+**仍是本 runbook 的权威门禁命令**；把它换成整模块放开之前，需先实跑一次四模块联合验证。
+
+真机 rerank 的 `latency < 5000ms` 断言只在配了真实 key 时才会执行，属外网链路粗筛，
+**不是性能 SLA**，不得作为性能结论引用。
 
 ### 1.4 可观测性前置
 
@@ -274,9 +289,11 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
 2. **依赖 `-Pintegration-test` 的条目默认门禁不执行**（T9 决策 B：归灰度前门禁）。
    仓库无 CI，「灰度前必跑」目前是**流程约束而非技术约束**——靠人执行本文，不是靠机器拦。
 3. **`-Pintegration-test` 是标签级放开**：任何人新增未打 `integration-test` 标签的 `*IT`，
-   会进默认 `mvn test` 并尝试起容器而断构建（`pom.xml:274~275` 有注释约束但靠人工遵守）。
-4. **`SiliconFlowRerankClientIntegrationTest` 是坏测试**，会让整模块放开恒定失败（见 1.3）。
-   建议单独修复或移除，不要为了门禁能过而放宽断言。
+   会进默认 `mvn test` 并尝试起容器而断构建。该约束**已由 `scripts/check-it-tags.sh` 机器校验**
+   并接入 `scripts/verify.sh`（P-4 关闭），不再只靠 `pom.xml` 注释与人工遵守。
+4. ~~`SiliconFlowRerankClientIntegrationTest` 是坏测试，会让整模块放开恒定失败~~
+   → **P-5 已关闭**（见 1.3）：改为不起容器 + 凭证守卫跳过。但**四模块联合放开未据此重跑**，
+   1.2 的 `-Dtest` 白名单版仍是权威门禁命令。
 5. **审批中心页走查未覆盖**：`doc`/`flow` Tab 的非空渲染、`showDocDetail` 弹窗、
    以及「同一轮多 tool_call」的多行整批决策（真实链路本轮只产生 1 个 tool_call，
    多行分组仅有单测覆盖）。
@@ -298,5 +315,7 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
 2. 在 CI 就绪前，**不要**把 `-Pintegration-test` 塞进 `scripts/verify.sh`：
    该脚本 `:7` 承诺的是「只编译并测试有改动的模块」的最快反馈，塞进去会让每次窄改动
    都要起 Docker，且无 Docker 的环境直接断构建。
-3. 给 `*IT` 打标签加一道静态检查（如 `scripts/check-module-deps.sh` 那样的一条校验），
-   把第 6 节第 3 条的人工约束变成机器约束。
+3. ~~给 `*IT` 打标签加一道静态检查~~ → **已落地（P-4）**：`scripts/check-it-tags.sh`
+   已接入 `scripts/verify.sh`，第 6 节第 3 条从人工约束变为机器约束。
+   退出码 2 专门表示「扫描失效」（扫描根不存在或一个 `*IT.java` 都没找到），
+   与「全部合规」严格区分，避免检查本身悄悄失效。

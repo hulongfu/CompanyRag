@@ -3303,7 +3303,7 @@ id 是**能拿到的**，即退化分支在生产路径上**预期不触发**。
 |----|------|----------------|
 | §7-13 生产装配（`AgentFactory` 未配 `groupedTools`） | 判定为「口径限定 + 安全不变式测试」 | 仅新增注释，装配行为零改动 |
 | P-4 `*IT` 标签静态自检 | 落地为脚本并接入本地门禁 | 否 |
-| P-5 rerank 坏测试 | **未动**，跨域须先征询用户 | 否 |
+| P-5 rerank 真机测试 | 补凭证守卫（**经用户裁决**，见第 4 节） | 否（仅测试代码） |
 
 ### 2. §7-13 判定：不补 `groupedTools`，且这是当前唯一正确形态
 
@@ -3397,23 +3397,61 @@ deny `:273`、审计投递 `:299`）。因此：
 紧跟既有的模块依赖方向检查；根 `pom.xml` 注释同步指向该脚本，声明「不再只靠人工遵守」。
 `bash -n scripts/verify.sh` 通过；`pom.xml` 经 XML 解析校验通过；`mvn -N validate` `EXIT=0`。
 
-### 4. 变更清单（本轮）
+### 4. P-5：真机 rerank 测试补凭证守卫（经用户裁决后处置）
+
+给定三个选项后用户选定「补凭证守卫：无 API Key 时 skip 而非 fail，延迟断言标记为仅真机有效」。
+实施时发现**真实根因比 §29 登记的更深**：
+
+- §29 的口径是「它打真实 API + 含网络延迟断言，所以恒定失败」；
+- 实际失败点在**更早**的位置 —— `company-rag-rag` 模块内没有任何 `@SpringBootConfiguration`，
+  该类带 `@SpringBootTest`（经 `@IntegrationTest` 组合）必然抛
+  `Unable to find a @SpringBootConfiguration`。**即配了真 key 也一样崩**，
+  单加凭证守卫并不足以修复。
+
+故在同一改动里一并处理：被测对象 `SiliconFlowRerankClient` 本就只是由
+`RerankConfigProperties` 构造的一个 `RestClient`，不需要 Spring 容器，改为按
+`application-dev.yml` 同名配置直接 new（不为测试在生产模块开放新的装配面）。
+标签保留 `integration-test`，默认 `mvn test` 照旧排除，`check-it-tags.sh` 仍校验通过。
+
+守卫用类级 `@EnabledIfEnvironmentVariable(named="SILICONFLOW_API_KEY", matches="(?!^default_siliconflow_api_key$).+")`。
+**负向预查是必要的**：`application-dev.yml` 的占位符默认值就是 `default_siliconflow_api_key`，
+只判「变量存在」会让占位符值被当成有效凭证拿去打真机。条件在创建测试实例前求值，
+无凭证环境下不发起任何网络调用。
+
+三态实测（scoped 到 `company-rag-rag`，未跑全仓）：
+
+| 环境 | `tests/errors/skipped/failures` | EXIT | 含义 |
+|------|-------------------------------|------|------|
+| 未设置变量 | `4 / 0 / 4 / 0` | 0 | 跳过而非失败 |
+| 值 = `default_siliconflow_api_key` | `4 / 0 / 4 / 0` | 0 | 负向预查生效 |
+| 值 = 假 `sk-…` | `4 / 4 / 0 / 0`（`401 Unauthorized`） | 1 | 守卫确有放行能力，非永久跳过 |
+
+**原始症状复跑**：`mvn -o -pl company-rag-rag -Pintegration-test test`（整模块放开、不加 `-Dtest`）
+→ `Tests run: 222, Failures: 0, Errors: 0, Skipped: 4` / **BUILD SUCCESS**。
+
+**范围限定（不得夸大）**：只复跑了 `company-rag-rag` 单模块。runbook 1.2 的**四模块联合**放开
+未据此重跑，因此 1.2 的 `-Dtest` 白名单版**仍是权威门禁命令**，runbook 已就地写明这一点。
+延迟断言保留但注明「真机链路粗筛，非性能 SLA」。未删测试、未放宽断言、未加 `@Disabled`。
+
+### 5. 变更清单（本轮）
 
 | 文件 | 变更 |
 |------|------|
-| `company-rag-agent/.../config/AgentFactory.java` | 仅新增「刻意不配 groupedTools」注释，装配行为不变 |
+| `company-rag-agent/.../config/AgentFactory.java` | 仅新增「刻意不配 groupedTools」注释（+9 行 / 0 删除），装配行为不变 |
 | `company-rag-agent/.../config/AgentFactorySkillsHookAssemblyTest.java` | 新增 1 例装配安全不变式测试（含判别力验证） |
 | `scripts/check-it-tags.sh` | 新增 P-4 静态自检脚本 |
 | `scripts/verify.sh` | 接入 P-4 检查（`:68`） |
 | `pom.xml` | surefire 注释指向该脚本 |
+| `company-rag-rag/.../rerank/SiliconFlowRerankClientIntegrationTest.java` | P-5：不起容器 + 凭证守卫（经用户裁决） |
+| `docs/deployment/agent-tool-approval-gray-release.md` | 1.3 / 6.3 / 6.4 / 7.3 同步 P-4、P-5 结论 |
 | 本文件 | 新增 §31（v31） |
 
-### 5. 剩余缺口（v31 收尾）
+### 6. 剩余缺口（v31 收尾）
 
 - ~~§7-13 生产装配~~ → **本轮给出判定并落守卫**，口径为「刻意不启用动态工具注入」，
   仍**不得**表述为「§7 全部通过」。
 - ~~P-4~~ → **本轮关闭**（脚本 + 门禁接入 + 三态退出码实测）。
-- **P-5 rerank 坏测试**：属 rerank 域，跨审批域，**未动，待用户裁决**。
+- ~~P-5 rerank 坏测试~~ → **本轮关闭**（用户裁决选守卫方案；根因比登记更深，见第 4 节）。
 - **P-2 多实例聚合口径**仍是推断；**P-3 灰度前门禁无机器保障**（本轮只加了标签检查，
   未引入 CI）。两者仍超出本仓库可自闭合范围。
 - **L-6 审批中心页三项真机走查**、§7-2/6/28/29/30/32 真机端到端、§7-14/18 浏览器走查仍未闭合。
