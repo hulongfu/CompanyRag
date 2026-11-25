@@ -2386,3 +2386,91 @@ cwd `D:/tmp/CompanyRag`，两次实跑，均为真实命令与真实退出码：
 - T11 推送 origin（gitee 已同步至 `edd24ac`；github 不可达，经用户指示暂不处理）。
 - ~~断言缺口 G-1 ~ G-4~~ → **已关闭（v26）**；仍打开：G-5、E-1、流程缺口 P-1 ~ P-5、行为遗留 L-1 ~ L-7。
 - ~~spec 缺口标注回升~~ → **已完成**：登记为 spec **v3.17**（I6~I9），见 spec §12。
+
+---
+
+## §25 计划文档 v27：E-1 关闭 —— G-2 epoch 断言的判别力证据（变异 → 红 → 恢复 → 绿）
+
+### 背景
+
+§24 警告 1 登记 E-1：G-2（`AgentApprovalResumeRealSaverIT.forcedResumeWithPartialFeedbackReSuspendsWithoutDuplicatingPendingRows`）
+只有「绿灯 + 断言指向真实红线」，缺「变异 → 红」的判别力证据。
+§24 建议 2 明确：优先做「epoch 推高」变异而非「整批反馈对照」，成本更低且直接命中断言。
+本轮按该建议执行，**未新增任何断言**，也未采纳被否决的两条路径（改 `ON CONFLICT`、补整批反馈对照步骤）。
+
+### 变异设计（已获用户确认）
+
+缺陷形态取「重新挂起时把既有单推到新一轮」：在 `ToolApprovalService.insertGraphRequest`
+的**幂等命中分支**（`selectByToolCallId` 回查到既有单之后）临时加入
+
+```java
+existing.setResumeEpoch(resumeEpoch);
+mapper.updateById(existing);
+```
+
+即重复挂起帧命中 `(tenant_id, tool_call_id)` 冲突后，不是原样返回既有单，而是把它的
+`resume_epoch` 刷成 `MAX+1`。该变异**不触碰** `ON CONFLICT DO NOTHING`、不改唯一索引、
+不改行数与主键，因此只会破坏「轮次不变」这一条不变式 —— 正是断言 `:465` 独立承担的职责。
+
+### 实跑证据（cwd = `D:/tmp/CompanyRag`）
+
+窄跑命令（注意：任务书给的 `-DfailIfNoTests=false` 在本机不足以放行 `-am` 带出的
+`company-rag-common`，会报 `No tests matching pattern ... were executed!` 直接 BUILD FAILURE，
+必须用 runbook 1.2 已登记的 `-Dsurefire.failIfNoSpecifiedTests=false`）：
+
+```bash
+JAVA_HOME=D:/programFile/java/jdk-17 D:/programFile/java/apache-maven-3.6.3/bin/mvn \
+  -o -Dmaven.repo.local=D:/programFile/ai-repository \
+  -pl company-rag-agent -am -Pintegration-test \
+  -Dtest=AgentApprovalResumeRealSaverIT \
+  -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+| 阶段 | 生产代码状态 | 结果 |
+|---|---|---|
+| 基线 | 未改动 | `Tests run: 6, Failures: 0, Errors: 0` · `MVN_EXIT=0` |
+| 变异态 | 幂等命中分支刷 epoch（+3 行） | `Tests run: 6, Failures: 1` · `MVN_EXIT=1`，且**仅** `forcedResumeWithPartialFeedbackReSuspendsWithoutDuplicatingPendingRows` 失败 |
+| 恢复态 | `git checkout --` 后复跑 | `Tests run: 6, Failures: 0, Errors: 0` · `MVN_EXIT=0` |
+
+红灯原文（`company-rag-agent/target/surefire-reports/…AgentApprovalResumeRealSaverIT.txt`）：
+
+```
+org.opentest4j.AssertionFailedError: 🔴 §7-11：重新挂起不得开出新一轮 epoch，
+否则前端整批判定会错位 ==> expected: <1> but was: <2>
+	at …AgentApprovalResumeRealSaverIT.forcedResumeWithPartialFeedbackReSuspendsWithoutDuplicatingPendingRows(AgentApprovalResumeRealSaverIT.java:465)
+```
+
+**判别力结论**：`:463`（行数不变）、`:467`（主键集合不变）、`:472`/`:474`（APPROVED 不被改写、
+PENDING 保持）三条断言在同一变异下**全部未触发**，只有 epoch 断言转红。说明该断言不是
+「被别的断言顺带杀掉」的冗余条件，而是唯一能拦住「重新挂起换轮次」这一缺陷的网。
+E-1 关闭，§24 警告 1 撤销。
+
+### 本轮改动
+
+| 文件 | 改动 |
+|---|---|
+| `AgentApprovalResumeRealSaverIT.java:459-464` | 注释块追加 3 行判别力登记（说明变异形态与红→绿实测），**断言零改动** |
+| `ToolApprovalService.java` | 仅变异期间临时改 3 行，验证后 `git checkout --` 完全回滚，最终 `git diff` 无该文件 |
+
+### 严重问题
+
+无。生产代码零改动（变异已完整回滚，`git status` 确认）。
+
+### 警告
+
+1. **该判别力证据只在「轮次」这一维有效**：`ON CONFLICT DO NOTHING` 被移除后用例仍绿这一
+   §24 已登记的局限**本轮未解决**（按用户指示不再围绕 `ON CONFLICT` 设计变异）。
+   幂等落单的最后一道防线仍只有唯一索引本身在兜，无自动化回归。
+2. **仍是灰度前门禁**：`AgentApprovalResumeRealSaverIT` 归 `-Pintegration-test`，
+   日常推送不跑，回归网不在每次推送时生效（P-3 未解决，本轮不涉及）。
+
+### 建议
+
+1. 后续若引入 CI（P-3），可把本轮的「变异 → 红」形态固化成一条注释级契约，
+   提醒改 `insertGraphRequest` 幂等分支的人：epoch 不得在冲突回查后被改写。
+
+### 剩余缺口（v27 之后）
+
+- P-1 `promtool check rules`（本轮后续节处理）、G-5、P-2 ~ P-5、L-1 ~ L-7。
+- T10 走查脚本小改进、T11 推送 origin（github 不可达，经用户指示暂不处理）。
+- ~~E-1~~ → **已关闭（v27）**。

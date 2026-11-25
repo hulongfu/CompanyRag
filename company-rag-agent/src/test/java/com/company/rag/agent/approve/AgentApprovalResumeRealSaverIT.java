@@ -459,6 +459,9 @@ class AgentApprovalResumeRealSaverIT {
         // ② 不重复落单：行数、轮次、主键集合三者全部不变
         //    （重新挂起会以 MAX(epoch)+1 再落一次，靠 (tenant_id, tool_call_id) 唯一索引
         //     ON CONFLICT DO NOTHING 兜住；若唯一索引或回查写错，这里会多出孤儿单或换轮次）
+        //    判别力登记（E-1）：epoch 断言独立可杀——若在 ToolApprovalService.insertGraphRequest
+        //    的幂等命中分支把既有单 resume_epoch 刷成新一轮（模拟「重新挂起换轮次」缺陷），
+        //    本用例仅在 :465 转红而行数/主键/状态三条不受影响，已实测红→恢复→绿。
         List<ToolApprovalRequest> after = rowsOf(threadId);
         assertEquals(batch.size(), after.size(),
                 "🔴 §7-11：强行续跑后不得新增审批单，实际=" + after.size() + " 条");
