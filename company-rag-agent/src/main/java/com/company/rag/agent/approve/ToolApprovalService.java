@@ -138,7 +138,8 @@ public class ToolApprovalService {
                                                    String toolCallId,
                                                    String threadId,
                                                    String query) {
-        return insertGraphRequest(toolName, toJson(params), sessionId, toolCallId, threadId, query);
+        return insertGraphRequest(toolName, toJson(params), sessionId, toolCallId, threadId, query,
+                nextResumeEpoch(threadId));
     }
 
     /**
@@ -163,12 +164,61 @@ public class ToolApprovalService {
                                                          String sessionId,
                                                          String threadId,
                                                          String query) {
+        // 整批共用一个轮次：本轮所有单必须同 epoch，否则抢占 SQL 只能覆盖其中一部分，
+        // 出现「部分抢到」的半续跑。epoch 在本事务内取 MAX+1，与 insert 同事务保证同轮挂起不撞号。
+        int epoch = nextResumeEpoch(threadId);
         List<ToolApprovalRequest> saved = new ArrayList<>(frames.size());
         for (ApprovalFrame frame : frames) {
             saved.add(insertGraphRequest(frame.toolName(), frame.redactedArguments(),
-                    sessionId, frame.toolCallId(), threadId, query));
+                    sessionId, frame.toolCallId(), threadId, query, epoch));
         }
         return saved;
+    }
+
+    /** 下一审批轮次：该 threadId 下已有 GRAPH 单的最大 epoch + 1（首轮为 1）。 */
+    private int nextResumeEpoch(String threadId) {
+        return mapper.selectMaxResumeEpoch(TenantContext.getTenantId(), threadId) + 1;
+    }
+
+    /**
+     * 该 threadId 当前的审批轮次，即抢占/回填/展示应作用的目标轮次。
+     *
+     * <p>取<b>最大</b> epoch 而不是首单：{@code selectByThreadId} 按 id 升序，首单是最早一轮，
+     * 它的 {@code resume_attempts} 是历史值，用它判定会把新一轮误判成重试耗尽。
+     *
+     * <p>存量行 epoch 为 NULL，视作 0（该列上线前的单全部落在同一「第 0 轮」，语义与升级前一致）。
+     * 空批次返回 0。
+     */
+    public static int latestResumeEpoch(List<ToolApprovalRequest> rows) {
+        int latest = 0;
+        if (rows != null) {
+            for (ToolApprovalRequest row : rows) {
+                Integer epoch = row.getResumeEpoch();
+                if (epoch != null && epoch > latest) {
+                    latest = epoch;
+                }
+            }
+        }
+        return latest;
+    }
+
+    /**
+     * 过滤出<b>最新一轮</b>的审批单，供状态展示与续跑就绪判定使用。
+     * 历史轮次（epoch 更小）的单已终结，不得再影响新一轮判定。
+     */
+    public static List<ToolApprovalRequest> latestRoundRows(List<ToolApprovalRequest> rows) {
+        if (rows == null || rows.isEmpty()) {
+            return List.of();
+        }
+        int latest = latestResumeEpoch(rows);
+        List<ToolApprovalRequest> round = new ArrayList<>(rows.size());
+        for (ToolApprovalRequest row : rows) {
+            int epoch = row.getResumeEpoch() == null ? 0 : row.getResumeEpoch();
+            if (epoch == latest) {
+                round.add(row);
+            }
+        }
+        return round;
     }
 
     /** GRAPH 单落库的公共实现：字段装配 + 幂等插入 + 冲突回查，不注册 latch。 */
@@ -177,7 +227,8 @@ public class ToolApprovalService {
                                                    String sessionId,
                                                    String toolCallId,
                                                    String threadId,
-                                                   String query) {
+                                                   String query,
+                                                   int resumeEpoch) {
         Long tenantId = TenantContext.getTenantId();
         ToolApprovalRequest req = new ToolApprovalRequest();
         req.setTenantId(tenantId);
@@ -192,13 +243,14 @@ public class ToolApprovalService {
         req.setApprovalMode(MODE_GRAPH);
         req.setResumeState(RESUME_STATE_NONE);
         req.setResumeAttempts(0);
+        req.setResumeEpoch(resumeEpoch);
         req.setQueryText(query);
 
         int rows = mapper.insertIgnoreConflict(req);
         if (rows > 0) {
             metrics.recordRequestCreated(MODE_GRAPH);
-            log.info("[APPROVAL] 待审批单创建(GRAPH) id={}, tool={}, threadId={}, toolCallId={}",
-                    req.getId(), toolName, threadId, toolCallId);
+            log.info("[APPROVAL] 待审批单创建(GRAPH) id={}, tool={}, threadId={}, toolCallId={}, epoch={}",
+                    req.getId(), toolName, threadId, toolCallId, resumeEpoch);
             return req;
         }
         ToolApprovalRequest existing = mapper.selectByToolCallId(tenantId, toolCallId);
@@ -374,6 +426,10 @@ public class ToolApprovalService {
      * {@code rejected} 统计 {@code status='DENIED'}（DB 词汇，对应 API 的 rejected）。
      * <p>全部拒绝也返回 true：{@code validateFeedback} 需要拿到 REJECTED 反馈才能让 graph 走完并
      * 释放线程，不续跑会留下孤儿 checkpoint。
+     *
+     * <p><b>判定范围限「最新一轮」</b>（{@link #latestRoundRows}）：threadId 是会话级键，历史轮次的单
+     * 早已终结，若一并参与判定，旧轮的 {@code resume_attempts}／{@code DONE} 会把新一轮误判为
+     * 「重试耗尽」或「已在续跑」，合法的多轮审批永远续不起来。
      */
     public boolean isResumeReady(String threadId) {
         if (threadId == null || threadId.isBlank()) {
@@ -384,10 +440,11 @@ public class ToolApprovalService {
         if (rows == null || rows.isEmpty()) {
             return false;
         }
-        int total = rows.size();
+        List<ToolApprovalRequest> roundRows = latestRoundRows(rows);
+        int total = roundRows.size();
         int pending = 0;
         int decided = 0;
-        for (ToolApprovalRequest row : rows) {
+        for (ToolApprovalRequest row : roundRows) {
             String status = row.getStatus();
             if (ToolApprovalStatus.PENDING.equals(status)) {
                 pending++;
@@ -397,7 +454,7 @@ public class ToolApprovalService {
                 decided++;
             }
             String resumeState = row.getResumeState();
-            // 同一 threadId 的整批单由抢占 SQL 一起改写，取任一单的状态即可；用「任一单不满足即 false」
+            // 本轮整批单由抢占 SQL 按 epoch 一起改写，取任一单的状态即可；用「任一单不满足即 false」
             // 兜住异常数据（部分单被单独改写），宁可拒绝续跑也不半续跑。
             if (!RESUME_STATE_NONE.equals(resumeState) && !RESUME_STATE_FAILED.equals(resumeState)) {
                 return false;

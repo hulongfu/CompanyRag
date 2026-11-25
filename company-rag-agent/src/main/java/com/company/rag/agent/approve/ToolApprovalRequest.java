@@ -68,8 +68,24 @@ public class ToolApprovalRequest {
     /** 续跑状态：NONE / RUNNING / DONE / FAILED（与 status 正交，不复用 result 列） */
     private String resumeState;
 
-    /** 续跑尝试次数，抢占成功时递增，上限见 {@link ToolApprovalService#MAX_RESUME_ATTEMPTS} */
+    /**
+     * 续跑尝试次数，抢占成功时递增，上限见 {@link ToolApprovalService#MAX_RESUME_ATTEMPTS}。
+     * <p><b>计数范围是「同一审批轮次」</b>，不是整个 threadId：见 {@link #resumeEpoch}。
+     */
     private Integer resumeAttempts;
+
+    /**
+     * 审批轮次（GRAPH 通道）。同一 threadId 内每次挂起落单递增 1（首轮回落到 DB 默认值 0 之后为 1）。
+     *
+     * <p><b>为什么必须有这一列</b>：threadId 是会话级业务键，一个会话里的多轮工具审批共用同一个
+     * threadId。若抢占/判定/回填按 threadId 整批操作，「续跑后正常再次挂起」与「续跑真的执行失败」
+     * 会在同一批行上共用 {@code resume_attempts}，合法多轮审批被误判成重试耗尽。有了轮次，
+     * 抢占、判定与回填一律只作用于<b>最新一轮</b>，历史轮次不再拖累新一轮。
+     *
+     * <p>存量行为 NULL，读取侧一律 {@code COALESCE(resume_epoch, 0)}，与 {@code resume_attempts}
+     * 同口径；SYNC 通道不参与轮次语义。
+     */
+    private Integer resumeEpoch;
 
     /**
      * 续跑开始时刻（抢占成功时写 now()）。

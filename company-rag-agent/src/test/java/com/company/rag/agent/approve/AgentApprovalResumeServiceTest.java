@@ -101,7 +101,7 @@ class AgentApprovalResumeServiceTest {
 
         when(approvalService.isResumeReady(THREAD_ID)).thenReturn(true);
         when(approvalService.maxResumeAttempts()).thenReturn(3);
-        when(mapper.claimResume(any(), anyString(), any(), anyInt())).thenReturn(2);
+        when(mapper.claimResume(any(), anyString(), any(), anyInt(), anyInt())).thenReturn(2);
         when(tenantMapper.selectById(TENANT_ID)).thenReturn(tenant());
         when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(approvedRows());
         when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
@@ -146,6 +146,26 @@ class AgentApprovalResumeServiceTest {
     /** 指定抢占前 resume_attempts 的整批单，用于断言续跑重试次数分布。 */
     private static List<ToolApprovalRequest> approvedRows(int resumeAttempts) {
         return approvedRows().stream().peek(r -> r.setResumeAttempts(resumeAttempts)).toList();
+    }
+
+    /**
+     * 跨两轮的单：第 1 轮已把 resume_attempts 打到上限，第 2 轮刚挂起（attempts=0）。
+     * 用于验证抢占/回填/指标只看最新一轮，不被历史轮次污染。
+     */
+    private static List<ToolApprovalRequest> approvedRowsTwoRounds(int historyAttempts, String historyState) {
+        ToolApprovalRequest old1 = row("call-1", ToolApprovalStatus.EXECUTED);
+        old1.setResumeEpoch(1);
+        old1.setResumeAttempts(historyAttempts);
+        old1.setResumeState(historyState);
+        ToolApprovalRequest old2 = row("call-2", ToolApprovalStatus.EXECUTED);
+        old2.setResumeEpoch(1);
+        old2.setResumeAttempts(historyAttempts);
+        old2.setResumeState(historyState);
+        ToolApprovalRequest new1 = row("call-3", ToolApprovalStatus.APPROVED);
+        new1.setResumeEpoch(2);
+        new1.setResumeAttempts(0);
+        new1.setResumeState("NONE");
+        return List.of(old1, old2, new1);
     }
 
     private static ResumeCommand command() {
@@ -284,12 +304,12 @@ class AgentApprovalResumeServiceTest {
         when(approvalService.isResumeReady(THREAD_ID)).thenReturn(false);
 
         assertThrows(IllegalStateException.class, () -> service.resume(command()));
-        verify(mapper, never()).claimResume(any(), anyString(), any(), anyInt());
+        verify(mapper, never()).claimResume(any(), anyString(), any(), anyInt(), anyInt());
     }
 
     @Test
     void resume_whenClaimLost_throwsIllegalStateAndDoesNotStartStream() {
-        when(mapper.claimResume(any(), anyString(), any(), anyInt())).thenReturn(0);
+        when(mapper.claimResume(any(), anyString(), any(), anyInt(), anyInt())).thenReturn(0);
 
         assertThrows(IllegalStateException.class, () -> service.resume(command()));
         verifyNoInteractions(streamingAgentExecutor);
@@ -411,7 +431,7 @@ class AgentApprovalResumeServiceTest {
         service.resume(command());
 
         // 抢占用的租户 id 取自审批单本身，不依赖请求线程残留
-        verify(mapper).claimResume(eq(TENANT_ID), eq(THREAD_ID), any(), eq(3));
+        verify(mapper).claimResume(eq(TENANT_ID), eq(THREAD_ID), any(), eq(3), eq(0));
         // finally 清理：请求线程上下文不得残留本次快照
         assertEquals(null, TenantContext.getSchema());
     }
@@ -463,9 +483,42 @@ class AgentApprovalResumeServiceTest {
     }
 
     @Test
+    void resume_whenHistoryRoundExhausted_stillTargetsLatestRound() {
+        // 回归「续跑次数上限语义」：threadId 是会话级键，历史轮次已把 resume_attempts 打到上限，
+        // 新一轮（epoch=2）刚挂起。抢占/回填必须落在 epoch=2，且指标取本轮的 0+1 而不是历史轮的 4。
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID))
+                .thenReturn(approvedRowsTwoRounds(3, "DONE"));
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.just(AgentStreamEvent.done(AgentResult.builder().answer("答案").build())));
+
+        service.resume(command()).events().collectList().block();
+
+        verify(mapper).claimResume(eq(TENANT_ID), eq(THREAD_ID), any(), eq(3), eq(2));
+        verify(mapper).markResumeDone(TENANT_ID, THREAD_ID, 2);
+        assertEquals(1.0, meterRegistry.get(ToolApprovalMetrics.RESUME_ATTEMPTS).summary().max(),
+                "🔴 指标取到历史轮次的 attempts 会把合法多轮审批误判为重试耗尽");
+    }
+
+    @Test
+    void resume_whenLatestRoundSuspendedAgain_failsOnlyLatestRound() {
+        // 再次挂起：新一轮单已落库但 epoch 更大，本轮失败回填只能打本轮，否则会把新一轮打成 FAILED
+        when(mapper.selectByThreadId(TENANT_ID, THREAD_ID))
+                .thenReturn(approvedRowsTwoRounds(1, "DONE"));
+        when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
+                any(), anyLong(), anyLong()))
+                .thenReturn(Flux.just(AgentStreamEvent.suspended(THREAD_ID)));
+
+        service.resume(command()).events().collectList().block();
+
+        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID, 2);
+        verify(mapper, never()).markResumeDone(any(), anyString(), anyInt());
+    }
+
+    @Test
     void resume_whenClaimLost_recordsNoAttempt() {
         // 没抢到就不算一次尝试：否则并发请求会虚增重试分布，把上限问题放大成观测噪声
-        when(mapper.claimResume(any(), anyString(), any(), anyInt())).thenReturn(0);
+        when(mapper.claimResume(any(), anyString(), any(), anyInt(), anyInt())).thenReturn(0);
 
         assertThrows(IllegalStateException.class, () -> service.resume(command()));
 
@@ -499,7 +552,7 @@ class AgentApprovalResumeServiceTest {
     @Test
     void resume_whenWriteBackFails_stillRecordsOutcomeAsFailed() {
         // 回填失败 = 该轮没有真正进入 DONE，运维需要看到失败信号；状态残留另有僵尸回收兜底
-        when(mapper.markResumeDone(any(), anyString())).thenThrow(new RuntimeException("DB 抖动"));
+        when(mapper.markResumeDone(any(), anyString(), anyInt())).thenThrow(new RuntimeException("DB 抖动"));
         when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
                 any(), anyLong(), anyLong()))
                 .thenReturn(Flux.just(AgentStreamEvent.done(AgentResult.builder().answer("答案").build())));
@@ -524,8 +577,8 @@ class AgentApprovalResumeServiceTest {
 
         service.resume(command()).events().collectList().block();
 
-        verify(mapper).markResumeDone(TENANT_ID, THREAD_ID);
-        verify(mapper, never()).markResumeFailed(any(), anyString());
+        verify(mapper).markResumeDone(TENANT_ID, THREAD_ID, 0);
+        verify(mapper, never()).markResumeFailed(any(), anyString(), anyInt());
     }
 
     @Test
@@ -538,8 +591,8 @@ class AgentApprovalResumeServiceTest {
 
         service.resume(command()).events().collectList().block();
 
-        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID);
-        verify(mapper, never()).markResumeDone(any(), anyString());
+        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID, 0);
+        verify(mapper, never()).markResumeDone(any(), anyString(), anyInt());
     }
 
     @Test
@@ -551,7 +604,7 @@ class AgentApprovalResumeServiceTest {
         ResumeStream stream = service.resume(command());
 
         assertThrows(IllegalStateException.class, () -> stream.events().collectList().block());
-        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID);
+        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID, 0);
     }
 
     @Test
@@ -565,8 +618,8 @@ class AgentApprovalResumeServiceTest {
         reactor.core.Disposable subscription = service.resume(command()).events().subscribe();
         subscription.dispose();
 
-        verify(mapper, never()).markResumeFailed(any(), anyString());
-        verify(mapper, never()).markResumeDone(any(), anyString());
+        verify(mapper, never()).markResumeFailed(any(), anyString(), anyInt());
+        verify(mapper, never()).markResumeDone(any(), anyString(), anyInt());
     }
 
     @Test
@@ -578,23 +631,23 @@ class AgentApprovalResumeServiceTest {
 
         assertThrows(RejectedExecutionException.class, () -> service.resume(command()));
 
-        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID);
+        verify(mapper).markResumeFailed(TENANT_ID, THREAD_ID, 0);
     }
 
     @Test
     void resume_whenClaimLost_neverWritesBackOthersBatch() {
         // 抢占影响 0 行 = 单属于并发抢到的那台实例，按 threadId 整批回填会打断别人的续跑
-        when(mapper.claimResume(any(), anyString(), any(), anyInt())).thenReturn(0);
+        when(mapper.claimResume(any(), anyString(), any(), anyInt(), anyInt())).thenReturn(0);
 
         assertThrows(IllegalStateException.class, () -> service.resume(command()));
 
-        verify(mapper, never()).markResumeFailed(any(), anyString());
-        verify(mapper, never()).markResumeDone(any(), anyString());
+        verify(mapper, never()).markResumeFailed(any(), anyString(), anyInt());
+        verify(mapper, never()).markResumeDone(any(), anyString(), anyInt());
     }
 
     @Test
     void resume_whenWriteBackFails_doesNotBreakStream() {
-        when(mapper.markResumeDone(any(), anyString())).thenThrow(new RuntimeException("DB 抖动"));
+        when(mapper.markResumeDone(any(), anyString(), anyInt())).thenThrow(new RuntimeException("DB 抖动"));
         when(streamingAgentExecutor.executeStream(anyList(), any(), any(), any(), any(), any(), any(),
                 any(), anyLong(), anyLong()))
                 .thenReturn(Flux.just(AgentStreamEvent.done(AgentResult.builder().answer("答案").build())));
@@ -613,6 +666,10 @@ class AgentApprovalResumeServiceTest {
         assertTrue(sql.contains("status IN ('APPROVED', 'EXECUTED')"), sql);
         assertTrue(sql.contains("ELSE status END"), "非批准态必须保持原状态：" + sql);
         assertTrue(sql.contains("resume_state = 'DONE'"), sql);
+        // 再次挂起时新一轮 PENDING 单已落库：不限定轮次就会把新单的 resume_state 打成 DONE，
+        // 使新一轮永不满足抢占条件（该轮审批死锁）
+        assertTrue(sql.contains("COALESCE(resume_epoch, 0) = #{resumeEpoch}"),
+                "回填必须只终结本轮：" + sql);
     }
 
     @Test
@@ -620,6 +677,8 @@ class AgentApprovalResumeServiceTest {
         String sql = resumeWriteBackSql("markResumeFailed");
         assertTrue(sql.contains("resume_state = 'FAILED'"), sql);
         assertTrue(!sql.contains("SET status"), "status 必须保持 APPROVED 以便重试：" + sql);
+        assertTrue(sql.contains("COALESCE(resume_epoch, 0) = #{resumeEpoch}"),
+                "回填必须只打本轮，不能把新一轮 NONE 单提前放进可重试集合：" + sql);
     }
 
     private static String resumeWriteBackSql(String methodName) throws Exception {

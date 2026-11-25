@@ -130,7 +130,8 @@ groups:
           description: "最近 10 分钟续跑失败 {{ $value }} 次，达到重试上限的轮次将停止续跑，需查 checkpoint 与工具执行日志。"
 
       # 续跑平均尝试次数逼近上限（max-resume-attempts 默认 3）：
-      # 说明大量轮次在靠重试才走完，可能是「合法多轮审批」被上限误伤（计划 §7-34 已知争议）
+      # resume_attempts 已按审批轮次（resume_epoch）划断，故本指标偏高基本等价于「同一轮真的在反复失败」，
+      # 不再包含合法多轮审批的跨轮累积（原 §7-34 已知争议已由 resume_epoch 消除）
       - alert: CompanyRagApprovalResumeAttemptsHigh
         expr: |
           rate(agent_approval_resume_attempts_sum[15m])
@@ -143,7 +144,7 @@ groups:
           app: company-rag
         annotations:
           summary: "审批续跑平均尝试次数偏高"
-          description: "最近 15 分钟平均续跑尝试 {{ $value }} 次，接近上限 3，需确认是续跑真失败还是正常多轮审批被计数误伤。"
+          description: "最近 15 分钟平均续跑尝试 {{ $value }} 次，接近上限 3。resume_attempts 已按审批轮次划断，偏高应优先按「同一轮反复真失败」排查 checkpoint 与工具执行日志。"
 
       # 审批等待时长 P50 超过超时阈值：等待时长已被超时截断，等价于「审批基本没人及时看」
       - alert: CompanyRagApprovalWaitTooLong

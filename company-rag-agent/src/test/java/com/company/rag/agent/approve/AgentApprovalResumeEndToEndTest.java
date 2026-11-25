@@ -431,13 +431,18 @@ class AgentApprovalResumeEndToEndTest {
                     .thenAnswer(call -> store.byToolCallId(call.getArgument(0), call.getArgument(1)));
             when(mapper.selectByThreadId(any(), anyString()))
                     .thenAnswer(call -> store.byThreadId(call.getArgument(0), call.getArgument(1)));
-            when(mapper.claimResume(any(), anyString(), any(), anyInt()))
+            when(mapper.selectMaxResumeEpoch(any(), anyString()))
+                    .thenAnswer(call -> store.maxResumeEpoch(call.getArgument(0), call.getArgument(1)));
+            when(mapper.claimResume(any(), anyString(), any(), anyInt(), anyInt()))
                     .thenAnswer(call -> store.claimResume(call.getArgument(0), call.getArgument(1),
-                            call.getArgument(2), (Integer) call.getArgument(3)));
-            when(mapper.markResumeDone(any(), anyString()))
-                    .thenAnswer(call -> store.markResumeDone(call.getArgument(0), call.getArgument(1)));
-            when(mapper.markResumeFailed(any(), anyString()))
-                    .thenAnswer(call -> store.markResumeFailed(call.getArgument(0), call.getArgument(1)));
+                            call.getArgument(2), (Integer) call.getArgument(3),
+                            (Integer) call.getArgument(4)));
+            when(mapper.markResumeDone(any(), anyString(), anyInt()))
+                    .thenAnswer(call -> store.markResumeDone(call.getArgument(0), call.getArgument(1),
+                            (Integer) call.getArgument(2)));
+            when(mapper.markResumeFailed(any(), anyString(), anyInt()))
+                    .thenAnswer(call -> store.markResumeFailed(call.getArgument(0), call.getArgument(1),
+                            (Integer) call.getArgument(2)));
             when(mapper.update(any(ToolApprovalRequest.class), any(Wrapper.class)))
                     .thenAnswer(call -> store.updateByWrapper(call.getArgument(0), call.getArgument(1)));
             return mapper;
@@ -472,8 +477,19 @@ class AgentApprovalResumeEndToEndTest {
                     .toList();
         }
 
-        synchronized int claimResume(Long tenantId, String threadId, OffsetDateTime startedAt, int maxAttempts) {
-            List<ToolApprovalRequest> batch = graphRows(tenantId, threadId);
+        /** 复刻 {@code COALESCE(MAX(resume_epoch), 0)}：只统计 GRAPH 单，存量 NULL 视作 0。 */
+        synchronized int maxResumeEpoch(Long tenantId, String threadId) {
+            return graphRows(tenantId, threadId).stream()
+                    .map(ToolApprovalRequest::getResumeEpoch)
+                    .filter(Objects::nonNull)
+                    .max(Integer::compareTo)
+                    .orElse(0);
+        }
+
+        synchronized int claimResume(Long tenantId, String threadId, OffsetDateTime startedAt,
+                                     int maxAttempts, int resumeEpoch) {
+            // 与生产 SQL 同口径：整批限定在同一轮次上，历史轮次既不能被抢占也不能被计入行数
+            List<ToolApprovalRequest> batch = graphRowsOfEpoch(tenantId, threadId, resumeEpoch);
             boolean claimable = !batch.isEmpty() && batch.stream().allMatch(row ->
                     (RESUME_NONE.equals(row.getResumeState()) || RESUME_FAILED.equals(row.getResumeState()))
                             && (row.getResumeAttempts() == null || row.getResumeAttempts() < maxAttempts));
@@ -488,8 +504,8 @@ class AgentApprovalResumeEndToEndTest {
             return batch.size();
         }
 
-        synchronized int markResumeDone(Long tenantId, String threadId) {
-            List<ToolApprovalRequest> batch = graphRows(tenantId, threadId);
+        synchronized int markResumeDone(Long tenantId, String threadId, int resumeEpoch) {
+            List<ToolApprovalRequest> batch = graphRowsOfEpoch(tenantId, threadId, resumeEpoch);
             batch.forEach(row -> {
                 row.setResumeState(RESUME_DONE);
                 if (ToolApprovalStatus.APPROVED.equals(row.getStatus())
@@ -500,8 +516,8 @@ class AgentApprovalResumeEndToEndTest {
             return batch.size();
         }
 
-        synchronized int markResumeFailed(Long tenantId, String threadId) {
-            List<ToolApprovalRequest> batch = graphRows(tenantId, threadId);
+        synchronized int markResumeFailed(Long tenantId, String threadId, int resumeEpoch) {
+            List<ToolApprovalRequest> batch = graphRowsOfEpoch(tenantId, threadId, resumeEpoch);
             batch.forEach(row -> row.setResumeState(RESUME_FAILED));
             return batch.size();
         }
@@ -515,6 +531,13 @@ class AgentApprovalResumeEndToEndTest {
         private List<ToolApprovalRequest> graphRows(Long tenantId, String threadId) {
             return byThreadId(tenantId, threadId).stream()
                     .filter(row -> "GRAPH".equals(row.getApprovalMode()))
+                    .toList();
+        }
+
+        /** 复刻 {@code COALESCE(resume_epoch, 0) = #{resumeEpoch}}：存量 NULL 落在第 0 轮。 */
+        private List<ToolApprovalRequest> graphRowsOfEpoch(Long tenantId, String threadId, int resumeEpoch) {
+            return graphRows(tenantId, threadId).stream()
+                    .filter(row -> (row.getResumeEpoch() == null ? 0 : row.getResumeEpoch()) == resumeEpoch)
                     .toList();
         }
 

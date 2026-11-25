@@ -133,6 +133,9 @@ class CheckpointReclaimJobTest {
         String sql = sqlOf("claimResume");
         assertTrue(sql.contains("COALESCE(resume_attempts, 0) < #{maxAttempts}"), sql);
         assertTrue(sql.contains("resume_state IN ('NONE', 'FAILED')"), sql);
+        // 按轮划断：不限定 epoch 时，历史轮次的 attempts 会跨轮累积，合法多轮审批被误判为重试耗尽
+        assertTrue(sql.contains("COALESCE(resume_epoch, 0) = #{resumeEpoch}"),
+                "抢占必须限定目标轮次，否则 resume_attempts 跨轮累积：" + sql);
     }
 
     @Test

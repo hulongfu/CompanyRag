@@ -306,10 +306,10 @@ public class SchemaMigrationConfig {
         };
     }
 
-    /** 审批表迁移新增的 7 列（与 tenant 模块 buildCreateTableSql 的同名 ALTER 保持同一份列集合）。 */
+    /** 审批表迁移新增的 8 列（与 tenant 模块 buildCreateTableSql 的同名 ALTER 保持同一份列集合）。 */
     private static final List<String> TOOL_APPROVAL_NEW_COLUMNS = List.of(
             "tool_call_id", "thread_id", "approval_mode",
-            "resume_state", "resume_attempts", "resume_started_at", "query_text");
+            "resume_state", "resume_attempts", "resume_epoch", "resume_started_at", "query_text");
 
     /**
      * 组装单个 schema 的 tool_approval_request 迁移语句列表（逐条执行，失败可定位）。
@@ -334,6 +334,7 @@ public class SchemaMigrationConfig {
             ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS approval_mode VARCHAR(16);
             ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_state VARCHAR(16);
             ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_attempts INT DEFAULT 0;
+            ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_epoch INT DEFAULT 0;
             ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_started_at TIMESTAMP WITH TIME ZONE;
             ALTER TABLE %1$s.tool_approval_request ADD COLUMN IF NOT EXISTS query_text TEXT;
             CREATE INDEX IF NOT EXISTS idx_%1$s_tool_approval_status

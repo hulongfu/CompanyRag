@@ -246,7 +246,10 @@ public class ToolApprovalController {
 
     private ThreadDecision toThreadDecision(String threadId, List<ToolApprovalRequest> rows) {
         Counts counts = Counts.of(rows);
-        ToolApprovalRequest first = rows.get(0);
+        // resumeState / resumeAttempts 必须取「最新一轮」：selectByThreadId 按 id 升序，整批首单是
+        // 最早一轮，它的 attempts 是历史累计值，会让前端在新一轮刚挂起时就误判「续跑多次失败」而停轮询。
+        List<ToolApprovalRequest> roundRows = ToolApprovalService.latestRoundRows(rows);
+        ToolApprovalRequest first = roundRows.isEmpty() ? rows.get(0) : roundRows.get(0);
         return new ThreadDecision(threadId, first.getApprovalMode(), counts.total, counts.pending,
                 counts.approved, counts.rejected, counts.executed,
                 first.getResumeState(), first.getResumeAttempts() == null ? 0 : first.getResumeAttempts(),

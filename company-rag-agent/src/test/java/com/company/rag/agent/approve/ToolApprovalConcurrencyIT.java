@@ -212,6 +212,52 @@ class ToolApprovalConcurrencyIT {
     }
 
     /**
+     * 「续跑次数上限」的计数范围：{@code resume_attempts} 按审批轮次（{@code resume_epoch}）划断，
+     * 不是按 threadId 累加。threadId 是会话级键，一次会话里合法地多轮挂起是常态，若跨轮累加，
+     * 第 4 轮合法审批会被误判成「重试耗尽」而永久卡死。
+     */
+    @Test
+    void exhaustedHistoryRoundDoesNotBlockNewRound() {
+        String threadId = newThreadId();
+        insertGraphBatch(TENANT_A, threadId, 2);
+        setColumn(threadId, "resume_attempts = " + MAX_ATTEMPTS + ", resume_state = 'FAILED'");
+        assertEquals(0, withTenant(TENANT_A, () -> claim(TENANT_A, threadId, MAX_ATTEMPTS)),
+                "前置条件失效：第 0 轮已达上限，本应抢不到");
+
+        insertGraphBatch(TENANT_A, threadId, 1, 1);
+
+        int newRound = withTenant(TENANT_A, () -> claim(TENANT_A, threadId, MAX_ATTEMPTS, 1));
+
+        assertEquals(1, newRound, "🔴 新一轮（epoch=1）必须能抢占：历史轮次耗尽不得跨轮污染");
+        assertEquals(2L, countBy(threadId, "COALESCE(resume_epoch, 0) = 0 AND resume_state = 'FAILED'"),
+                "抢占新一轮不得改写历史轮次状态");
+        assertEquals(1L, countBy(threadId, "COALESCE(resume_epoch, 0) = 1 AND resume_attempts = 1"),
+                "新一轮计数应独立从 1 开始");
+    }
+
+    /**
+     * 回填按轮划断：新一轮 PENDING 单已被 {@code markResumeDone} 打成 DONE 的话，
+     * 该轮永远不满足 {@code resume_state IN ('NONE','FAILED')}，等于审批单静默死锁。
+     */
+    @Test
+    void resumeWriteBackTouchesOnlyItsOwnRound() {
+        String threadId = newThreadId();
+        insertGraphBatch(TENANT_A, threadId, 2);
+        insertGraphBatch(TENANT_A, threadId, 1, 1);
+
+        int done = withTenant(TENANT_A, () -> {
+            try (SqlSession session = sessionFactory.openSession(true)) {
+                return session.getMapper(ToolApprovalRequestMapper.class)
+                        .markResumeDone(TENANT_A, threadId, 0);
+            }
+        });
+
+        assertEquals(2, done, "回填应只影响本轮 2 张单");
+        assertEquals(1L, countBy(threadId, "COALESCE(resume_epoch, 0) = 1 AND resume_state = 'NONE'"),
+                "🔴 新一轮单必须仍是 NONE，否则新一轮永远抢不到续跑");
+    }
+
+    /**
      * §7-5 / §7-15 跨租户红线（RLS <b>行为</b>验证，不是「policy 对象存在」验证）。
      *
      * <p>关键设计：统计 SQL <b>不带任何 tenant_id 条件</b>，只靠连接上的 {@code app.tenant_id}
@@ -285,9 +331,15 @@ class ToolApprovalConcurrencyIT {
     // ---------- Mapper 调用（一律经真 Mapper，不用裸 SQL 代替被测方法） ----------
 
     private static int claim(long tenantId, String threadId, int maxAttempts) {
+        // 造数落的单落在第 0 轮（DDL 默认值即 0，fake 与生产都按 COALESCE(resume_epoch,0) 兜底）
+        return claim(tenantId, threadId, maxAttempts, 0);
+    }
+
+    private static int claim(long tenantId, String threadId, int maxAttempts, int resumeEpoch) {
         try (SqlSession session = sessionFactory.openSession(true)) {
             return session.getMapper(ToolApprovalRequestMapper.class)
-                    .claimResume(tenantId, threadId, OffsetDateTime.now(ZoneOffset.UTC), maxAttempts);
+                    .claimResume(tenantId, threadId, OffsetDateTime.now(ZoneOffset.UTC), maxAttempts,
+                            resumeEpoch);
         }
     }
 
@@ -300,11 +352,20 @@ class ToolApprovalConcurrencyIT {
 
     /** 一轮挂起落的整批 GRAPH 单：resume_state=NONE，即「等续跑」的真实形态。 */
     private static void insertGraphBatch(long tenantId, String threadId, int size) {
+        insertGraphBatch(tenantId, threadId, size, 0);
+    }
+
+    /**
+     * 同一 threadId 的第 N 轮挂起。tool_call_id 必须按轮次错开——真实场景每轮 toolCallId 天然不同，
+     * 若沿用同一批 id 会被唯一索引吃掉，测不出多轮语义。
+     */
+    private static void insertGraphBatch(long tenantId, String threadId, int size, int resumeEpoch) {
         withTenant(tenantId, () -> {
             try (SqlSession session = sessionFactory.openSession(true)) {
                 ToolApprovalRequestMapper mapper = session.getMapper(ToolApprovalRequestMapper.class);
                 for (int i = 0; i < size; i++) {
-                    mapper.insertIgnoreConflict(newGraphRequest(tenantId, threadId, threadId + "-call-" + i));
+                    mapper.insertIgnoreConflict(newGraphRequest(tenantId, threadId,
+                            threadId + "-epoch-" + resumeEpoch + "-call-" + i, resumeEpoch));
                 }
             }
             return null;
@@ -312,6 +373,11 @@ class ToolApprovalConcurrencyIT {
     }
 
     private static ToolApprovalRequest newGraphRequest(long tenantId, String threadId, String toolCallId) {
+        return newGraphRequest(tenantId, threadId, toolCallId, 0);
+    }
+
+    private static ToolApprovalRequest newGraphRequest(long tenantId, String threadId, String toolCallId,
+                                                       int resumeEpoch) {
         ToolApprovalRequest req = new ToolApprovalRequest();
         req.setTenantId(tenantId);
         req.setToolName("execute");
@@ -325,6 +391,7 @@ class ToolApprovalConcurrencyIT {
         req.setApprovalMode("GRAPH");
         req.setResumeState("NONE");
         req.setResumeAttempts(0);
+        req.setResumeEpoch(resumeEpoch);
         req.setQueryText("帮我清理临时目录");
         return req;
     }

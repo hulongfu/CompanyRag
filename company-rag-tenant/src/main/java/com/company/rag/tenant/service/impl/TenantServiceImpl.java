@@ -293,7 +293,7 @@ public class TenantServiceImpl implements TenantService {
                 USING (tenant_id = current_tenant_id())
                 WITH CHECK (tenant_id = current_tenant_id());
             GRANT USAGE, SELECT ON SEQUENCE %s.tool_approval_request_id_seq TO company_rag_app;
-            -- 审批异步化（方案 C 图挂起 + 框架原生 HITL）新增 7 列：
+            -- 审批异步化（方案 C 图挂起 + 框架原生 HITL）新增 8 列：
             -- 与存量租户迁移（bootstrap SchemaMigrationConfig）保持同一份列集合，
             -- 否则新建租户首次 GRAPH 落单即因缺列失败。索引统一归 buildCreateIndexSql。
             ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS tool_call_id VARCHAR(128);
@@ -301,6 +301,7 @@ public class TenantServiceImpl implements TenantService {
             ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS approval_mode VARCHAR(16);
             ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_state VARCHAR(16);
             ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_attempts INT DEFAULT 0;
+            ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_epoch INT DEFAULT 0;
             ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS resume_started_at TIMESTAMP WITH TIME ZONE;
             ALTER TABLE %s.tool_approval_request ADD COLUMN IF NOT EXISTS query_text TEXT;
             CREATE TABLE IF NOT EXISTS %s.document_pipeline_state (
@@ -332,7 +333,7 @@ public class TenantServiceImpl implements TenantService {
                 schemaName, schemaName, schemaName, schemaName,
                 schemaName, schemaName, schemaName, schemaName,
                 schemaName, schemaName, schemaName, schemaName,
-                schemaName, schemaName
+                schemaName, schemaName, schemaName
             );
     }
 

@@ -720,6 +720,50 @@ class ToolApprovalServiceTest {
         verify(mapper, never()).selectByThreadId(anyLong(), any());
     }
 
+    @Test
+    void isResumeReady_historyRoundExhausted_ignoresOlderRounds() {
+        // 回归「续跑次数上限」语义：threadId 是会话级键，历史轮次已 DONE 且 attempts 打满，
+        // 新一轮刚挂起。若整批判定，第 N 轮合法审批会被旧轮误伤成「重试耗尽」而永久卡死。
+        ToolApprovalRequest old1 = graphRow(1L, ToolApprovalStatus.EXECUTED,
+                ToolApprovalService.RESUME_STATE_DONE, ToolApprovalService.MAX_RESUME_ATTEMPTS);
+        old1.setResumeEpoch(1);
+        ToolApprovalRequest fresh = graphRow(2L, ToolApprovalStatus.APPROVED,
+                ToolApprovalService.RESUME_STATE_NONE, 0);
+        fresh.setResumeEpoch(2);
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of(old1, fresh));
+
+        assertTrue(service.isResumeReady("ag:1001:t-1"),
+                "🔴 历史轮次的 attempts/DONE 不得参与本轮判定");
+    }
+
+    @Test
+    void isResumeReady_latestRoundExhausted_returnsFalseEvenIfOlderRoundDone() {
+        // 反方向：本轮真的重试耗尽了必须放行不了，否则上限形同虚设
+        ToolApprovalRequest old = graphRow(1L, ToolApprovalStatus.EXECUTED,
+                ToolApprovalService.RESUME_STATE_DONE, 1);
+        old.setResumeEpoch(1);
+        ToolApprovalRequest spent = graphRow(2L, ToolApprovalStatus.APPROVED,
+                ToolApprovalService.RESUME_STATE_FAILED, ToolApprovalService.MAX_RESUME_ATTEMPTS);
+        spent.setResumeEpoch(2);
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of(old, spent));
+
+        assertFalse(service.isResumeReady("ag:1001:t-1"));
+    }
+
+    @Test
+    void isResumeReady_newerRoundStillPending_returnsFalse() {
+        // 新一轮还有 PENDING：本轮决策未齐，不能因旧轮已就绪就放行续跑
+        ToolApprovalRequest old = graphRow(1L, ToolApprovalStatus.APPROVED,
+                ToolApprovalService.RESUME_STATE_DONE, 1);
+        old.setResumeEpoch(1);
+        ToolApprovalRequest pending = graphRow(2L, ToolApprovalStatus.PENDING,
+                ToolApprovalService.RESUME_STATE_NONE, 0);
+        pending.setResumeEpoch(2);
+        when(mapper.selectByThreadId(1001L, "ag:1001:t-1")).thenReturn(List.of(old, pending));
+
+        assertFalse(service.isResumeReady("ag:1001:t-1"));
+    }
+
     private ToolApprovalRequest graphRow(Long id, String status, String resumeState, int attempts) {
         ToolApprovalRequest row = new ToolApprovalRequest();
         row.setId(id);

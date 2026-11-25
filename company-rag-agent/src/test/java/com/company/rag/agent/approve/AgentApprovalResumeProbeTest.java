@@ -444,7 +444,7 @@ class AgentApprovalResumeProbeTest {
 
         ToolApprovalRequestMapper mapper = mock(ToolApprovalRequestMapper.class);
         when(mapper.selectByThreadId(TENANT_ID, THREAD_ID)).thenReturn(rows);
-        when(mapper.claimResume(any(), anyString(), any(), anyInt())).thenReturn(1);
+        when(mapper.claimResume(any(), anyString(), any(), anyInt(), anyInt())).thenReturn(1);
 
         ToolApprovalService approvalService = mock(ToolApprovalService.class);
         when(approvalService.isResumeReady(THREAD_ID)).thenReturn(true);

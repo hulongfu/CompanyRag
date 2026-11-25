@@ -429,6 +429,29 @@ class ToolApprovalControllerTest {
     }
 
     @Test
+    void decision_reportsLatestRoundResumeState_notOldestRound() {
+        // 会话级 threadId 下会有多轮审批：resumeState/resumeAttempts 必须是当前轮次，
+        // 否则前端拿到旧轮的 DONE/耗尽值，会对刚挂起的新轮做出「续跑多次失败」的错判
+        ToolApprovalRequest stale = graphRow(1L, "call-1", ToolApprovalStatus.EXECUTED);
+        stale.setResumeEpoch(1);
+        stale.setResumeState(ToolApprovalService.RESUME_STATE_DONE);
+        stale.setResumeAttempts(3);
+        ToolApprovalRequest fresh = graphRow(2L, "call-2", ToolApprovalStatus.APPROVED);
+        fresh.setResumeEpoch(2);
+        fresh.setResumeState(ToolApprovalService.RESUME_STATE_NONE);
+        fresh.setResumeAttempts(0);
+        when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of(stale, fresh));
+        when(toolApprovalService.isResumeReady(THREAD_ID)).thenReturn(true);
+
+        ThreadDecision data = controller.decision(THREAD_ID, 7L).getData();
+
+        assertEquals(ToolApprovalService.RESUME_STATE_NONE, data.resumeState(),
+                "🔴 应返回当前轮次的续跑状态，而不是历史首单");
+        assertEquals(0, data.resumeAttempts());
+        assertTrue(data.resumeReady());
+    }
+
+    @Test
     void decision_rejectsWhenThreadMissing() {
         when(mapper.selectByThreadId(7L, THREAD_ID)).thenReturn(List.of());
 

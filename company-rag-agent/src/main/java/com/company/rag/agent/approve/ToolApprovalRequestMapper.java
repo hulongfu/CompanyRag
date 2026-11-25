@@ -45,11 +45,11 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
             INSERT INTO tool_approval_request
                 (tenant_id, tool_name, args_json, session_id, requester_user_id, status,
                  requested_at, tool_call_id, thread_id, approval_mode, resume_state,
-                 resume_attempts, query_text)
+                 resume_attempts, resume_epoch, query_text)
             VALUES
                 (#{tenantId}, #{toolName}, #{argsJson}, #{sessionId}, #{requesterUserId}, #{status},
                  #{requestedAt}, #{toolCallId}, #{threadId}, #{approvalMode}, #{resumeState},
-                 #{resumeAttempts}, #{queryText})
+                 #{resumeAttempts}, #{resumeEpoch}, #{queryText})
             ON CONFLICT (tenant_id, tool_call_id) DO NOTHING
             """)
     @Options(useGeneratedKeys = true, keyProperty = "id")
@@ -73,15 +73,41 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
                                                @Param("threadId") String threadId);
 
     /**
-     * resume 整体抢占：按 threadId 一次性把整批单从 NONE/FAILED 抢到 RUNNING。
+     * 取该 threadId 下已有的最大审批轮次，供新一轮挂起落单时 {@code +1}。
+     *
+     * <p>{@code COALESCE} 兜两类行：存量行（该列上线前为 NULL）与 SYNC 单（不参与轮次语义）。
+     * 无任何单时返回 0，故首轮落单的 epoch 为 1。
+     *
+     * <p>调用点在 GRAPH 落单事务内（{@code createGraphRequests} 的 {@code @Transactional}）：
+     * 与后续 insert 同事务，同一轮的整批单才会共用一个 epoch。单条入口
+     * {@code createGraphRequest} 没有事务包裹，并发挂起时可能与另一批拿到同一 epoch；该情形下
+     * 两批单会被当作同一轮判定（抢占要求该轮全部单可抢），不会放大成「同一工具执行两次」。
+     */
+    @Select("""
+            SELECT COALESCE(MAX(resume_epoch), 0) FROM tool_approval_request
+             WHERE tenant_id = #{tenantId} AND thread_id = #{threadId}
+               AND approval_mode = 'GRAPH'
+            """)
+    int selectMaxResumeEpoch(@Param("tenantId") Long tenantId,
+                             @Param("threadId") String threadId);
+
+    /**
+     * resume 整体抢占：按 threadId 把<b>最新一轮</b>的整批单从 NONE/FAILED 抢到 RUNNING。
      *
      * <p><b>必须整批抢占，不能逐单</b>：一轮挂起含多个审批单，逐单抢占会出现「部分抢到、部分没抢到」
      * → 半续跑（部分工具执行、部分不执行）。
      *
-     * <p>{@code resume_attempts} 在抢占成功时递增（不是失败时），避免异常路径漏计导致无限重试；
-     * {@code resume_started_at} 是僵尸 RUNNING 回收的唯一判定基准（不能用 decided_at）。
+     * <p><b>{@code resume_epoch} 条件是按轮划断的关键</b>：同一 threadId 下历史轮次的单必须被排除，
+     * 否则 {@code resume_attempts} 会跨轮累积，合法多轮审批被误判成重试耗尽；且历史轮单与新一轮单
+     * 混在一批里更新，会出现「旧轮抢不到、新轮抢得到」的部分抢占（本方法返回行数 &gt; 0 即被调用方
+     * 判为抢占成功，半续跑风险由此被掩盖）。
      *
-     * @return 影响行数；0 表示已有实例在续跑或已达重试上限，调用方须直接放弃本次 resume
+     * <p>{@code resume_attempts} 在抢占成功时递增（不是失败时），避免异常路径漏计导致无限重试；
+     * 计数范围因此是<b>单轮之内</b>。{@code resume_started_at} 是僵尸 RUNNING 回收的唯一判定基准
+     * （不能用 decided_at）。
+     *
+     * @param resumeEpoch 目标轮次，由调用方从该 threadId 的审批单取最大值算出（存量 NULL 视作 0）
+     * @return 影响行数；0 表示已有实例在续跑或该轮已达重试上限，调用方须直接放弃本次 resume
      */
     @Update("""
             UPDATE tool_approval_request
@@ -91,13 +117,15 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
              WHERE tenant_id = #{tenantId}
                AND thread_id = #{threadId}
                AND approval_mode = 'GRAPH'
+               AND COALESCE(resume_epoch, 0) = #{resumeEpoch}
                AND resume_state IN ('NONE', 'FAILED')
                AND COALESCE(resume_attempts, 0) < #{maxAttempts}
             """)
     int claimResume(@Param("tenantId") Long tenantId,
                     @Param("threadId") String threadId,
                     @Param("startedAt") OffsetDateTime startedAt,
-                    @Param("maxAttempts") int maxAttempts);
+                    @Param("maxAttempts") int maxAttempts,
+                    @Param("resumeEpoch") int resumeEpoch);
 
     /**
      * 续跑成功整批回填：status=EXECUTED、resume_state=DONE。
@@ -111,8 +139,11 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
      *       且同样会被反馈重建逻辑误读为批准。</li>
      *   <li>{@code EXECUTED} 保留在集合内使回填可幂等重放。</li>
      * </ul>
-     * {@code resume_state} 仍对整批 GRAPH 单改写（含 DENIED 单）：它表达的是「本轮续跑已终结」，
-     * 与单个工具是否执行无关，也是 {@code resumeReady} 判定所依赖的状态。
+     *
+     * <p><b>{@code resume_epoch} 条件与 status 的 CASE 互补</b>：CASE 只保护 {@code status}，
+     * {@code resume_state} 原本对整批 GRAPH 单无条件改写。再次挂起时新一轮 {@code PENDING} 单已落库，
+     * 整批改 {@code resume_state='DONE'} 会让新一轮永远不满足抢占条件（该轮审批死锁）。加上轮次条件后，
+     * 回填只终结本轮。
      */
     @Update("""
             UPDATE tool_approval_request
@@ -122,18 +153,29 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
              WHERE tenant_id = #{tenantId}
                AND thread_id = #{threadId}
                AND approval_mode = 'GRAPH'
+               AND COALESCE(resume_epoch, 0) = #{resumeEpoch}
             """)
-    int markResumeDone(@Param("tenantId") Long tenantId, @Param("threadId") String threadId);
+    int markResumeDone(@Param("tenantId") Long tenantId,
+                       @Param("threadId") String threadId,
+                       @Param("resumeEpoch") int resumeEpoch);
 
-    /** 续跑失败整批回填：resume_state=FAILED，status 保持 APPROVED 以便重试。 */
+    /**
+     * 续跑失败整批回填：resume_state=FAILED，status 保持 APPROVED 以便重试。
+     *
+     * <p>同样按 {@code resume_epoch} 限定本轮：新一轮单尚在 {@code NONE} 等决策，把它的
+     * {@code resume_state} 打成 FAILED 会让它提前进入「已失败可重试」集合，与本轮失败混淆。
+     */
     @Update("""
             UPDATE tool_approval_request
                SET resume_state = 'FAILED'
              WHERE tenant_id = #{tenantId}
                AND thread_id = #{threadId}
                AND approval_mode = 'GRAPH'
+               AND COALESCE(resume_epoch, 0) = #{resumeEpoch}
             """)
-    int markResumeFailed(@Param("tenantId") Long tenantId, @Param("threadId") String threadId);
+    int markResumeFailed(@Param("tenantId") Long tenantId,
+                         @Param("threadId") String threadId,
+                         @Param("resumeEpoch") int resumeEpoch);
 
     /**
      * 超时收敛的条件更新（替代 {@code updateById}）。

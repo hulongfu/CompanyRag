@@ -9,8 +9,11 @@ package com.company.rag.web.controller.dto;
  * <p><b>{@code executed} 仅用于展示，不参与 resumeReady 判定</b>：续跑成功后整批单会从
  * APPROVED 转 EXECUTED，若把它算进「未决策」会让前端在续跑完成后误判为还没批完。
  *
- * <p>{@code resumeState} / {@code resumeAttempts} 取该批次任一单的值：整批单由抢占 SQL 一起改写，
- * 出现不一致属异常数据，前端只需看到 RUNNING/FAILED 等状态即可。
+ * <p>{@code resumeState} / {@code resumeAttempts} 取<b>最新一轮</b>（最大 {@code resume_epoch}）的值：
+ * 整批单由抢占 SQL 按轮一起改写，出现不一致属异常数据；而同一 threadId 的历史轮次早已终结，
+ * 取历史轮的值会让前端把「新一轮刚挂起」误判成「续跑多次失败」。
+ *
+ * <p>其余计数（{@code total}/{@code pending}/…）仍按整个 threadId 统计，保持列表展示口径不变。
  *
  * @param threadId       业务键
  * @param approvalMode   审批通道（GRAPH / SYNC）

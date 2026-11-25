@@ -22,7 +22,7 @@ import static org.mockito.Mockito.mock;
 /**
  * 审批表 DDL 一致性守卫（双轨 DDL 漂移是本方案最高危风险点）。
  *
- * <p>审批异步化（方案 C）为 {@code tool_approval_request} 新增 7 列 + 2 索引，这些结构同时存在于
+ * <p>审批异步化（方案 C）为 {@code tool_approval_request} 新增 8 列 + 2 索引，这些结构同时存在于
  * <b>两份</b>独立 DDL：</p>
  * <ol>
  *   <li>新建租户：tenant 模块 {@code TenantServiceImpl.buildCreateTableSql} / {@code buildCreateIndexSql}；</li>
@@ -35,10 +35,10 @@ import static org.mockito.Mockito.mock;
  */
 class ToolApprovalDdlConsistencyTest {
 
-    /** 审批异步化新增的 7 列（两份 DDL 必须完全一致）。 */
+    /** 审批异步化新增的 8 列（两份 DDL 必须完全一致）。 */
     private static final Set<String> EXPECTED_NEW_COLUMNS = new LinkedHashSet<>(List.of(
             "tool_call_id", "thread_id", "approval_mode",
-            "resume_state", "resume_attempts", "resume_started_at", "query_text"));
+            "resume_state", "resume_attempts", "resume_epoch", "resume_started_at", "query_text"));
 
     /** 审批异步化新增的 2 个索引（唯一索引 toolcall 保证 §4.3 幂等）。 */
     private static final Set<String> EXPECTED_NEW_INDEXES = new LinkedHashSet<>(List.of(
@@ -52,9 +52,9 @@ class ToolApprovalDdlConsistencyTest {
             "CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+IF\\s+NOT\\s+EXISTS\\s+idx_[a-z0-9_]*?_(tool_approval_[a-z]+)",
             Pattern.CASE_INSENSITIVE);
 
-    /** 新建租户的建表段：必须含全部 7 个新列。 */
+    /** 新建租户的建表段：必须含全部 8 个新列。 */
     @Test
-    void newTenantCreateTableSql_hasAllSevenNewColumns() {
+    void newTenantCreateTableSql_hasAllEightNewColumns() {
         assertEquals(EXPECTED_NEW_COLUMNS, addedColumnsOf(newTenantCreateTableSql()),
                 "buildCreateTableSql 的新增列集合与预期不一致");
     }

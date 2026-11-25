@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
 /**
- * 新建租户 DDL 守卫：{@code tool_approval_request} 的 7 个新列 + 2 个新索引必须完整出现在
+ * 新建租户 DDL 守卫：{@code tool_approval_request} 的 8 个新列 + 2 个新索引必须完整出现在
  * {@link TenantServiceImpl} 的建表/建索引方法中。
  *
  * <p>跨模块的「新建租户 vs 存量租户迁移」双轨一致性由 bootstrap 模块的
@@ -29,10 +29,10 @@ import static org.mockito.Mockito.mock;
  */
 class ToolApprovalDdlConsistencyTest {
 
-    /** 审批异步化新增的 7 列。 */
+    /** 审批异步化新增的 8 列（resume_epoch 用于按审批轮次划断续跑次数）。 */
     private static final Set<String> EXPECTED_NEW_COLUMNS = new LinkedHashSet<>(List.of(
             "tool_call_id", "thread_id", "approval_mode",
-            "resume_state", "resume_attempts", "resume_started_at", "query_text"));
+            "resume_state", "resume_attempts", "resume_epoch", "resume_started_at", "query_text"));
 
     /** 审批异步化新增的 2 个索引（唯一索引 toolcall 保证 §4.3 幂等）。 */
     private static final Set<String> EXPECTED_NEW_INDEXES = new LinkedHashSet<>(List.of(
@@ -46,9 +46,9 @@ class ToolApprovalDdlConsistencyTest {
             "CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+IF\\s+NOT\\s+EXISTS\\s+idx_[a-z0-9_]*?_(tool_approval_[a-z]+)",
             Pattern.CASE_INSENSITIVE);
 
-    /** 建表段必须含全部 7 个新列。 */
+    /** 建表段必须含全部 8 个新列。 */
     @Test
-    void createTableSql_hasAllSevenNewColumns() {
+    void createTableSql_hasAllEightNewColumns() {
         assertEquals(EXPECTED_NEW_COLUMNS, addedColumnsOf(createTableSql()),
                 "buildCreateTableSql 的新增列集合与预期不一致");
     }

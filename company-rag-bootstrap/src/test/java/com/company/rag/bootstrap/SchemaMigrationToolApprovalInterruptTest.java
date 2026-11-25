@@ -30,7 +30,7 @@ class SchemaMigrationToolApprovalInterruptTest {
 
     private static final List<String> SEVEN_COLUMNS = List.of(
             "tool_call_id", "thread_id", "approval_mode",
-            "resume_state", "resume_attempts", "resume_started_at", "query_text");
+            "resume_state", "resume_attempts", "resume_epoch", "resume_started_at", "query_text");
 
     private JdbcTemplate jdbcTemplate;
     private SchemaMigrationConfig config;

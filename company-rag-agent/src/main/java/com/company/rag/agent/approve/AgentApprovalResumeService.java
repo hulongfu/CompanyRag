@@ -86,23 +86,31 @@ public class AgentApprovalResumeService {
         // 抢占是否已生效：只有抢到过才允许回填 FAILED。未抢到（影响 0 行）时单属于别的实例，
         // 回填会按 threadId 整批打断别人正在跑的续跑。
         boolean claimed = false;
+        int resumeEpoch = 0;
         try {
             List<ToolApprovalRequest> rows = loadAndAuthorize(command);
-            ToolApprovalRequest first = rows.get(0);
+            // 抢占与回填一律限定在「最新一轮」：历史轮次的单已终结，跨轮操作会把旧轮的
+            // resume_attempts / resume_state 混进本轮，既误判重试上限，也可能打断别人正在跑的轮次。
+            List<ToolApprovalRequest> roundRows = ToolApprovalService.latestRoundRows(rows);
+            if (roundRows.isEmpty()) {
+                throw new AccessDeniedException("审批单不存在或无权访问");
+            }
+            resumeEpoch = ToolApprovalService.latestResumeEpoch(roundRows);
+            ToolApprovalRequest first = roundRows.get(0);
             TenantContextSnapshot snapshot = rebuildSnapshot(first);
             // 之后所有 Mapper 调用都靠这份快照定位租户 schema，不再依赖请求线程的残留上下文
             snapshot.apply();
             requireResumeReady(command.threadId());
-            claimBatch(first);
+            claimBatch(first, resumeEpoch);
             claimed = true;
             RunnableConfig config = buildConfig(command.threadId(), rows, snapshot);
-            return startStream(command, first, config, snapshot, requireQueryText(rows));
+            return startStream(command, first, config, snapshot, requireQueryText(roundRows), resumeEpoch);
         } catch (RuntimeException e) {
             // 抢占成功之后、流建好之前的任何同步异常（query_text 缺失 / 建流失败 / 池满 / 熔断）
             // 都必须把整批单打回 FAILED：否则停在 RUNNING，前端 resumeReady 恒 false，
             // 只能等僵尸回收，期间该轮审批完全不可重试（§7-9 补偿回滚）
             if (claimed) {
-                writeBackResumeOutcome(command.headerTenantId(), command.threadId(), false);
+                writeBackResumeOutcome(command.headerTenantId(), command.threadId(), false, resumeEpoch);
             }
             throw e;
         } finally {
@@ -173,19 +181,20 @@ public class AgentApprovalResumeService {
     }
 
     /**
-     * 整批抢占：一条 UPDATE 把该 threadId 的全部 GRAPH 单从 NONE/FAILED 抢到 RUNNING。
+     * 整批抢占：一条 UPDATE 把该 threadId <b>本轮</b>的全部 GRAPH 单从 NONE/FAILED 抢到 RUNNING。
      *
      * <p>必须整批抢占：逐单抢占会出现「部分抢到、部分没抢到」的半续跑。影响 0 行说明已有实例
-     * 在续跑或已达重试上限，直接放弃本次请求，绝不并发跑第二轮。
+     * 在续跑或本轮已达重试上限，直接放弃本次请求，绝不并发跑第二轮。
      */
-    private void claimBatch(ToolApprovalRequest row) {
+    private void claimBatch(ToolApprovalRequest row, int resumeEpoch) {
         int claimed = mapper.claimResume(row.getTenantId(), row.getThreadId(),
-                OffsetDateTime.now(), approvalService.maxResumeAttempts());
+                OffsetDateTime.now(), approvalService.maxResumeAttempts(), resumeEpoch);
         if (claimed == 0) {
             throw new IllegalStateException("该轮审批已在续跑中或已达重试上限，本次续跑被拒绝");
         }
         // 抢占成功即代表本轮是第 N 次尝试：抢占 SQL 只在 resume_attempts < 上限时生效，
         // 因此「第几次」= 抢占前的值 + 1，可直接作为重试次数分布的样本。
+        // 样本取自本轮首单，不能取整批首单（那是最早一轮，attempts 是历史值，会把指标推高）。
         metrics.recordResumeAttempt(row.getResumeAttempts() == null ? 1 : row.getResumeAttempts() + 1);
     }
 
@@ -242,7 +251,7 @@ public class AgentApprovalResumeService {
      * 池满用 {@code onError} 而非 {@code releasePermission}：两者都归还许可，但只有前者计入失败率。
      */
     private ResumeStream startStream(ResumeCommand command, ToolApprovalRequest row, RunnableConfig config,
-                                     TenantContextSnapshot snapshot, String queryText) {
+                                     TenantContextSnapshot snapshot, String queryText, int resumeEpoch) {
         CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(CIRCUIT_BREAKER_NAME);
         if (!circuitBreaker.tryAcquirePermission()) {
             throw CallNotPermittedException.createCallNotPermittedException(circuitBreaker);
@@ -260,7 +269,7 @@ public class AgentApprovalResumeService {
             log.info("[APPROVAL-RESUME] 续跑建流成功 | threadId={} tenantId={}",
                     command.threadId(), row.getTenantId());
             Flux<AgentStreamEvent> events = withResumeWriteBack(
-                    events0, row.getTenantId(), command.threadId(), snapshot);
+                    events0, row.getTenantId(), command.threadId(), snapshot, resumeEpoch);
             return new ResumeStream(events, queryText, snapshot, row.getRequesterUserId(), row.getSessionId());
         } catch (RuntimeException e) {
             circuitBreaker.onError(System.nanoTime() - start, TimeUnit.NANOSECONDS, e);
@@ -274,56 +283,57 @@ public class AgentApprovalResumeService {
      * <p><b>为什么必须在 Service 内做</b>：回填要按 {@code thread_id} 整批改 {@code resume_state}，
      * 只有这里持有 Mapper；且 web 模块不得反向依赖 agent 的 Mapper。
      *
-     * <p><b>{@code SUSPENDED} 也走失败回填</b>：再次挂起时新落的单是 {@code resume_state='NONE'}，
-     * 但<b>旧单仍停在 {@code RUNNING}</b>。{@code isResumeReady} 是「任一单不满足即 false」，
-     * 旧单不复位会让该轮 thread 永久无法再次续跑。回填成 {@code FAILED} 后新旧单都落在
-     * {@code ('NONE','FAILED')} 集合内，下一轮决策可继续续跑。
+     * <p><b>{@code SUSPENDED} 也走失败回填</b>：再次挂起时新落的单属于<b>新一轮</b>（epoch+1，
+     * {@code resume_state='NONE'}），而<b>本轮单仍停在 {@code RUNNING}</b>。回填按 epoch 只打本轮，
+     * 本轮回到 {@code FAILED} 后可被重试，新一轮保持 {@code NONE} 等决策；
+     * {@code isResumeReady} 只看最新一轮，故再次挂起不会被误判为「重试耗尽」。
      *
      * <p>回填自身异常只记日志、不改变流：SSE 已开写，异常穿透会破坏前端已渲染的答案（I4 同源约束）。
      */
     private Flux<AgentStreamEvent> withResumeWriteBack(Flux<AgentStreamEvent> events,
                                                        Long tenantId,
                                                        String threadId,
-                                                       TenantContextSnapshot snapshot) {
+                                                       TenantContextSnapshot snapshot,
+                                                       int resumeEpoch) {
         // 流可能由池线程终止，回填前必须自带租户上下文，不能依赖订阅线程的残留
         return events
                 .doOnNext(event -> {
                     if (event.type() == AgentStreamEventType.DONE) {
-                        writeBackResumeOutcome(tenantId, threadId, true, snapshot);
+                        writeBackResumeOutcome(tenantId, threadId, true, snapshot, resumeEpoch);
                     } else if (event.type() == AgentStreamEventType.SUSPENDED) {
-                        writeBackResumeOutcome(tenantId, threadId, false, snapshot);
+                        writeBackResumeOutcome(tenantId, threadId, false, snapshot, resumeEpoch);
                     }
                 })
-                .doOnError(e -> writeBackResumeOutcome(tenantId, threadId, false, snapshot));
+                .doOnError(e -> writeBackResumeOutcome(tenantId, threadId, false, snapshot, resumeEpoch));
         // 故意不挂 doOnCancel：客户端断开只终止 SSE 订阅，池线程上的 graph 可能仍在执行工具。
         // 此时置 FAILED 会立刻放行第二条续跑 → 高危工具执行两次。留给僵尸回收按
         // resume_started_at 超时兜底（默认 5 分钟），宁慢不可重。
     }
 
     /**
-     * 审批单终态回填。
+     * 审批单终态回填（请求线程路径，抢占后同步异常用）。
      *
      * @param success true → {@code status='EXECUTED', resume_state='DONE'}；
      *                false → 仅 {@code resume_state='FAILED'}，{@code status} 保持 {@code APPROVED} 以便重试
      */
-    private void writeBackResumeOutcome(Long tenantId, String threadId, boolean success) {
-        writeBackResumeOutcome(tenantId, threadId, success, null);
+    private void writeBackResumeOutcome(Long tenantId, String threadId, boolean success, int resumeEpoch) {
+        writeBackResumeOutcome(tenantId, threadId, success, null, resumeEpoch);
     }
 
     private void writeBackResumeOutcome(Long tenantId, String threadId, boolean success,
-                                        TenantContextSnapshot snapshot) {
+                                        TenantContextSnapshot snapshot, int resumeEpoch) {
         try {
             if (snapshot != null) {
                 snapshot.apply();
             }
             if (success) {
-                int rows = mapper.markResumeDone(tenantId, threadId);
-                log.info("[APPROVAL-RESUME] 续跑成功回填 EXECUTED | threadId={} tenantId={} rows={}",
-                        threadId, tenantId, rows);
+                int rows = mapper.markResumeDone(tenantId, threadId, resumeEpoch);
+                log.info("[APPROVAL-RESUME] 续跑成功回填 EXECUTED | threadId={} tenantId={} epoch={} rows={}",
+                        threadId, tenantId, resumeEpoch, rows);
             } else {
-                int rows = mapper.markResumeFailed(tenantId, threadId);
-                log.warn("[APPROVAL-RESUME] 续跑未正常结束，整批置 FAILED 以便重试 | threadId={} tenantId={} rows={}",
-                        threadId, tenantId, rows);
+                int rows = mapper.markResumeFailed(tenantId, threadId, resumeEpoch);
+                log.warn("[APPROVAL-RESUME] 续跑未正常结束，本轮整批置 FAILED 以便重试 | threadId={} tenantId={} epoch={} rows={}",
+                        threadId, tenantId, resumeEpoch, rows);
             }
             metrics.recordResumeOutcome(success);
         } catch (Exception e) {
