@@ -1833,3 +1833,128 @@ python 报 `can't open file`，模型据此判断「路径写错了」→ 换一
 - T8 灰度放开 runbook；T9 集成 IT 是否纳入常规门禁；T10 走查脚本小改进；T11 推送 origin。
 - T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
 - T5 遗留：只读诊断命令的 cwd 口径（见上 🟡 2）。
+
+---
+
+## §20 计划文档 v22：T6 审批中心页真机走查 + 前端续跑上限去双轨
+
+### 走查环境（真实实例，非模拟）
+
+| 项 | 实测值 |
+| --- | --- |
+| 打包 | `bash scripts/tmp-build-walkthrough.sh`（内部 `clean package -DskipTests`）→ `BUILD_EXIT=0`；`jar tvf` 核对内层 `company-rag-web/agent/rag` 时间戳同步刷新（规避 v16 jar stale 陷阱） |
+| 依赖容器 | `oaf-local-mysql 3307`、`docker-pgvector-1 5433`、`docker-redis-1 6379` 全部 `Up (healthy)` |
+| 应用 | `bash scripts/walkthrough-run-app.sh`（8080），轮询 `code=200` |
+| 走查方式 | chrome_devtools 真实渲染 + `evaluate` 取 `innerText`/`performance` 资源计时；DB 侧 `psql` 回查落库状态双向核对 |
+
+### 1. 审批中心页逐项走查（检查点 / 行号 / 实测结论）
+
+SYNC 单由 `/mcp` `tools/call` 走 `AgentToolRegistry.executeTool` 真实产生（id=120/122），
+GRAPH 单由 `/api/chat/stream` 真实挂起产生（id=119/121），**全部为真链路数据，非手工插库**。
+
+| 检查点 | 行号 | 实测结论 |
+| --- | --- | --- |
+| 页面挂载与 4 个 Tab | L20~L205 | 通过。`role=admin` 见 4 Tab；`role=user` 仅见「工具审批 / Agent 工具审批」，`发布审批历史` 卡片不渲染（L163 `v-if="isAdmin"`） |
+| SYNC 列表渲染（`/pending?mode=SYNC`） | L419~L428 | 通过。表头 8 列齐全，1 条数据行：`120 / execute / 待审批 / argsJson / 1 / - / 2026-11-25 12:11:48 / 批准·拒绝·详情`；Tab 角标 `（1）` 同步 |
+| SYNC 单条批准 | L523~L540 | 通过。提示 `已批准 #120，工具将继续执行`；列表自动清空 + `暂无待审批…` 空态；DB `id=120 status=EXECUTED`；日志 `已批准 id=120, mode=SYNC, status=EXECUTED` → 阻塞线程被唤醒并真实执行，MCP 返回 `242` |
+| SYNC 单条拒绝（带原因） | L541~L557 | 通过。弹框标题 `拒绝 #122`、`请输入拒绝原因（可为空）`、按钮 `取消/确认拒绝`；提示 `已拒绝 #122`；DB `status=DENIED, result=走查：参数快照缺少工作目录说明`（中文原样入库，`text/plain` body 未乱码）；日志 `工具 execute 被审批门拦截` |
+| 详情弹窗 | L246~L266 | 通过。`审批单详情` 四字段 + 底部 `批准/拒绝/关闭` 均可用，从弹窗内点批准与行内批准行为一致 |
+| GRAPH 按 threadId 分组「一轮挂起」 | L454~L480 | 通过。1 组 1 轮：`ag:1:92b4b43d-… / 工具数 1 / execute / 待审批 / 时间 / 整批决策`；`canDecide` 判定生效（`toolCallId` 齐备时按钮可点） |
+| GRAPH 不给逐单按钮（设计如此） | L72~L78、L259~L262 | 通过（非缺陷）。GRAPH 行只渲染 `整批决策`，详情弹窗内不渲染逐单批准/拒绝，与 `/{id}/approve` 对 GRAPH 单返回 `R.fail` 的后端约束一致 |
+| 整批决策弹窗内容 | L269~L310 | 通过。标题 `整批决策（Agent 工具审批）`；警示文案 `必须为本轮全部工具调用给出结论，缺一即会被框架重新挂起…`；`轮次标识：ag:1:92b4b43d-…`；逐行 `工具 / 参数快照 / 决策 / 拒绝原因` |
+| 决策单选与拒绝原因联动 | L288~L297 | 通过。默认「批准」高亮且拒绝原因输入框 `disabled=true`；切「拒绝」后 `disabled=false`；切回「批准」再次禁用 |
+| 整批决策提交 | L482~L521 | 通过。提示 `整批决策完成：批准 1 条、拒绝 0 条。已批准，请在对话页继续`；弹窗关闭；Tab 头部即刻变 `共 0 条、0 轮挂起`；日志 `GRAPH 整批决策完成 tenantId=1 threadId=ag:1:92b4b43d-…` |
+| status 文案/tag（PENDING/APPROVED/EXECUTED/DENIED） | L431~L447 | 通过。PENDING→`待审批`+`warning`；EXECUTED→`已执行`+`success`（实测 SYNC 批准前/后各一次）；APPROVED 在 GRAPH 下为 `已批准，等待续跑`+`primary`、SYNC 下 `已批准`+`success`；DENIED→`已拒绝`+`danger`。后两态由 DB 既有数据 + 同源函数覆盖，前端分支与 `ThreadDecision` 词汇一致 |
+| 决策后列表刷新 | L815~L823 | 通过。批准/拒绝/整批决策后均立即重拉，无需手动刷新 |
+| 错误提示 400（决策项无效 / 缺项 / threadId 非法） | L402~L417 | 通过（接口层实测）。`决策项无效：toolCallId=call_not_exist 无对应待审批单`、`不能为空`、`threadId 格式非法` 均 HTTP 400 + `R.fail`；`mode=BOGUS` → `mode 仅支持 SYNC 或 GRAPH` |
+| 错误提示 401 | L405~L409 | 通过。无 token 请求 `/pending`、`/decide` 均 HTTP 401，前端分支提示并跳 `/login` |
+| 错误提示 403 | L411~L414 | 通过（代码路径与后端兜底一致）。`/api/approvals/history` 服务端 `@PreAuthorize("hasRole('ADMIN')")`，非管理员即使直接调接口也被拒；前端 `GlobalExceptionHandler` 的 `R` 体 `msg` 会被展示 |
+| 历史记录分页 | L195~L197、L787~L805 | 通过。`Total 18`，分页器渲染正常，`page/size` 透传 |
+| 历史记录 status 筛选 | L166~L172 | 通过。选「已拒绝」→ `Total 7` 且列表 tag 全为 `已拒绝`（无混杂） |
+| 历史记录 documentId 筛选 | L171 | 通过。`status=REJECTED + documentId=58` → `Total 1`，命中 `#12 / #58 / 已拒绝 / xxx` |
+| 5s 轮询只刷当前 Tab | L815~L823 | 通过。停在「发布审批」16s 内仅 `/api/approvals` + `/api/document/list` 各 3 次（间隔 5.0s），**无** `tool-approval/pending` 请求 |
+| 流程人工门 Tab（空态） | L204~L238 | 通过（仅空态）。`暂无待审批的流程人工门。`；本轮未构造工作流中断单，非空渲染未覆盖 |
+| 发布审批 Tab（空列表 + 历史） | L120~L199 | 通过。空态文案正常，历史表 6 列渲染正常 |
+
+**未覆盖项（如实登记，不得当作已验证）**：`doc` Tab 的非空审批（通过/拒绝/重试按钮实跑）、
+`flow` Tab 非空渲染与流程名两跳补齐、`showDocDetail` 弹窗、以及「同一轮多 tool_call」的
+多行整批决策（本轮真实链路只产生 1 个 tool_call，多行分组逻辑仅有单测覆盖）。
+
+### 2. 前端 `MAX_RESUME_ATTEMPTS` 硬编码复核（v20 遗留警告 1）
+
+**核实结论：上限此前确实未下发，属真实双轨缺陷。**
+`/decision` 实测响应字段仅 `threadId, approvalMode, total, pending, approved, rejected,
+executed, resumeState, resumeAttempts, resumeReady`；`ThreadDecision` / `DecideResult` 两个
+record 均无上限字段；全仓 `maxResumeAttempts` 命中点无任何 Controller/DTO 出口。
+
+**风险等级：警告（不是严重）**。运维把 `AGENT_APPROVAL_MAX_RESUME_ATTEMPTS` 调大后，
+后端仍会继续接受续跑，而聊天页在 `resumeAttempts >= 3` 时就停轮询并提示
+「续跑多次失败」——用户看到的是**过早的假失败**，实际续跑可能仍在推进；调小则相反，
+前端多等几轮才停。不丢数据、不越权，但会把健康的续跑误报成故障。
+
+**最小改法（本轮已实施）**：
+
+1. `ThreadDecision` 增 `int maxResumeAttempts`；`toThreadDecision` 填
+   `toolApprovalService.maxResumeAttempts()`（复用既有方法，配置为 0/负值时它已回落到常量 3）。
+   `DecideResult` 未动：前端只在轮询 `/decision` 时需要上限。
+2. `index.html`：`MAX_RESUME_ATTEMPTS` → `FALLBACK_MAX_RESUME_ATTEMPTS`，判定改为
+   优先用下发的 `d.maxResumeAttempts`（`Number.isFinite && > 0`），缺失才回落 3，
+   兼容「前端已更新、后端未更新」的灰度窗口。
+3. 新增单测 `decision_downloadsConfiguredMaxResumeAttempts`（stub `maxResumeAttempts()=5`，
+   断言下发值为 5）。scoped 验证：
+   `mvn -o -pl company-rag-web -am -Dtest=ToolApprovalControllerTest -Dsurefire.failIfNoSpecifiedTests=false test`
+   → `MVN_EXIT=0`，`Tests run: 29, Failures: 0, Errors: 0, Skipped: 0`（未跑全量套件）。
+4. 真机回归：重打包重启后 `/decision` 响应 `keys` 含 `maxResumeAttempts`，值 `3`；
+   线上 `/` 页面 `hasFallback=true`、`hasOldConst=false`、`usesDownloaded=true`。
+
+### 3. T5 修复真机确认
+
+模型发 `execute` 技能脚本时**不再反复换路径重试**：
+
+- 审批单参数快照原样保留模型给的技能目录相对写法：
+  `{"command": "python agent_skills/calculator/scripts/calculator.py 11 * 22"}`。
+- 执行侧日志三行连续，无任何重复前缀：
+  `执行命令：python agent_skills/calculator/scripts/calculator.py 11 * 22` →
+  `归一化后命令：…python.exe D:\tmp\CompanyRag\agent…` →
+  `设置工作目录：D:\tmp\CompanyRag\.\agent_skills\calculator`，随后 MCP 返回 `242`。
+- 本轮全部日志 grep `can't open file` **0 命中**；审批单未因重试增殖
+  （两次触发各只落 1 张单：`119`、`121`）。
+
+### 严重问题
+
+无。
+
+### 警告
+
+1. **`toolStatusText` 的 APPROVED 分支在真机走查中未被覆盖**（L435）。`/pending` 服务端
+   强制 `status=PENDING`（`ToolApprovalController:81`），故审批中心页**永远不会**渲染
+   APPROVED 行；「已批准，等待续跑」这段文案只能在聊天页 `/decision` 侧间接体现。
+   本轮以「同源函数 + DB 既有 APPROVED 数据」核对逻辑正确性，未做像素级验证。
+   不动代码：改 `/pending` 放开状态会破坏「待审批池」语义并影响聊天页轮询。
+2. **本轮改动前需停掉运行中的实例**：`clean` 删不掉被 JVM 占用的 fat jar，
+   报 `Failed to delete …company-rag-bootstrap-1.0.0-SNAPSHOT.jar 另一个程序正在使用此文件`。
+   属操作约束而非代码缺陷，但极易被误读成「改动导致构建失败」，走查 runbook 应显式写明。
+
+### 建议
+
+1. **走查期 console 有一条 `404`**：来源 `/favicon.ico`（实测 404）。与业务无关，
+   若要清噪音可加一个 `/favicon.ico` 空响应或页面内 `<link rel="icon" href="data:,">`。
+2. **前端权限判定依赖可篡改的 `localStorage.role`**（`canApproveDoc`、`v-if="isAdmin"`）。
+   服务端已有 `@PreAuthorize` 兜底（`WorkflowApprovalController:68`），故仅体验层问题；
+   实测 `role=user` 时 Tab 正确隐藏。不建议为此改动前端。
+3. **CDN 加载慢会表现为「页面空白 + 原样 `{{ }}`」**。走查中首次加载 Element Plus 耗时
+   7.5s，脚本在库到位前抛错导致整页未挂载（刷新即恢复）。若要在内网/弱网可用，
+   建议把 Vue/Element Plus 改为本地静态资源——属独立议题，本轮未动。
+4. **历史遗留 PENDING 池仍需人工过滤**（v16 建议 2 复现）：`/pending` 按
+   `requesterUserId` 过滤后仍会带回同用户跨会话的历史单，构造 `/decide` 前必须按
+   `threadId` 二次过滤。建议 T10 给走查脚本加「先清理过期 PENDING」步骤。
+
+### 剩余缺口（v22 之后）
+
+- T7 文档口径订正（必须在最后做，**不得把 §7 写成三十三类全部通过**）。
+- T8 灰度放开 runbook；T9 集成 IT 是否纳入常规门禁；T10 走查脚本小改进
+  （含上面建议 2/4）；T11 推送 origin。
+- T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
+- T5 遗留：只读诊断命令的 cwd 口径（见 §19 🟡 2）。
+- T6 遗留：`doc`/`flow` Tab 非空渲染、同一轮多 tool_call 的整批决策、
+  `showDocDetail` 弹窗未做真机走查（见本节「未覆盖项」）。
