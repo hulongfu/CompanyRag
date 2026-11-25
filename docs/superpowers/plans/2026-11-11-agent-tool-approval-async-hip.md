@@ -1606,9 +1606,111 @@ mvn -Dmaven.repo.local=D:/programFile/ai-repository -pl company-rag-rag -am \
 
 ### 剩余缺口（v19 之后）
 
-- T4 续跑次数上限语义（正常「再次挂起」与异常「真失败」共用同一计数器）。
+- ~~T4 续跑次数上限语义~~ → 见 §18（v20，已实现，但见下方遗留警告）。
 - T5 `ExecuteTool` 技能脚本路径与工作目录不一致。
 - T6 审批中心页 UI 人工走查。
+- T7 文档口径订正（必须在最后做，不得把 §7 写成三十三类全部通过）。
+- T8 灰度放开 runbook；T9 集成 IT 是否纳入常规门禁；T10 走查脚本小改进；T11 推送 origin。
+- T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
+
+---
+
+## §18 计划文档 v20：T4 续跑次数上限语义 —— 按审批轮次划断 `resume_attempts`
+
+### 问题与根因
+
+`thread_id` 是**会话级**业务键（`ag:{tenantId}:{UUID}`），一次会话里合法地多轮挂起是常态。
+但原实现把 `resume_attempts` 挂在「该 threadId 下的整批单」上：
+
+- `claimResume` 按 `thread_id` 抢占并递增计数，跨审批轮次累加；
+- `isResumeReady` 遍历该 threadId 下**全部**单，任一单 `resume_attempts >= maxResumeAttempts` 即 `false`；
+- `/decision` 的 `resumeState` / `resumeAttempts` 取 `rows.get(0)`，即**最旧**一轮；
+- 续跑失败回填（`markResumeDone` / `markResumeFailed`）按 `threadId` 整批执行，会污染新一轮。
+
+后果：需要 > 3 步工具调用的任务，第 4 轮合法审批被判定为「重试耗尽」，永久停在人工页，
+且提示语「续跑多次失败，请联系管理员」掩盖真实原因（v17 浏览器走查已实际撞上）。
+
+### 方案（已确认：方案 A）
+
+新增 `resume_epoch INT DEFAULT 0` 列，表示 GRAPH 通道的**审批轮次**；`resume_attempts` 的
+计数范围从「整个 threadId」收窄为「同一 `(thread_id, resume_epoch)`」。
+
+| 触点 | 改动 |
+| --- | --- |
+| `ToolApprovalRequest` | 新增 `Integer resumeEpoch` |
+| `ToolApprovalRequestMapper` | 插入含 `resume_epoch`；新增 `selectMaxResumeEpoch`；`claimResume` / `markResumeDone` / `markResumeFailed` 均加 `COALESCE(resume_epoch, 0) = #{resumeEpoch}` |
+| `ToolApprovalService` | `createGraphRequests` 事务内 `epoch = max(epoch)+1`；新增 `latestRoundRows` / `latestResumeEpoch`；`isResumeReady` 只判定最新轮次 |
+| `AgentApprovalResumeService` | 抢占/建流/回填全链路携带 `resumeEpoch`；指标取**本轮**首单抢占前值 + 1 |
+| `ToolApprovalController` | `toThreadDecision` 返回当前轮次的 `resumeState` / `resumeAttempts` |
+| DDL（双轨） | `TenantServiceImpl.buildCreateTableSql` 与 `SchemaMigrationConfig` 同步加列；一致性守卫由 7 列改 8 列 |
+
+`reclaimZombieResume` 未加 epoch 限定：僵尸回收只按 `resume_state='RUNNING'` + 超时时间判定，
+RUNNING 只可能来自最近一次抢占，跨轮命中在时序上不成立；且该 SQL 明确不得递增 `resume_attempts`
+（§7-22 契约测试仍绿）。
+
+### 风险点（数据库 / 多租户 / 安全）
+
+1. **存量 NULL 兼容**：所有读写一律 `COALESCE(resume_epoch, 0)`。若漏掉，存量审批单会被 epoch
+   条件排除，表现为「旧审批永远不可续跑」——静默失效，无异常日志。
+2. **回填必须限定 epoch**：`markResumeDone` 不限定轮次时，会把新一轮 `PENDING` 单的
+   `resume_state` 打成 `DONE`，使该轮永不满足 `resume_state IN ('NONE','FAILED')`，等于审批单**静默死锁**。
+3. **抢占必须整批同 epoch**：跨 epoch 抢占会造成半续跑（部分工具执行、部分不执行）。
+4. **DDL 双轨漂移**：新建租户与存量迁移必须同步加列，否则新建租户首次 GRAPH 落单即失败；
+   已由两个 `ToolApprovalDdlConsistencyTest` 钉住。
+5. **占位符计数**：`buildCreateTableSql` 用 `%s` 位置参数，加一列必须同步加一个实参，
+   否则 `MissingFormatArgumentException`（本次已实际踩到并被守卫测试抓到）。
+
+### 验证（窄范围，均实跑）
+
+| 命令范围 | 结果 |
+| --- | --- |
+| `AgentApprovalResumeServiceTest`（含 2 个新增跨轮用例 + 2 条 SQL 断言） | `Tests run: 37, Failures: 0` |
+| `ToolApprovalServiceTest`（新增 3 个 `isResumeReady` 跨轮用例） | `Tests run: 48, Failures: 0` |
+| `AgentApprovalResumeEndToEndTest`（fake store 按 epoch 过滤） | `Tests run: 4, Failures: 0` |
+| `AgentApprovalResumeProbeTest` | `Tests run: 6, Failures: 0` |
+| `CheckpointReclaimJobTest`（新增 `claimResume` epoch SQL 断言） | `Tests run: 16, Failures: 0` |
+| `ToolApprovalConcurrencyIT`（真 PG，新增 2 个多轮用例，`-Pintegration-test`） | `Tests run: 8, Failures: 0` |
+| `ToolApprovalDdlConsistencyTest`（tenant 6 项 / bootstrap 7 项） | `Failures: 0` |
+| `SchemaMigrationToolApprovalInterruptTest` | `Tests run: 4, Failures: 0` |
+| `ToolApprovalControllerTest`（新增当前轮次用例） | `Tests run: 28, Failures: 0` |
+
+红灯证据（两条，均为临时改生产实现复现，验证后已恢复）：
+
+1. **回填轮次**：`AgentApprovalResumeServiceTest.resume_whenHistoryRoundExhausted_stillTargetsLatestRound`
+   在补 `markResumeDone` 桩之前因 `Wanted but not invoked: markResumeDone(1001L, ..., 2)` 失败，
+   证明断言真的在检查回填落到第 2 轮。
+2. **判定范围**：临时把 `latestRoundRows` 改成 `return rows`（复刻修复前「整批参与判定」），
+   `ToolApprovalServiceTest.isResumeReady_historyRoundExhausted_ignoresOlderRounds` 与
+   `AgentApprovalResumeServiceTest.resume_whenHistoryRoundExhausted_stillTargetsLatestRound`
+   同时 `Failures: 1`（`Tests run: 85, Failures: 2`）；恢复实现后同命令 `Failures: 0`。
+   → 两个用例确实在钉「历史轮不拖累新一轮」这条语义，不是空跑。
+
+> ⚠️ **本地仓库陈旧快照的坑（已复现一次）**：`mvn -pl company-rag-agent test` 不带 `-am` 时，
+> `company-rag-tenant` 会从本地仓库解析 `1.0.0-SNAPSHOT` 旧 jar，而 `ToolApprovalConcurrencyIT`
+> 的建表 DDL 正是反射自该模块 —— 结果是 IT 报
+> `column "resume_epoch" of relation "tool_approval_request" does not exist`，看起来像生产 DDL 漏加列，
+> 实际是依赖模块未重新 install。跑本 IT 必须带 `-am`（或先 `install` tenant 模块）。
+
+### 🟡 遗留警告（本轮未改，登记）
+
+1. **前端硬编码 `MAX_RESUME_ATTEMPTS = 3`**（`index.html`）。后端 `max-resume-attempts` 可配，
+   运维改配置后前端仍按 3 停止轮询。属既有双轨问题，需改为读后端下发值。
+2. **同一轮内「再次挂起」仍与「真失败」共用计数器**。epoch 解决的是**跨轮**累积；同一轮内
+   续跑再次挂起仍会 `置 FAILED` 并递增 `resume_attempts`。若要彻底区分，需引入
+   `SUSPENDED` 之类的独立 `resume_state`，属状态机扩展，超出本次最小改动范围。
+3. **`promtool check rules` 仍未执行**（T1 遗留，本机无该二进制）；`prometheus-rules.yml` 仅用
+   PyYAML 校验过语法（4 组 11 条规则解析通过），`AttemptsHigh` 的注释与 description 已订正为
+   「偏高应按同一轮真失败排查」，规则表达式本身未改。
+4. **多轮 epoch 的 IT 未纳入常规门禁**（T9 仍未决），只在 `-Pintegration-test` 下执行。
+5. **单条入口 `createGraphRequest` 无 `@Transactional`**：epoch 取 `MAX+1` 与 insert 不在同一事务，
+   并发挂起理论上可能与另一批拿到同一 epoch。当前生产链路只走整批入口 `createGraphRequests`
+   （单条入口仅测试使用），且同 threadId 共用 epoch 只会让两轮被并成同一轮判定，
+   不会放大成「同一工具执行两次」，故本轮不改；若将来单条入口进入生产链路需补事务。
+
+### 剩余缺口（v20 之后）
+
+- T5 `ExecuteTool` 技能脚本路径与工作目录不一致。
+- T6 审批中心页 UI 人工走查（含前端 `MAX_RESUME_ATTEMPTS` 硬编码一并复核）。
 - T7 文档口径订正（必须在最后做，不得把 §7 写成三十三类全部通过）。
 - T8 灰度放开 runbook；T9 集成 IT 是否纳入常规门禁；T10 走查脚本小改进；T11 推送 origin。
 - T1 遗留：`promtool check rules` 未执行；多实例下 `agent_approval_pending` 聚合方式未定。
