@@ -70,6 +70,8 @@ class ToolApprovalConcurrencyIT {
     private static final long TENANT_B = 2002L;
     private static final long REQUESTER_USER = 42L;
     private static final int MAX_ATTEMPTS = 3;
+    /** 僵尸判定阈值（分钟），与 {@code ApprovalProperties.resumeZombieMinutes} 默认值一致。 */
+    private static final int ZOMBIE_MINUTES = 5;
 
     /** policy 表达式依赖的辅助函数，取自 sql/init.sql（生产由 init.sql 建在 public） */
     private static final String CURRENT_TENANT_ID_FN = """
@@ -308,6 +310,77 @@ class ToolApprovalConcurrencyIT {
         assertEquals(1L, countBy(threadId, "status = 'APPROVED'"), "已批准状态必须保持");
     }
 
+    /**
+     * §7-22 真库伪造（缺口 G-3）：<b>决策时刻很旧、但续跑刚开始</b>的 {@code RUNNING} 单，
+     * 跑完僵尸回收后必须<b>仍是 {@code RUNNING}</b>。
+     *
+     * <p>这是单元层「SQL 文本不含 {@code decided_at}」那条契约断言替代不了的部分：文本不含列名
+     * 只证明没写错，不证明阈值真的按启动时刻生效。此处伪造一行
+     * {@code decided_at = now - 10 天} + {@code resume_started_at = now}，若判定基准被换成
+     * {@code decided_at}，这行会被立刻打成 {@code FAILED}，前端随即看到可续跑状态放行第二次续跑，
+     * <b>高危工具执行两次</b>。
+     */
+    @Test
+    void staleDecidedAtWithFreshResumeStartedAtIsNotReclaimed() {
+        String threadId = newThreadId();
+        insertGraphBatch(TENANT_A, threadId, 2);
+        // 伪造「决策后隔了很久才续跑」：decided_at 远超僵尸阈值，resume_started_at 就在刚刚
+        setColumn(threadId, "status = 'APPROVED', resume_state = 'RUNNING', "
+                + "decided_at = now() - interval '10 days', "
+                + "resume_started_at = now()");
+        // 回收 SQL 按租户全量扫描、不带 threadId，故用「回收前既存超时行数」做基线，
+        // 把返回行数逐行归因，不受其它用例残留影响
+        long staleBefore = staleRunningRows();
+
+        int reclaimed = withTenant(TENANT_A,
+                () -> reclaimZombieResume(OffsetDateTime.now().minusMinutes(ZOMBIE_MINUTES)));
+
+        assertEquals((int) staleBefore, reclaimed,
+                "🔴 回收行数超出回收前的超时行数，说明把 resume_started_at 新鲜的单也误杀了"
+                        + "（按 decided_at 判定僵尸 → 放行第二条续跑 → 高危工具执行两次）");
+        assertEquals(2L, countBy(threadId, "resume_state = 'RUNNING'"),
+                "🔴 resume_started_at 新鲜的 RUNNING 单必须保持 RUNNING，实际被误杀");
+    }
+
+    /**
+     * §7-21 真库伪造（缺口 G-3）：{@code resume_started_at} 早于阈值的 {@code RUNNING} 单
+     * 必须被打回 {@code FAILED}（否则 {@code resumeReady} 恒 false、该轮审批永久悬挂），
+     * 且 {@code resume_attempts} <b>不得</b>递增（本次不是真实续跑尝试，递增会提前吃光重试上限）。
+     *
+     * <p>同批放一张 {@code resume_started_at} 新鲜的对照单，证明回收打的是「超时的行」而不是
+     * 无条件扫全表。
+     */
+    @Test
+    void zombieRunningRowBeyondResumeStartedAtThresholdIsMarkedFailed() {
+        String zombieThread = newThreadId();
+        String freshThread = newThreadId();
+        insertGraphBatch(TENANT_A, zombieThread, 2);
+        insertGraphBatch(TENANT_A, freshThread, 1);
+        setColumn(zombieThread, "status = 'APPROVED', resume_state = 'RUNNING', "
+                + "resume_started_at = now() - interval '10 minutes'");
+        setColumn(freshThread, "status = 'APPROVED', resume_state = 'RUNNING', "
+                + "resume_started_at = now()");
+        long staleBefore = staleRunningRows();
+        assertTrue(staleBefore >= 2L,
+                "前置失效：伪造的 2 行超时 RUNNING 单没有被判定为超时，阈值口径与实现不一致");
+
+        int reclaimed = withTenant(TENANT_A,
+                () -> reclaimZombieResume(OffsetDateTime.now().minusMinutes(ZOMBIE_MINUTES)));
+
+        assertEquals((int) staleBefore, reclaimed,
+                "🔴 回收行数必须恰好等于全部超时 RUNNING 行数，实际=" + reclaimed
+                        + " 回收前超时行数=" + staleBefore);
+        assertEquals(2L, countBy(zombieThread, "resume_state = 'FAILED'"),
+                "🔴 超时 RUNNING 单必须被打回 FAILED，否则该轮审批永久悬挂");
+        assertEquals(1L, countBy(freshThread, "resume_state = 'RUNNING'"),
+                "🔴 未超时的 RUNNING 单不得被连带回收");
+        assertEquals(0L, countBy(zombieThread, "COALESCE(resume_attempts, 0) <> 0"),
+                "🔴 回收不得递增 resume_attempts，否则重试上限被清理任务吃光");
+        // 回收后必须能重新抢占：这是「该轮审批恢复可续跑」的实际含义
+        assertEquals(2, withTenant(TENANT_A, () -> claim(TENANT_A, zombieThread, MAX_ATTEMPTS)),
+                "🔴 回收后该轮应重新可抢占，否则 FAILED 只是个死状态");
+    }
+
     // ---------- 断言辅助 ----------
 
     /** WITH CHECK 侧红线：以租户 B 身份写 {@code tenant_id=A} 的行必须被拒。 */
@@ -340,6 +413,20 @@ class ToolApprovalConcurrencyIT {
             return session.getMapper(ToolApprovalRequestMapper.class)
                     .claimResume(tenantId, threadId, OffsetDateTime.now(ZoneOffset.UTC), maxAttempts,
                             resumeEpoch);
+        }
+    }
+
+    /**
+     * 僵尸回收：走真 Mapper（§7-21/§7-22 的判定 SQL 本体）。
+     *
+     * <p>{@code CheckpointReclaimJob} 只负责「阈值 = now - resumeZombieMinutes」与租户上下文双设
+     * （已由 {@code CheckpointReclaimJobTest} 覆盖），真正决定误杀与否的是这条 UPDATE 的 WHERE，
+     * 只能在真库上伪造时间戳来验。
+     */
+    private static int reclaimZombieResume(OffsetDateTime threshold) {
+        try (SqlSession session = sessionFactory.openSession(true)) {
+            return session.getMapper(ToolApprovalRequestMapper.class)
+                    .reclaimZombieResume(TENANT_A, threshold);
         }
     }
 
@@ -452,8 +539,7 @@ class ToolApprovalConcurrencyIT {
         }
     }
 
-    private static long countBy(String threadId, String extraWhere) {
-        try {
+    private static long countBy(String threadId, String extraWhere) {        try {
             return countWhere("thread_id = '" + threadId + "' AND " + extraWhere);
         } catch (SQLException e) {
             throw new IllegalStateException(e);
@@ -462,6 +548,21 @@ class ToolApprovalConcurrencyIT {
 
     private static long countWhere(String where) throws SQLException {
         return count("SELECT COUNT(*) FROM " + SCHEMA + ".tool_approval_request WHERE " + where);
+    }
+
+    /**
+     * 全表（本 schema、租户 A）内「{@code resume_started_at} 早于阈值」的 GRAPH {@code RUNNING} 行数。
+     *
+     * <p>僵尸回收按租户全量扫描、不限 threadId，故必须用它把「本次回收的行数」逐行归因到本用例。
+     */
+    private static long staleRunningRows() {
+        try {
+            return countWhere("tenant_id = " + TENANT_A
+                    + " AND approval_mode = 'GRAPH' AND resume_state = 'RUNNING'"
+                    + " AND resume_started_at < now() - make_interval(mins => " + ZOMBIE_MINUTES + ")");
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static long count(String sql) throws SQLException {

@@ -1,11 +1,13 @@
 package com.company.rag.workflow.engine;
 
 import com.alibaba.cloud.ai.graph.CompiledGraph;
+import com.alibaba.cloud.ai.graph.CompileConfig;
 import com.alibaba.cloud.ai.graph.GraphLifecycleListener;
 import com.alibaba.cloud.ai.graph.KeyStrategy;
 import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.StateGraph;
 import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
 import com.alibaba.cloud.ai.graph.agent.hook.Hook;
@@ -14,6 +16,7 @@ import com.alibaba.cloud.ai.graph.agent.hook.skills.SkillsAgentHook;
 import com.alibaba.cloud.ai.graph.checkpoint.Checkpoint;
 import com.alibaba.cloud.ai.graph.checkpoint.savers.MemorySaver;
 import com.alibaba.cloud.ai.graph.checkpoint.BaseCheckpointSaver;
+import com.alibaba.cloud.ai.graph.checkpoint.config.SaverConfig;
 import com.alibaba.cloud.ai.graph.skills.registry.filesystem.FileSystemSkillRegistry;
 import com.alibaba.cloud.ai.graph.state.strategy.AppendStrategy;
 import com.alibaba.cloud.ai.graph.streaming.OutputType;
@@ -244,6 +247,83 @@ class AgentFrameworkHooksProbeTest {
         assertTrue(toolCallCount > 0, "P3′②：InterruptionMetadata 必须携带至少一个 ToolFeedback");
         assertTrue(hitlOutcome.contains("IllegalArgumentException"),
                 "P3′③：.resume() 在 HITL 必须抛 IllegalArgumentException，实际=" + hitlOutcome);
+    }
+
+    /**
+     * P3″（缺口 G-1）：workflow <b>普通门</b>节点用 {@code .resume()} 续跑<b>不得抛</b>。
+     *
+     * <p>P3′③ 只证明了前半条——HITL 场景 {@code .resume()} 写入的 {@code "placeholder"} 字符串
+     * 过不了 {@code instanceof InterruptionMetadata} 校验，必抛 {@code IllegalArgumentException}。
+     * 该禁令<b>只适用于 HITL</b>：{@code WorkflowInstanceService.resume} 走的正是
+     * 「{@code RunnableConfig.resume()} + {@code addStateUpdate} + {@code invokeAndGetOutput}」，
+     * 若把禁令过度泛化成「全项目禁用 {@code .resume()}」，workflow 侧续跑会被误改坏。
+     * 本探针把另一半钉死：普通门（{@code interruptBefore} 命中的普通节点，无 HITL hook）
+     * 用同一个 {@code .resume()} 必须正常跑完。
+     */
+    @Test
+    void p3doublePrime_workflowPlainGateResumeFlagDoesNotThrow() throws Exception {
+        MemorySaver saver = new MemorySaver();
+        AtomicInteger gateHits = new AtomicInteger();
+        StateGraph stateGraph = new StateGraph(() -> new LinkedHashMap<String, KeyStrategy>(
+                Map.of("input", KeyStrategy.REPLACE, "gatePassed", KeyStrategy.REPLACE)));
+        stateGraph.addNode("prepare", probeNode("prepare",
+                state -> Map.of("input", "raw")).asAsync());
+        stateGraph.addNode("gate", probeNode("gate", state -> {
+            gateHits.incrementAndGet();
+            return Map.of("gatePassed", Boolean.TRUE);
+        }).asAsync());
+        stateGraph.addEdge(StateGraph.START, "prepare");
+        stateGraph.addEdge("prepare", "gate");
+        stateGraph.addEdge("gate", StateGraph.END);
+
+        CompiledGraph graph = stateGraph.compile(CompileConfig.builder()
+                .interruptBefore("gate")
+                .saverConfig(SaverConfig.builder().register(saver).build())
+                .build());
+
+        RunnableConfig rc = RunnableConfig.builder().threadId("p3d-plain-gate").build();
+        List<NodeOutput> first = graph.stream(Map.of("input", "raw"), rc)
+                .collectList().block(Duration.ofSeconds(20));
+        assertNotNull(first, "P3″前置：普通门链路必须能跑到挂起");
+        assertEquals(0, gateHits.get(), "P3″前置：interruptBefore 命中的门节点首轮不得执行");
+        assertTrue(saver.get(rc).isPresent(), "P3″前置：挂起后必须已落 checkpoint");
+
+        // 与 WorkflowInstanceService.resume 完全同构：.resume() + addStateUpdate，state 由 checkpoint 重建
+        RunnableConfig resumeFlag = RunnableConfig.builder(rc).resume()
+                .addStateUpdate(Map.of("approved", Boolean.TRUE))
+                .build();
+        NodeOutput resumed;
+        try {
+            resumed = graph.invokeAndGetOutput(rebuildState(graph, saver.get(rc).orElseThrow()), resumeFlag)
+                    .orElse(null);
+        } catch (RuntimeException e) {
+            throw new AssertionError("P3″：workflow 普通门用 .resume() 续跑不得抛，实际=" + rootCause(e), e);
+        }
+
+        System.out.println("[P3''] gateHits=" + gateHits.get()
+                + " resumedOutputType=" + (resumed == null ? "null" : resumed.getClass().getName()));
+        assertEquals(1, gateHits.get(),
+                "P3″：续跑必须真正跨过门执行节点一次，否则「不抛」只是空转");
+        assertFalse(resumed instanceof InterruptionMetadata,
+                "P3″：续跑不得再次挂起在同一个门上，实际=" + resumed);
+        assertEquals(Boolean.TRUE, saver.get(rc).orElseThrow().getState().get("gatePassed"),
+                "P3″：门节点的写入必须落回 checkpoint，否则续跑结果没生效");
+    }
+
+    /** 普通图节点夹具：复用项目 {@link NodeAction}（与生产编译路径 {@code a.asAsync()} 同构）。 */
+    private static NodeAction probeNode(String nodeId,
+                                        java.util.function.Function<OverAllState, Map<String, Object>> body) {
+        return new NodeAction() {
+            @Override
+            public String nodeId() {
+                return nodeId;
+            }
+
+            @Override
+            public Map<String, Object> apply(OverAllState state) {
+                return body.apply(state);
+            }
+        };
     }
 
     @Test

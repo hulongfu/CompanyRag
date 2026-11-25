@@ -41,9 +41,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -269,6 +271,88 @@ class ChatControllerResumeHttpTest {
         verify(ragSessionService).saveConversation(persistedTenantId.capture(), eq("sess-1"),
                 eq(42L), eq("原始问题"), eq("答案"), isNull(), isNull(), isNull(), isNull());
         assertThat(persistedTenantId.getValue()).isEqualTo(1001L);
+    }
+
+    /**
+     * §7-33③（缺口 G-4）：SSE <b>流内</b>抛不可预期异常时，{@code onErrorResume} 必须吞掉，
+     * 异常<b>不得穿透</b>到 {@link GlobalExceptionHandler}。
+     *
+     * <p>判别性：异常若穿透，异步派发会把它交给 {@code GlobalExceptionHandler.handleRuntimeException}
+     * → HTTP 500 + body {@code code=500}。这里断三件事，缺一都抓不到退化：
+     * ① 异步派发后状态仍是 200（不是 500）；② {@code MvcResult.getResolvedException()} 为空
+     * （异常没有以「已解析异常」形式落到 MVC 异常解析链）；③ 响应体不是统一响应体
+     * （不含 {@code "code":500}，也不泄漏异常原文）。
+     */
+    @Test
+    void resume_streamError_isSwallowedByOnErrorResume_andNeverReachesGlobalExceptionHandler() throws Exception {
+        when(approvalResumeService.resume(any())).thenReturn(new ResumeStream(
+                Flux.error(new IllegalStateException("checkpoint 读取失败-模拟流内异常")),
+                "原始问题", TenantContextSnapshot.of(1001L, "tenant_acme"), 42L, "sess-1"));
+
+        MvcResult started = mockMvc.perform(post(RESUME_URI)
+                        .header("X-Tenant-Id", 1001L)
+                        .accept(MediaType.TEXT_EVENT_STREAM)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body()))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+
+        MvcResult dispatched = mockMvc.perform(asyncDispatch(started))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        assertThat(dispatched.getResolvedException()).isNull();
+        String body = dispatched.getResponse().getContentAsString();
+        assertThat(body).doesNotContain("\"code\":500");
+        assertThat(body).doesNotContain("checkpoint 读取失败-模拟流内异常");
+    }
+
+    /**
+     * §7-33④（缺口 G-4）：端点<b>返回后</b>请求线程的 {@code TenantContext} 必须已清理。
+     *
+     * <p>Service 内部 {@code snapshot.apply()} 会在请求线程留下租户上下文，只有 Controller 的
+     * {@code finally}（同步、请求线程上执行）能清掉它。若被误改成流的 {@code doFinally}，
+     * 终止信号落在池线程 → 请求线程残留租户上下文 → Tomcat 线程复用时下一次请求读到上一个租户。
+     *
+     * <p>判别性设计：① 桩里显式 {@code apply()} 快照，复刻 Service 的真实副作用（不写这一步
+     * 则「没清理」也观测不到）；② 请求返回后立刻断言 ThreadLocal 为空；③ 再发一次请求，
+     * 在桩入口捕获线程进入时的上下文，证明「复用同一线程的下一次请求」上下文确实为空。
+     */
+    @Test
+    void resume_returns_clearsRequestThreadTenantContext_soNextReuseSeesEmptyContext() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Long> seenTenantIdOnNextCall =
+                new java.util.concurrent.atomic.AtomicReference<>(-1L);
+        java.util.concurrent.atomic.AtomicReference<String> seenSchemaOnNextCall =
+                new java.util.concurrent.atomic.AtomicReference<>("unset");
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        when(approvalResumeService.resume(any())).thenAnswer(invocation -> {
+            if (calls.incrementAndGet() > 1) {
+                seenTenantIdOnNextCall.set(TenantContext.getTenantId());
+                seenSchemaOnNextCall.set(TenantContext.getSchema());
+            }
+            // 复刻 Service 的 snapshot.apply()：在请求线程留下租户上下文
+            TenantContextSnapshot.of(1001L, "tenant_acme").apply();
+            return new ResumeStream(Flux.empty(), "原始问题",
+                    TenantContextSnapshot.of(1001L, "tenant_acme"), 42L, "sess-1");
+        });
+
+        mockMvc.perform(post(RESUME_URI)
+                        .header("X-Tenant-Id", 1001L)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body()))
+                .andExpect(status().isOk());
+
+        assertThat(TenantContext.getTenantId()).isNull();
+        assertThat(TenantContext.getSchema()).isNull();
+
+        mockMvc.perform(post(RESUME_URI)
+                        .header("X-Tenant-Id", 1001L)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body()))
+                .andExpect(status().isOk());
+
+        assertThat(seenTenantIdOnNextCall.get()).isNull();
+        assertThat(seenSchemaOnNextCall.get()).isNull();
     }
 
     private static String body() {

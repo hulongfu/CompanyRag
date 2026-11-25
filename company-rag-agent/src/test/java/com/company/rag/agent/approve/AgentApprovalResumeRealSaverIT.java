@@ -3,6 +3,8 @@ package com.company.rag.agent.approve;
 import com.alibaba.cloud.ai.graph.GraphLifecycleListener;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
+import com.alibaba.cloud.ai.graph.action.InterruptionMetadata.ToolFeedback.FeedbackResult;
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
 import com.alibaba.cloud.ai.graph.agent.hook.hip.HumanInTheLoopHook;
 import com.alibaba.cloud.ai.graph.checkpoint.Checkpoint;
@@ -11,6 +13,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.MybatisPlusInterceptor;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
 import com.company.rag.agent.checkpoint.AgentGraphStateSerializer;
+import com.company.rag.agent.checkpoint.ResumeInputs;
 import com.company.rag.agent.checkpoint.AgentTenantPostgresSaver;
 import com.company.rag.agent.config.ApprovalProperties;
 import com.company.rag.agent.executor.StreamingAgentExecutor;
@@ -380,6 +383,123 @@ class AgentApprovalResumeRealSaverIT {
         assertNotNull(executionIdAfter, "§7-30：续跑后执行 ID 为空，观测/指标会被静默跳过");
         assertEquals(executionIdBefore, executionIdAfter,
                 "🔴 §7-30：续跑必须复用首次的 execution id，出现新值说明 state 被重新创建");
+    }
+
+    // ---------------- §7-11 后半条（缺口 G-2）：绕过 /decide 400 强行续跑 ----------------
+
+    /**
+     * §7-11 后半条：<b>绕过</b> {@code /decide} 的整批 400、只决策整批中的一张时强行续跑，
+     * 框架 {@code validateFeedback} 必须返回 false <b>重新挂起</b>，且<b>不重复落 PENDING 单</b>。
+     *
+     * <p>整批约束有两条防线：{@code ToolApprovalController} 的 400 是第一道（已由
+     * {@code ToolApprovalControllerTest} 两支覆盖）；第二道在框架内部——有人直连 Service/DB
+     * 造出「部分决策」时，graph 不能带着半批反馈往下跑。第二道此前无载体，本用例补齐。
+     *
+     * <p>为什么绕开 {@code resumeService.resume}：它自身的 {@code requireResumeReady} 会先以
+     * 「存在未决策单」拒掉请求（那是 Service 层的第三道防线），根本触达不到框架的
+     * {@code validateFeedback}。故此处按 {@code buildConfig} 的同构方式手工拼一份<b>只含一张反馈</b>
+     * 的 config，直接驱动 executor，复刻「反馈残缺」这一唯一能触达第二道防线的形态。
+     */
+    @Test
+    void forcedResumeWithPartialFeedbackReSuspendsWithoutDuplicatingPendingRows() throws Exception {
+        String threadId = newThreadId();
+        // 一轮内两个 tool_call → 整批两张 PENDING 单，这正是 /decide 整批校验要保护的对象。
+        // 清掉 @BeforeEach 预置的单工具脚本，改塞一条含两个 tool_call 的响应（同类内可访问嵌套类私有字段）。
+        model.script.clear();
+        model.enqueue(new ChatResponse(List.of(new Generation(AssistantMessage.builder()
+                .content("")
+                .toolCalls(List.of(
+                        new AssistantMessage.ToolCall(newCallId(), "function", TOOL_NAME, "{\"text\":\"prod\"}"),
+                        new AssistantMessage.ToolCall(newCallId(), "function", TOOL_NAME,
+                                "{\"text\":\"staging\"}")))
+                .build()))));
+        assertLast(firstRun(threadId), AgentStreamEventType.SUSPENDED);
+
+        List<ToolApprovalRequest> batch = rowsOf(threadId);
+        assertEquals(2, batch.size(), "§7-11：一轮内两个 tool_call 必须恰好落两张 PENDING 单");
+        assertEquals(0L, toolHits.get(), "§7-11：挂起期间工具绝不能执行");
+        int roundEpoch = ToolApprovalService.latestResumeEpoch(batch);
+
+        // 绕过 /decide 的整批校验：直接走 Service 只决策其中一张，人为造出「部分决策」
+        ToolApprovalRequest decidedOnly = batch.get(0);
+        int updated = withTenantA(() -> approvalService.decideGraphBatch(TENANT_A, threadId,
+                List.of(new ToolApprovalService.GraphDecision(decidedOnly.getId(), true, null))));
+        assertEquals(1, updated, "§7-11：前置——单张决策必须命中一行");
+
+        // 只带这一张反馈续跑：另一张 tool_call 无反馈，validateFeedback 应判 false
+        InterruptionMetadata halfFeedback = InterruptionMetadata.builder()
+                .addToolFeedback(InterruptionMetadata.ToolFeedback.builder()
+                        .id(decidedOnly.getToolCallId())
+                        .name(decidedOnly.getToolName())
+                        .arguments(decidedOnly.getArgsJson())
+                        .result(FeedbackResult.APPROVED)
+                        .build())
+                .build();
+        TenantContextSnapshot snapshot = TenantContextSnapshot.of(TENANT_A, SCHEMA_A);
+        RunnableConfig config = RunnableConfig.builder()
+                .threadId(threadId)
+                .addHumanFeedback(halfFeedback)
+                .addMetadata(AgentApprovalResumeService.RESUME_FEEDBACK_METADATA_KEY, halfFeedback)
+                .addMetadata(TenantContextSnapshot.METADATA_KEY, snapshot)
+                .build();
+
+        setRequestContext();
+        List<AgentStreamEvent> forced = executor.executeStream(List.of(), SESSION_ID, threadId, config,
+                        new ResumeInputs(Map.of()), new AtomicBoolean(false),
+                        TenantStreamContext.forResume(snapshot), pool, 60, 5)
+                .collectList().block(Duration.ofSeconds(60));
+        assertNotNull(forced, "§7-11：强行续跑流必须正常终止");
+
+        // ① 重新挂起：绝不带着半批反馈跑到 DONE（跑过去就等于未审批工具被放行）
+        assertLast(forced, AgentStreamEventType.SUSPENDED);
+        assertFalse(containsType(forced, AgentStreamEventType.DONE),
+                "🔴 §7-11：反馈残缺时不得产出 DONE，否则第二道防线失效、未审批工具已执行");
+        assertEquals(0L, toolHits.get(), "🔴 §7-11：反馈残缺期间工具绝不能执行");
+
+        // ② 不重复落单：行数、轮次、主键集合三者全部不变
+        //    （重新挂起会以 MAX(epoch)+1 再落一次，靠 (tenant_id, tool_call_id) 唯一索引
+        //     ON CONFLICT DO NOTHING 兜住；若唯一索引或回查写错，这里会多出孤儿单或换轮次）
+        List<ToolApprovalRequest> after = rowsOf(threadId);
+        assertEquals(batch.size(), after.size(),
+                "🔴 §7-11：强行续跑后不得新增审批单，实际=" + after.size() + " 条");
+        assertEquals(roundEpoch, ToolApprovalService.latestResumeEpoch(after),
+                "🔴 §7-11：重新挂起不得开出新一轮 epoch，否则前端整批判定会错位");
+        assertEquals(ids(batch), ids(after),
+                "§7-11：重新挂起命中的必须是同一批已有单，不得换主键");
+
+        // ③ 已决策那张保持 APPROVED（不被重新挂起改写回 PENDING），未决策那张仍 PENDING：
+        //    前端整批判定据此继续要求补齐第二张，而不是把残缺轮次误报成可续跑
+        assertEquals(ToolApprovalStatus.APPROVED, statusOf(after, decidedOnly.getId()),
+                "🔴 §7-11：已批准的单不得被重新挂起改写回 PENDING，否则审批结果丢失");
+        assertEquals(ToolApprovalStatus.PENDING, statusOf(after, batch.get(1).getId()),
+                "§7-11：未决策的单必须保持 PENDING，整批判定才能继续拦住这一轮");
+    }
+
+    /**
+     * 该 threadId 下的全部 GRAPH 审批单（按 id 升序）。
+     *
+     * <p>必须关闭会话：{@link #mapperSession()} 每次开新会话，不关会累积占用连接，
+     * 把 {@code appDs} 的 16 条连接耗尽后其它用例会在取连接处超时 30s。
+     */
+    private List<ToolApprovalRequest> rowsOf(String threadId) {
+        return withTenantA(() -> {
+            try (SqlSession session = mapperSession()) {
+                return session.getMapper(ToolApprovalRequestMapper.class)
+                        .selectByThreadId(TENANT_A, threadId);
+            }
+        });
+    }
+
+    private static List<Long> ids(List<ToolApprovalRequest> rows) {
+        return rows.stream().map(ToolApprovalRequest::getId).toList();
+    }
+
+    private static String statusOf(List<ToolApprovalRequest> rows, Long id) {
+        return rows.stream()
+                .filter(row -> row.getId().equals(id))
+                .map(ToolApprovalRequest::getStatus)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("审批单消失，id=" + id));
     }
 
     // ---------------- 链路驱动 ----------------
