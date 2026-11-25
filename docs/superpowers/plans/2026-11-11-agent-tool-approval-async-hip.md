@@ -3289,3 +3289,134 @@ id 是**能拿到的**，即退化分支在生产路径上**预期不触发**。
 - `check-alert-metrics.sh` 对真实 `/actuator/prometheus` 端点的比对仍未跑过一次
   （应用未起，脚本按设计 exit=2）。
 - T11 推送 origin（github 不可达，经用户指示本轮仍不 push）。
+
+---
+
+## §31 计划文档 v31：§7-13 生产装配判定 + P-4 标签纪律改为机器拦截
+
+> **节号说明**：沿用本文档既有映射（§28=v30 首段、§29/§30 为 v30 续段），本轮版本号 **v31**、
+> 节号顺延为 **§31**，与任务书「从 §31 / v31 起」一致，无跳号。
+
+### 1. 本轮范围
+
+| 项 | 处置 | 是否改生产代码 |
+|----|------|----------------|
+| §7-13 生产装配（`AgentFactory` 未配 `groupedTools`） | 判定为「口径限定 + 安全不变式测试」 | 仅新增注释，装配行为零改动 |
+| P-4 `*IT` 标签静态自检 | 落地为脚本并接入本地门禁 | 否 |
+| P-5 rerank 坏测试 | **未动**，跨域须先征询用户 | 否 |
+
+### 2. §7-13 判定：不补 `groupedTools`，且这是当前唯一正确形态
+
+`SkillsHookRuntimeTest` 的 `groupedTools` 是测试内自行注入的，因此 §7-13 一直被登记为「部分」：
+它能证明「框架在该配置下会把工具递给模型」，**不能**证明生产装配具备该行为。本轮把这条缺口
+从「缺证据」推进到「有结论」，结论分三层，**实测与推断严格分开**。
+
+#### 2.1 框架侧实测（`javap` + 字节码，jar：`spring-ai-alibaba-agent-framework-1.1.2.2`）
+
+| 事实 | 取证方式 |
+|------|----------|
+| `SkillsAgentHook$Builder` 只有 4 个方法：`skillRegistry` / `autoReload` / `groupedTools(Map<String, List<ToolCallback>>)` / `build` | `javap` |
+| `groupedTools == null` 时被转成 `Collections.emptyMap()` | 字节码 |
+| `SkillsAgentHook.getModelInterceptors()` 仅在 `!groupedTools.isEmpty()` 时才透传 `SkillsInterceptor` | 字节码 |
+| `SkillsInterceptor.getGroupedTools()` 是 public，可在装配层直接断言 | `javap` |
+| 目标日志 `SkillsInterceptor: added {} tool(s) for skill '{}' to dynamicToolCallbacks` 需同时满足：`skillRegistry.listAll()` 非空、历史消息中出现过 `read_skill`、`groupedTools.get(skillName)` 非空 | 字节码 |
+| `AgentToolNode.resolve(name, config)` 顺序：自身 `toolCallbacks` → `RunnableConfig.context().get("_DYNAMIC_TOOL_CALLBACKS_")` → `toolCallbackResolver`；执行统一走 `InterceptorChain.chainToolInterceptors(...)` | 字节码 |
+| `HumanInTheLoopHook` 内部对 `_DYNAMIC_TOOL_CALLBACKS_` 出现 **0 次** | 字节码常量池 |
+| `AgentLlmNode.filterToolCallbacks` 先按名单过滤，之后 `buildChatClientRequestSpec` 才 `addAll(getDynamicToolCallbacks())` 并写入 context，故动态工具不会被名字过滤掉 | 字节码 |
+
+#### 2.2 由实测推出的安全结论（推断，但前提全部实测）
+
+动态注入的工具**会真的被执行**（`AgentToolNode` 会回落到 `_DYNAMIC_TOOL_CALLBACKS_` 取回调），
+而本仓库的审批门与审计都在
+`company-rag-rag/src/main/java/com/company/rag/rag/config/AggregatedToolCallbackProvider.java`
+包装的 `doCall` **内部**（审批门注释 `:248`、`hasHitlApproval` `:258`、fail-closed 拦截 `:262`、
+deny `:273`、审计投递 `:299`）。因此：
+
+- 若用**裸 `ToolCallback`** 注入 `groupedTools`，该工具**完全绕开审批门与审计**；
+- `HumanInTheLoopHook` 按工具名配置挂起，而它看不到 `_DYNAMIC_TOOL_CALLBACKS_`，
+  动态工具名一旦与 `approvalToolNames()` 不一致，即形成一条**绕过审批的执行通道**；
+- 唯一安全形态是复用**同一 provider 产出的包装回调**，不能新造裸实现。
+
+#### 2.3 为什么现在不配（数据侧缺口）
+
+`agent_skills/*/SKILL.md` 的 frontmatter 只有 `name` / `description` / `read_when` / `version`，
+**没有任何 `tools` 键**；正文提到的工具名是散文，且含生产中根本不存在的 `fetch_url`。
+即「技能 → 工具」在本仓库**没有机器可读来源**，硬配只能凭猜测写死，属于把不确定知识固化进装配。
+
+**结论**：不改生产装配代码。`AgentFactory:139` 保持只配 `skillRegistry`，并就地写明「刻意不配
+`groupedTools`（勿随手补上）」及上述旁路机理。**§7-13 继续不得表述为全部通过** —— 它现在的
+准确口径是「生产装配刻意不启用动态工具注入，该形态由测试守卫」，而不是「skillsHook 动态工具
+在生产已生效」。
+
+#### 2.4 新增守卫（把结论变成机器可拦）
+
+新增 `company-rag-agent/src/test/java/com/company/rag/agent/config/AgentFactorySkillsHookAssemblyTest.java`：
+反射读取 `AgentFactory` 真实构造出的 `skillsHook`，经 `getModelInterceptors()` 拿到
+`SkillsInterceptor`，断言 `getGroupedTools()` 为空；并设两条**前置断言**防止退化成空断言
+（`getSkillCount() > 0`、拦截器列表里必须真有 `SkillsInterceptor`）。
+
+判别力已按仓库纪律出示（临时改生产装配注入一个 `fetch_url` 回调）：
+
+```
+红灯：Tests run: 1, Failures: 1, Errors: 0  ← 生产装配加上 groupedTools 后本测试确实变红
+恢复：tests="1" errors="0" skipped="0" failures="0"，EXIT=0
+```
+
+生产代码最终仅新增 9 行注释、0 删除（`git diff --stat` = `9 insertions(+)`），装配行为与改动前
+逐字一致；断言未放宽、未删测试、未加 `@Disabled`。
+
+### 3. P-4：`*IT` 标签纪律从「pom 注释靠人遵守」改为机器拦截
+
+背景：根 `pom.xml` 的 surefire 配置要求所有 `*IT` 必须打 `@Tag("integration-test")` 或用
+`@IntegrationTest` 组合注解，否则默认 `mvn test` 会直接执行它 —— 起 Testcontainers / 连真库，
+**破坏面是全仓库默认构建**。该约束此前只写在注释里。
+
+新增 `scripts/check-it-tags.sh`：扫描全部 `*IT.java`，要求类级存在上述标签之一；支持白名单豁免，
+但白名单文件仍强制要求带 `@EnabledIfSystemProperty` 跳过守卫；`IT_SCAN_ROOT` 可重定向扫描根以便自测。
+退出码 `0` 全合规 / `1` 有违例 / `2` 扫描根缺失或一个 `*IT.java` 都没找到（扫描失效与「合规」严格区分）。
+
+**唯一白名单**：`company-rag-tenant/.../AuditLogTenantIsolationIT.java` 刻意不打 tag，
+依据 `deploy-log.md:1550-1570` 记录的「先加后撤」决策，其安全性由
+`@EnabledIfSystemProperty(named="it.pg", matches="true")` 提供。不豁免则首跑即红。
+
+三条退出码路径全部实测：
+
+| 场景 | 期望 | 实测 |
+|------|------|------|
+| 真实仓库 | `EXIT=0`，校验 10 个 `*IT.java`，白名单 1 个 | `已校验 10 个 *IT.java` / `EXIT=0` |
+| 违例样本（无标签 + 仅方法级 `@Tag`） | `EXIT=1`，2 个违例 | `失败：2 个文件…` / `EXIT=1` |
+| 扫描根为空目录 | `EXIT=2` | `未找到任何 *IT.java，扫描规则可能失效` / `EXIT=2` |
+
+开发期踩到并修掉的两个脚本自身缺陷（记录以免复发）：
+1. awk 里 `@Tag[[:space:]]*\(` 的 `\(` 经 `-v` 传入会丢转义，GNU awk 直接
+   `fatal: invalid regexp: Unmatched ( or \(` —— 改用字符类 `[(]`；
+2. `END { exit found }` 的状态语义一度写反，导致红灯变绿。方法级 `@Tag` 样本正是靠这条被抓出来的：
+   初版误判为合规，修正类声明分界与退出码后才正确报违例。
+
+接入点：`scripts/verify.sh:68` 新增 `step "集成测试标签纪律（P-4）" bash scripts/check-it-tags.sh`，
+紧跟既有的模块依赖方向检查；根 `pom.xml` 注释同步指向该脚本，声明「不再只靠人工遵守」。
+`bash -n scripts/verify.sh` 通过；`pom.xml` 经 XML 解析校验通过；`mvn -N validate` `EXIT=0`。
+
+### 4. 变更清单（本轮）
+
+| 文件 | 变更 |
+|------|------|
+| `company-rag-agent/.../config/AgentFactory.java` | 仅新增「刻意不配 groupedTools」注释，装配行为不变 |
+| `company-rag-agent/.../config/AgentFactorySkillsHookAssemblyTest.java` | 新增 1 例装配安全不变式测试（含判别力验证） |
+| `scripts/check-it-tags.sh` | 新增 P-4 静态自检脚本 |
+| `scripts/verify.sh` | 接入 P-4 检查（`:68`） |
+| `pom.xml` | surefire 注释指向该脚本 |
+| 本文件 | 新增 §31（v31） |
+
+### 5. 剩余缺口（v31 收尾）
+
+- ~~§7-13 生产装配~~ → **本轮给出判定并落守卫**，口径为「刻意不启用动态工具注入」，
+  仍**不得**表述为「§7 全部通过」。
+- ~~P-4~~ → **本轮关闭**（脚本 + 门禁接入 + 三态退出码实测）。
+- **P-5 rerank 坏测试**：属 rerank 域，跨审批域，**未动，待用户裁决**。
+- **P-2 多实例聚合口径**仍是推断；**P-3 灰度前门禁无机器保障**（本轮只加了标签检查，
+  未引入 CI）。两者仍超出本仓库可自闭合范围。
+- **L-6 审批中心页三项真机走查**、§7-2/6/28/29/30/32 真机端到端、§7-14/18 浏览器走查仍未闭合。
+- **L-7 退化分支仍只有 warn 无指标**；**L-3 单条入口仍无事务约束**（§30 建议未采纳为本轮范围）。
+- `check-alert-metrics.sh` 对真实 `/actuator/prometheus` 的比对仍未跑过一次（应用未起，脚本按设计 exit=2）。
+- T11 推送 origin（github 不可达，经用户指示本轮仍不 push）。
