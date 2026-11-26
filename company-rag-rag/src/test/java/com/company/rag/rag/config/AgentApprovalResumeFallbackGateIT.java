@@ -405,7 +405,8 @@ class AgentApprovalResumeFallbackGateIT {
         AgentApprovalToolRegistry approvalToolRegistry =
                 new AgentApprovalToolRegistry(toolRegistry, approvalService, props);
         provider = new AggregatedToolCallbackProvider(toolRegistry, mock(McpClientRegistry.class),
-                approvalService, approvalToolRegistry, List.of(), mock(AuditLogService.class));
+                approvalService, approvalToolRegistry, List.of(), mock(AuditLogService.class),
+                new ToolApprovalMetrics(new SimpleMeterRegistry()));
         // 挂起集合必须真含本工具，否则走的是「同步等待兜底」分支而非 HITL 放行分支
         assertTrue(approvalToolRegistry.approvalToolNames().contains(TOOL_NAME),
                 "前置：本工具必须落在 HITL 挂起集合内，否则被测分支就不是兜底门放行路径");

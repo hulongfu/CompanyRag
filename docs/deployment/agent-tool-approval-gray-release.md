@@ -106,15 +106,16 @@ docker run -i --entrypoint promtool prom/prometheus:v2.53.1 \
   check rules /dev/stdin < prometheus-rules.yml
 ```
 
-**已实跑（v28 轮次，exit=0）**：
+**已实跑（v28 轮次，exit=0；L-7 加规则后本轮复跑，同为 exit=0）**：
 
 ```
 Checking /proc/self/fd/0
-  SUCCESS: 11 rules found
+  SUCCESS: 12 rules found
 ```
 
-11 条 = 可用性 2 + 性能 2 + 容量 2 + **审批域 5**（`prometheus-rules.yml:91~161`），
-即审批域 5 条告警的 PromQL 语法、`for` 时长格式、annotation 模板函数全部通过校验。
+12 条 = 可用性 2 + 性能 2 + 容量 2 + **审批域 6**（`prometheus-rules.yml`，v28 时为 11 条/审批域 5，
+本轮为 L-7 退化分支新增 `CompanyRagApprovalToolCallIdMissing` 后复跑），
+即审批域 6 条告警的 PromQL 语法、`for` 时长格式、annotation 模板函数全部通过校验。
 
 **判别力已验证**（对规则文件做临时变异、经管道送容器，仓库文件零改动）：
 
@@ -127,7 +128,8 @@ Checking /proc/self/fd/0
 | 删掉某条 alert 的 `expr` 字段 | `FAILED: field 'expr' must be set in rule`，exit=1 |
 
 > 🔴 **promtool 的能力边界（必须在放开前用另一条命令兜住）**：把指标名改成根本不存在的
-> `agent_approval_pending_TYPO`，promtool **仍然返回 `SUCCESS: 11 rules found`、exit=0**。
+> `agent_approval_pending_TYPO`，promtool **仍然返回 `SUCCESS: 11 rules found`、exit=0**
+> （11 为 v28 变异当时的规则条数，本轮新增 L-7 告警后为 12，不影响该结论）。
 > 它不连接任何数据源，无法发现「规则引用的指标从未被应用暴露」——而这恰恰是审批告警
 > 唯一会**静默永久失效**的形态。该盲区由 `scripts/check-alert-metrics.sh` 对着真实
 > `/actuator/prometheus` 端点兜住（v28 起该脚本的抽取正则已扩到 `agent_approval_*`，
@@ -139,9 +141,12 @@ Checking /proc/self/fd/0
 > ```
 >
 > 本轮**未执行**该命令：应用未运行（`curl` 实测 `HTTP=000`，脚本按设计返回 exit=2）。
-> 静态对账已做过一轮并通过：规则里 7 个 `agent_approval_*` 引用名，与
+> 静态对账已做过一轮并通过：规则里 8 个 `agent_approval_*` 引用名（v28 时为 7 个，本轮新增
+> `agent_approval_toolcall_id_missing_total`），与
 > `ToolApprovalMetrics` 的 Micrometer 注册名（点分名转下划线 + Timer/DistributionSummary
-> 的 `_seconds_sum/_count`、`_sum/_count` 后缀）逐一对上，无缺失。
+> 的 `_seconds_sum/_count`、`_sum/_count` 后缀；新 counter 为
+> `agent.approval.toolcall.id.missing` → `agent_approval_toolcall_id_missing_total`）逐一对上，
+> 无缺失。新 counter 在 `ToolApprovalMetrics` 构造期预注册且该 bean 无开关条件，端点必然暴露。
 
 ---
 
@@ -183,7 +188,7 @@ Checking /proc/self/fd/0
 - **做法**：放开到目标租户批次，观察**至少 2 个完整业务高峰**。
   `agent_approval_pending` 由收敛器每 30s 刷新（`ToolApprovalMetrics` 注释），
   观察窗口必须显著长于 30s 才有意义。
-- **退出**：窗口内 5 条审批告警均未触发，且无 §4.2 的人工待办残留。
+- **退出**：窗口内 6 条审批告警均未触发，且无 §4.2 的人工待办残留。
 - **回滚条件**：`CompanyRagApprovalResumeFailing`（critical）触发。
 
 ### 第 3 档：全量
@@ -209,6 +214,7 @@ Checking /proc/self/fd/0
 | `agent_approval_wait_duration_seconds_{sum,count}` | PENDING 落单 → 决策落地均时 | 均值 < 60s | 均值 > 60（`CompanyRagApprovalWaitTooLong`）→ 等待已被超时截断，等价于「审批没人及时看」 |
 | `agent_approval_resume_attempts_{sum,count}` | 续跑尝试次数分布（已按 `resume_epoch` 划断） | 均值 ≈ 1 | 均值 > 2（`CompanyRagApprovalResumeAttemptsHigh`）→ 同一轮真在反复失败，查 checkpoint 与工具执行日志 |
 | `agent_approval_resume_outcome_total{outcome}` | 续跑结果 | `success` 为主 | `failed` 10m 内 ≥ 3（critical）→ 用户侧表现为「批了但没执行」，**立即回滚** |
+| `agent_approval_toolcall_id_missing_total` | GRAPH 放行缺 `toolCallId`、退化为按工具名匹配的次数（§30 L-7，与 warn 日志同源） | **恒 0**（探针已证明生产路径预期不触发） | 出现任意一次即触发 `CompanyRagApprovalToolCallIdMissing` → 拦截器装配或上游框架行为已变，放行精度降级（同名工具后续调用可能被前一次批准覆盖），立即排查，不得当噪声忽略 |
 
 > 🔴 多实例下 `agent_approval_pending` 的聚合方式未定（T1 遗留）：该 gauge 由收敛器刷新，
 > 多实例部署时是各实例各自上报还是取其一，**未验证**。多实例环境看这条指标前先确认口径，
@@ -217,7 +223,8 @@ Checking /proc/self/fd/0
 ### 4.2 放开前必须清掉的人工待办
 
 - ~~`promtool check rules prometheus-rules.yml` 未执行~~ → **已执行并通过**（v28，见 1.4：
-  `SUCCESS: 11 rules found`，含审批域 5 条；判别力已用 5 组变异验证）。
+  当时 `SUCCESS: 11 rules found`，含审批域 5 条；判别力已用 5 组变异验证。
+  L-7 新增 counter 告警后本轮复跑为 `SUCCESS: 12 rules found`，含审批域 6 条）。
   **但其盲区未闭合**：1.4 红框里的 `scripts/check-alert-metrics.sh` 仍需对着运行中的
   应用补跑一次（本轮应用未启动，脚本返回 exit=2）。指标名写错 promtool 查不出来。
 - 多实例下 `agent_approval_pending` 聚合口径未确认（见 4.1）。

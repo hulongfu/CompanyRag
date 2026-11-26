@@ -52,6 +52,8 @@ class AggregatedToolCallbackProviderTenantScopedTest {
     private AgentApprovalToolRegistry approvalToolRegistry;
     private TenantToolSource tenantSource;
     private AuditLogService auditLogService;
+    private io.micrometer.core.instrument.simple.SimpleMeterRegistry meterRegistry;
+    private com.company.rag.agent.approve.ToolApprovalMetrics metrics;
     private AggregatedToolCallbackProvider provider;
 
     private AgentTool sharedTool;
@@ -102,8 +104,10 @@ class AggregatedToolCallbackProviderTenantScopedTest {
         approvalToolRegistry = mock(AgentApprovalToolRegistry.class);
         when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of());
 
+        meterRegistry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        metrics = new com.company.rag.agent.approve.ToolApprovalMetrics(meterRegistry);
         provider = new AggregatedToolCallbackProvider(registry, mock(McpClientRegistry.class),
-                approvalService, approvalToolRegistry, List.of(tenantSource), auditLogService);
+                approvalService, approvalToolRegistry, List.of(tenantSource), auditLogService, metrics);
 
         tenantToolA = mock(AgentTool.class);
         when(tenantToolA.getName()).thenReturn("wf_alpha");
@@ -233,8 +237,7 @@ class AggregatedToolCallbackProviderTenantScopedTest {
     }
 
     @Test
-    void hitlApprovedFeedbackWithMatchingToolCallIdLetsResumeExecute() {
-        // 拦截器已注入本次 toolCallId：id 与批准反馈一致才放行
+    void hitlApprovedFeedbackWithMatchingToolCallIdLetsResumeExecute() {        // 拦截器已注入本次 toolCallId：id 与批准反馈一致才放行
         when(approvalService.needsApproval(anyString(), any())).thenReturn(true);
         when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of("wf_alpha"));
         when(tenantToolA.execute(any())).thenReturn("workflow-done");
@@ -259,6 +262,67 @@ class AggregatedToolCallbackProviderTenantScopedTest {
         assertThat(result).contains("拦截");
         verify(tenantToolA, never()).execute(any());
         verify(auditLogService, never()).recordAsync(any());
+    }
+
+    // ---- L-7：退化分支的 counter 断言（agent.approval.toolcall.id.missing） ----
+
+    private double toolCallIdMissingCount() {
+        return meterRegistry.get("agent.approval.toolcall.id.missing").counter().count();
+    }
+
+    @Test
+    void missingToolCallId_degradationIncrementsCounter() {
+        // 正常场景：id 缺失、按工具名匹配放行 —— 每一次退化都必须计入 counter，
+        // 否则灰度期只能靠人盯 warn 日志（§30 L-7 警告 1 的整改点）
+        when(approvalService.needsApproval(anyString(), any())).thenReturn(true);
+        when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of("wf_alpha"));
+        when(tenantToolA.execute(any())).thenReturn("workflow-done");
+
+        String result = provider.toCallback(tenantToolA).call("{}",
+                hitlFeedbackToolContext("wf_alpha", FeedbackResult.APPROVED));
+
+        assertThat(result).isEqualTo("workflow-done");
+        assertThat(toolCallIdMissingCount()).isEqualTo(1.0);
+
+        // 再退化一次应累计（counter 语义，不是布尔开关）
+        provider.toCallback(tenantToolA).call("{}",
+                hitlFeedbackToolContext("wf_alpha", FeedbackResult.APPROVED));
+        assertThat(toolCallIdMissingCount()).isEqualTo(2.0);
+    }
+
+    @Test
+    void missingToolCallId_degradationDenyPathAlsoIncrementsCounter() {
+        // 边界场景：退化匹配的是「名字相同但结果未批准」的反馈 → 走 fail-closed 拦截。
+        // 退化本身已发生（id 缺失、按名字匹配），无论放行还是拦截都必须计数，
+        // 否则精度降级事件只在放行时才可见。
+        when(approvalService.needsApproval(anyString(), any())).thenReturn(true);
+        when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of("wf_alpha"));
+
+        String result = provider.toCallback(tenantToolA).call("{}",
+                hitlFeedbackToolContext("wf_alpha", FeedbackResult.REJECTED));
+
+        assertThat(result).contains("拦截");
+        assertThat(toolCallIdMissingCount()).isEqualTo(1.0);
+    }
+
+    @Test
+    void presentToolCallId_doesNotIncrementCounter() {
+        // 异常防线：id 齐备的精确比对路径（生产预期形态）绝不能碰 counter，
+        // 否则曲线失去「拦截器装配或上游框架行为变了」的判别力
+        when(approvalService.needsApproval(anyString(), any())).thenReturn(true);
+        when(approvalToolRegistry.approvalToolNames()).thenReturn(Set.of("wf_alpha"));
+        when(tenantToolA.execute(any())).thenReturn("workflow-done");
+
+        assertThat(provider.toCallback(tenantToolA).call("{}",
+                hitlFeedbackToolContext("wf_alpha", FeedbackResult.APPROVED, "call-1")))
+                .isEqualTo("workflow-done");
+        // id 存在但与反馈不一致的拒绝路径同样不计数
+        assertThat(provider.toCallback(tenantToolA).call("{}",
+                hitlFeedbackToolContext("wf_alpha", FeedbackResult.APPROVED, "call-2")))
+                .contains("拦截");
+        // 注意：counter 在 ToolApprovalMetrics 构造期即预注册（保证 rate/increase 不拿空向量），
+        // 故断言「计数为 0」而不是「序列不存在」
+        assertThat(toolCallIdMissingCount()).isZero();
     }
 
     /**

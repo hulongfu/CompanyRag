@@ -4,6 +4,7 @@ import com.alibaba.cloud.ai.graph.action.InterruptionMetadata;
 import com.alibaba.cloud.ai.graph.action.InterruptionMetadata.ToolFeedback.FeedbackResult;
 import com.company.rag.agent.approve.AgentApprovalResumeService;
 import com.company.rag.agent.approve.AgentApprovalToolRegistry;
+import com.company.rag.agent.approve.ToolApprovalMetrics;
 import com.company.rag.agent.approve.ToolApprovalRequest;
 import com.company.rag.agent.approve.ToolApprovalService;
 import com.company.rag.agent.approve.ToolCallIdInjectingInterceptor;
@@ -49,6 +50,8 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
     private final List<TenantToolSource> tenantToolSources;
     /** LLM function-calling 路径的审计出口：补齐「模型调工具」这一条原先完全无留痕的链路 */
     private final AuditLogService auditLogService;
+    /** 审批域指标：兜底门 toolCallId 退化分支必须有 counter，不能只留 warn（§30 L-7 警告 1） */
+    private final ToolApprovalMetrics toolApprovalMetrics;
     private final ObjectMapper objectMapper;
     
     public AggregatedToolCallbackProvider(AgentToolRegistry agentToolRegistry,
@@ -56,7 +59,8 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
                                           ToolApprovalService toolApprovalService,
                                           AgentApprovalToolRegistry approvalToolRegistry,
                                           List<TenantToolSource> tenantToolSources,
-                                          AuditLogService auditLogService) {
+                                          AuditLogService auditLogService,
+                                          ToolApprovalMetrics toolApprovalMetrics) {
         this.agentToolRegistry = agentToolRegistry;
         this.mcpClientRegistry = mcpClientRegistry;
         this.toolApprovalService = toolApprovalService;
@@ -64,6 +68,7 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
         // Spring 对无实现者的 List 注入会给空列表，因此 Task 11 落地前本字段为空、行为与改造前一致
         this.tenantToolSources = tenantToolSources == null ? List.of() : tenantToolSources;
         this.auditLogService = auditLogService;
+        this.toolApprovalMetrics = toolApprovalMetrics;
         this.objectMapper = new ObjectMapper();
     }
     
@@ -217,6 +222,8 @@ public class AggregatedToolCallbackProvider implements ToolCallbackProvider {
                 String toolCallId = currentCallId == null ? null : String.valueOf(currentCallId);
                 if (toolCallId == null || toolCallId.isBlank()) {
                     log.warn("[APPROVAL] 工具 {} 的审批放行缺少 toolCallId，退化为按工具名匹配", toolName);
+                    // 指标与 warn 同源：日志可能被采集配置漏掉，而该分支触发即放行精度降级
+                    toolApprovalMetrics.recordToolCallIdMissing();
                     return feedback.toolFeedbacks().stream()
                             .anyMatch(f -> toolName.equals(f.getName())
                                     && FeedbackResult.APPROVED == f.getResult());

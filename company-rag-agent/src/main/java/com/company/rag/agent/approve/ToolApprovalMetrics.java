@@ -46,6 +46,15 @@ public class ToolApprovalMetrics {
     /** 当前待决策（PENDING）审批单总数，由超时收敛器每 30s 刷新一次（审批积压信号） */
     static final String PENDING_BACKLOG = "agent.approval.pending";
 
+    /**
+     * GRAPH 通道放行时缺少 toolCallId、退化为按工具名匹配的次数。
+     *
+     * <p>Prometheus 名 {@code agent_approval_toolcall_id_missing_total}。该分支一旦触发意味着
+     * 放行精度降级（同 thread 内同名工具的后续调用可能被前一次批准覆盖），属精度事故而非
+     * 功能事故，不会命中任何既有告警，故必须单独计数，不能只留一行 warn。
+     */
+    static final String TOOLCALL_ID_MISSING = "agent.approval.toolcall.id.missing";
+
     static final String DECISION_APPROVED = "approved";
     static final String DECISION_REJECTED = "rejected";
     static final String DECISION_TIMEOUT = "timeout";
@@ -72,6 +81,9 @@ public class ToolApprovalMetrics {
 
     private final Counter resumeSuccess;
     private final Counter resumeFailed;
+
+    /** GRAPH 放行缺 toolCallId → 退化为按工具名匹配的次数（放行精度降级信号） */
+    private final Counter toolCallIdMissing;
 
     private final DistributionSummary resumeAttempts;
 
@@ -110,6 +122,11 @@ public class ToolApprovalMetrics {
 
         this.resumeAttempts = DistributionSummary.builder(RESUME_ATTEMPTS)
                 .description("续跑重试次数分布（本轮为第几次尝试）")
+                .register(meterRegistry);
+
+        // 无标签 Counter：退化只有一个口径（缺 toolCallId），加标签只会稀释曲线
+        this.toolCallIdMissing = Counter.builder(TOOLCALL_ID_MISSING)
+                .description("GRAPH 放行缺少 toolCallId、退化为按工具名匹配的次数（放行精度降级）")
                 .register(meterRegistry);
 
         // Gauge 绑定对象是弱引用且同 MeterId 重复注册会被忽略，故绑定本单例常驻字段、只在构造期注册一次
@@ -182,6 +199,16 @@ public class ToolApprovalMetrics {
         if (attempt > 0) {
             resumeAttempts.record(attempt);
         }
+    }
+
+    /**
+     * GRAPH 放行缺 toolCallId、退化为按工具名匹配一次（与工具侧 warn 同源）。
+     *
+     * <p>调用方是 {@code AggregatedToolCallbackProvider} 的兜底门：只要 id 取不到走了名字匹配
+     * 就记一次，不做去重 —— 每一次退化都是一次独立的精度降级事件。
+     */
+    public void recordToolCallIdMissing() {
+        toolCallIdMissing.increment();
     }
 
     /** 每轮收敛后刷新积压值（各租户 PENDING 数累加）。 */

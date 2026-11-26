@@ -89,6 +89,13 @@ class KnowledgeBaseToolIntegrationTest {
             return mock(ToolApprovalService.class);
         }
 
+        /** 聚合提供者新增依赖：审批域指标（退化分支 counter 的宿主，测试用独立注册表即可）。 */
+        @Bean
+        com.company.rag.agent.approve.ToolApprovalMetrics toolApprovalMetrics() {
+            return new com.company.rag.agent.approve.ToolApprovalMetrics(
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        }
+
         /** 聚合提供者新增的协作 bean：HITL 挂起集合判定（默认关闭 → 空集合）。 */
         @Bean
         com.company.rag.agent.config.ApprovalProperties approvalProperties() {

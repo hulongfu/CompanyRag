@@ -68,7 +68,9 @@ class AggregatedToolCallbackProviderTenantTest {
         when(approvalService.needsApproval(anyString(), any())).thenReturn(false);
         provider = new AggregatedToolCallbackProvider(registry, mock(McpClientRegistry.class), approvalService,
                 mock(com.company.rag.agent.approve.AgentApprovalToolRegistry.class),
-                List.of(), mock(com.company.rag.common.service.AuditLogService.class));
+                List.of(), mock(com.company.rag.common.service.AuditLogService.class),
+                new com.company.rag.agent.approve.ToolApprovalMetrics(
+                        new io.micrometer.core.instrument.simple.SimpleMeterRegistry()));
     }
 
     @AfterEach
