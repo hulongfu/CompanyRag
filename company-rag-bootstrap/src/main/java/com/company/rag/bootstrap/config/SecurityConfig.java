@@ -101,6 +101,9 @@ public class SecurityConfig {
                 auth.requestMatchers(new AntPathRequestMatcher("/")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/login")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/index")).permitAll();
+                // /chat 与 / 、/index 是同一个 PageController 路由（@GetMapping({"/", "/index", "/chat"})），
+                // 白名单漏掉它会让用户直接访问 /chat 拿到 401，页面框架本身不含敏感数据
+                auth.requestMatchers(new AntPathRequestMatcher("/chat")).permitAll();
 
                 // 放行页面路由（页面框架本身不含敏感数据，鉴权在 /api/** 数据接口层完成）
                 auth.requestMatchers(new AntPathRequestMatcher("/eval")).permitAll();

@@ -4473,3 +4473,176 @@ workflow_instance` 缺 `idempotency_key` 列 → 第 11 条把该字段映射进
 - `mvn -pl company-rag-bootstrap package` 假成功（§37 警告 1）。
 - DB 抖动时积压 Gauge 退回 0.0（§37 警告 2）。
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。
+
+---
+
+## §40 计划文档 v40：runbook 6.1 第 13 条 **已修复**（`/chat` 白名单缺失）+ 13a 登记不修 + 探针残留清理
+
+### 1. 缺陷与裁决
+
+第 13 条实际混了两件事，本轮分开处理：
+
+| 子项 | 缺陷 | 裁决 |
+|------|------|------|
+| 13 主体 | `PageController:12` 有 `@GetMapping({"/", "/index", "/chat"})`，但 `SecurityConfig` 页面白名单只有 `/`、`/login`、`/index`、`/eval`、`/admin`、`/documents`、`/approval-center`、`/mcp-status`、`/workflow-definitions`，**缺 `/chat`** → 直接访问 `/chat` 落入 `anyRequest().authenticated()` 返回 401 | **修复**：补 `/chat` 白名单，与相邻页面路由同一写法（`AntPathRequestMatcher` + `permitAll`） |
+| 13a | `GET /api/session/{sessionId}` 对含 `/`、`;`、`%` 的 sessionId 直接 400（Tomcat 拒绝路径段中编码的 `/` 与矩阵分号）。写路径无损 | **登记不修** |
+| 附带 | `rag_session` 全库仅 `tenant_default` 有 1 条非法字符 sessionId 记录，为 §33 真机走查探针残留（id=140） | **授权删除**，删除后复查为 0 |
+
+**13a 登记不修的理由（明确记录，避免后续重复评估）**：前端 sessionId 由服务端 UUID 生成，
+正常链路不触发；要修得动 Tomcat `relaxedPathChars` / `allowUrlSemicolonInPathSegment`
+一类**全局容器级配置**，会改变所有路径段的解析规则（含 `/api/**` 全量接口），
+风险面明显大于收益。**不新增 `@Pattern` 校验**（裁决既定）：加了只是把 400 换个错误码，
+读不出的问题依旧，反而给外部导入路径引入新的拒绝面。风险面仅限外部导入或客户端自定义
+sessionId，属可接受的已知边界。
+
+### 2. 实施
+
+| 文件 | 改动 |
+|------|------|
+| `SecurityConfig`（`:104-106`） | 在 `/index` 之后补 `auth.requestMatchers(new AntPathRequestMatcher("/chat")).permitAll();`，并注明它与 `/`、`/index` 属同一个 `PageController` 路由。净改动 1 file changed, 3 insertions(+) |
+| 新增 `SecurityConfigPageWhitelistTest`（4 例） | standalone MockMvc + 真实 `SecurityFilterChain`（复用 `SecurityConfigAsyncDispatchTest` 已验证的 `HttpSecurity` 手工装配方式），**挂载真实 `PageController`**。① `/chat` 匿名可达 200；② 相邻 `/`、`/index` 仍 200（防顺带改坏）；③ `/api/session/sp-1` 仍 401（防顺带放开 `/api/**`）；④ **反射守卫**：读 `PageController` 全部 `@GetMapping` 路径逐条要求非 401/403 |
+
+**守卫例为什么这样设计**：本次缺陷的本质不是「`/chat` 少了」，而是「新增页面路由忘记同步白名单」
+这类**人工同步漏配**。守卫例遍历注解声明的路由集合，将来任何人给 `PageController` 加页面而忘记
+加白名单都会直接转红；若只写一条 `/chat` 的硬断言，下次换个路径就漏。
+
+**实现细节（踩过的坑）**：`PageController` 的 handler 返回视图名，standalone 无模板引擎，
+`InternalResourceViewResolver` 前缀若用 `"/"` 会让 `/audit-log.html` 命中
+`Circular view path` 异常（渲染期异常，与授权无关，会污染判别力结论）。改为前缀 `"/pages/"`
+后视图解析必然成功，状态码严格归因到授权规则。
+
+### 3. 验证（窄范围真实运行，cwd `D:/tmp/CompanyRag`）
+
+- 绿：
+  - `mvn -o -pl company-rag-bootstrap test -Dtest=SecurityConfigPageWhitelistTest`
+    → `Tests run: 4, Failures: 0, Errors: 0, Skipped: 0` / `BUILD SUCCESS`
+  - 同法 `-Dtest=SecurityConfigPageWhitelistTest,SecurityConfigAsyncDispatchTest`（既有安全测试回归）
+    → `Tests run: 6, Failures: 0, Errors: 0, Skipped: 0` / `BUILD SUCCESS`
+- **变异判别力 1（破坏修复点本身）**：删除 `SecurityConfig` 里 `/chat` 的 `permitAll` 行 →
+  `mvn -o -pl company-rag-bootstrap test -Dtest=SecurityConfigPageWhitelistTest`
+  → `Tests run: 4, Failures: 2, Errors: 0` / `BUILD FAILURE`。失败断言原文（surefire 报告）：
+
+  ```text
+  com.company.rag.bootstrap.config.SecurityConfigPageWhitelistTest.everyPageControllerRouteIsPermittedAnonymously -- Time elapsed: 0.206 s <<< FAILURE!
+  java.lang.AssertionError:
+  [PageController 声明的页面路由 /chat 被安全白名单漏掉]
+  Expecting actual:
+    401
+  not to be equal to:
+    401
+
+  	at com.company.rag.bootstrap.config.SecurityConfigPageWhitelistTest.everyPageControllerRouteIsPermittedAnonymously(SecurityConfigPageWhitelistTest.java:122)
+
+  com.company.rag.bootstrap.config.SecurityConfigPageWhitelistTest.chatPageIsReachableWithoutAuthentication -- Time elapsed: 0.019 s <<< FAILURE!
+  java.lang.AssertionError: Status expected:<200> but was:<401>
+  	at org.springframework.test.util.AssertionErrors.fail(AssertionErrors.java:61)
+  ```
+
+  恢复修复后 → `Tests run: 4, Failures: 0, Errors: 0` / `BUILD SUCCESS`。
+- **变异判别力 2（证明守卫例独立于 `/chat` 修复点）**：删掉**与本次修复无关的相邻行**
+  `/eval` 的 `permitAll` → 同一命令 → `Tests run: 4, Failures: 1, Errors: 0` / `BUILD FAILURE`。
+  失败断言原文：
+
+  ```text
+  com.company.rag.bootstrap.config.SecurityConfigPageWhitelistTest.everyPageControllerRouteIsPermittedAnonymously -- Time elapsed: 0.213 s <<< FAILURE!
+  java.lang.AssertionError:
+  [PageController 声明的页面路由 /eval 被安全白名单漏掉]
+  Expecting actual:
+    401
+  not to be equal to:
+    401
+
+  	at com.company.rag.bootstrap.config.SecurityConfigPageWhitelistTest.everyPageControllerRouteIsPermittedAnonymously(SecurityConfigPageWhitelistTest.java:122)
+  ```
+
+  恢复后 → 全绿。两次变异合起来说明：变异 1 钉住修复点，变异 2 证明守卫例不是只认 `/chat`
+  的硬编码断言，任意页面路由漏配都会被同一条例抓到。
+- **验证过程的一次假象（如实记录）**：恢复修复后有一次仍报 `Failures: 2`，排查发现
+  `target/classes/SecurityConfig.class` 时间戳早于源文件，即该轮未触发重编译（陈旧 class）。
+  下一次运行出现 `Compiling 6 source files` 后转绿。
+  结论：本模块的变异验证必须以日志里的 `Compiling` 行为准，不能只看 `Tests run` 数字。
+- **口径限定（不得声称已覆盖）**：本测试是 standalone MockMvc + 真实授权过滤器链，
+  **未启动 Spring Boot 上下文**，因此不覆盖 thymeleaf 模板渲染、`PageController` 视图名是否
+  对应真实模板、以及其它自动配置。它证明的是「授权规则放行 `/chat`」这一条；
+  真机 `GET /chat` 返回 200 页面内容**未经实测**（本轮未起服务）。
+- 未跑全仓套件（按验证窄范围约束）。
+
+### 4. `rag_session` 探针残留清理（真实执行留痕）
+
+连接方式：`docker exec docker-pgvector-1 psql -U postgres -d company_rag`（superuser，绕过 RLS）。
+
+**风险点（必须先说明）**：
+- `DELETE` **不可逆**，无事务外备份；误删真实会话即丢失该条会话历史（问答内容、token 统计、反馈）。
+- 因此 WHERE 条件**不只凭 `id=140`**，同时用 sessionId 的非法字符特征做二次约束（hex 精确匹配），
+  避免序列复用或人工记错 id 时删错行；单条等值删除，**无范围条件、无子查询**。
+- 该表启用了 RLS（`tenant_isolation_session`，`TO company_rag_app`，且 `forced`），superuser 直连
+  不受策略限制，故本次删除**不经应用层租户校验**，属运维特权操作，只允许用于已核对的测试残留。
+- 删除前已确认无外键引用该表：`pg_constraint WHERE confrelid = 'tenant_default.rag_session'::regclass`
+  → `0 rows`，不会产生级联或悬空引用。
+
+**删除前留痕（特征查询，非仅凭 id）**：
+
+```sql
+SELECT id, quote_literal(session_id) AS sid_literal,
+       encode(convert_to(session_id,'UTF8'),'hex') AS sid_hex,
+       length(session_id) len, tenant_id, user_id, create_time, query, answer IS NULL AS answer_null
+FROM tenant_default.rag_session
+WHERE session_id ~ '[/;%<>|&?#]' OR session_id LIKE '%--%' OR session_id LIKE '%"%' OR session_id LIKE '%''%';
+```
+
+```text
+ id  |                  sid_literal                   |                                        sid_hex                                         | len | tenant_id | user_id |        create_time         |           query            | answer_null
+-----+------------------------------------------------+----------------------------------------------------------------------------------------+-----+-----------+---------+----------------------------+----------------------------+-------------
+ 140 | E'sp-1795657-中文 a+b&c=d?e#f/g%''";--<>|\\~`' | 73702d313739353635372de4b8ade6968720612b6226633d643f6523662f672527223b2d2d3c3e7c5c7e60 |  39 |         1 |       1 | 2026-11-26 09:22:02.248358 | 你好，请用一句话介绍你自己 | f
+(1 row)
+```
+
+全库 8 个租户 schema 的非法字符 sessionId 计数（删除前）：`tenant_default = 1`，其余 7 个 schema 均为 `0`，
+`TOTAL = 1`。确认就是这一条探针残留（`create_time` 落在 §33 真机走查当天，`tenant_id/user_id` 均为 1）。
+
+**删除语句与实际结果**：
+
+第一次尝试用 `E'...'` 转义字面量匹配 sessionId，**`DELETE 0`（未命中任何行，数据未变动）** ——
+该字面量里的反斜杠/引号转义在 `docker exec` + psql 双层解析下没有还原成库内原值。改用上面留痕的
+UTF-8 hex 走 `convert_from(bytea)` 精确还原，避免任何转义歧义：
+
+```sql
+DELETE FROM tenant_default.rag_session
+ WHERE id = 140
+   AND session_id = convert_from('\x73702d313739353635372de4b8ade6968720612b6226633d643f6523662f672527223b2d2d3c3e7c5c7e60'::bytea,'UTF8');
+-- DELETE 1
+```
+
+**删除后复查**：
+
+```text
+NOTICE:  schema=tenant_concurrent_test_1 illegal_count=0
+NOTICE:  schema=tenant_concurrent_test_2 illegal_count=0
+NOTICE:  schema=tenant_concurrent_test_3 illegal_count=0
+NOTICE:  schema=tenant_default illegal_count=0
+NOTICE:  schema=tenant_hufu_tenant illegal_count=0
+NOTICE:  schema=tenant_hufuinsky illegal_count=0
+NOTICE:  schema=tenant_test_api_tenant illegal_count=0
+NOTICE:  schema=tenant_test_company illegal_count=0
+NOTICE:  TOTAL illegal_count=0
+ total_rows_after
+------------------
+              139
+ still_id140
+-------------
+           0
+```
+
+即：全库非法字符 sessionId 记录数 **1 → 0**，`tenant_default.rag_session` 行数 140 → 139，
+`id=140` 已不存在。**无需 DBA 执行迁移**（纯数据清理，结构未变）。
+
+### 5. 剩余缺口（v40）
+
+- **13a（sessionId 路径段特殊字符）按裁决登记不修**，理由见本节第 1 段。它是第 13 条里唯一未闭合的子项，
+  状态在 runbook 保持 🟡。
+- `/chat` 真机 200（含模板渲染）未实测，本轮只覆盖授权规则层（见第 3 节口径限定）。
+- IT 白名单双处人工同步（§35 警告 1）不变。
+- `mvn -pl company-rag-bootstrap package` 假成功（§37 警告 1）不变；本轮另记一次同类现象：
+  变异恢复后未触发重编译导致一次假红，判绿须确认日志有 `Compiling`。
+- DB 抖动时积压 Gauge 退回 0.0（§37 警告 2）不变。
+- 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。

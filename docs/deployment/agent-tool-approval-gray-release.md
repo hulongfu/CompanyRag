@@ -395,8 +395,8 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
 
 ### 6.1 真机走查新增登记（2026-11-26，详见计划文档 §33）
 
-以下 4 条均为本轮真机走查撞出的**真实缺陷**，登记时代码均未改；其中第 10 条已在 v36 修复（见该条），
-11 ~ 13 条仍待逐项决策：
+以下 4 条均为本轮真机走查撞出的**真实缺陷**，登记时代码均未改；第 10 条已在 v36 修复，
+第 11 条在 v38（§38）、第 12 条在 v39（§39）、第 13 条在 v40（§40）修复，各条状态见该条本身：
 
 10. ✅ **`agent.approval.wait.duration` 带 `mode` 标签的 Timer 注册失败** → **已修复（v36）**。
     原缺陷机制：`ToolApprovalMetrics` 构造期先以**无 `mode` 标签**注册同名 `waitTotal`，
@@ -444,13 +444,28 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     框架那份 DDL 从此不再被执行；两条建表通道互为幂等重放。冗余无前缀索引已按 §39 记录的
     `pg_stat_user_indexes` 前置检查后在 `tenant_default` DROP，全库无前缀索引数复查为 0。
     **无需 DBA 执行迁移**：结构不变，只停止创建冗余索引 + 一次性 DROP。
-13. 🟡 **`GET /api/session/{sessionId}` 对含 `/`、`;`、`%` 的 sessionId 直接 400**
-    （Tomcat 拒绝路径段中的编码 `/` 与矩阵分号）。写路径无损：特殊字符 sessionId
+13. ✅ **`/chat` 页面路由被安全白名单漏掉，直接访问返回 401 —— 已修复**（详见计划文档 §40）。
+    `PageController` 声明了 `/chat` 路由（`@GetMapping({"/", "/index", "/chat"})`），但
+    `SecurityConfig` 页面白名单只有 `/`、`/index`，`/chat` 落入 `anyRequest().authenticated()`
+    → 用户直接访问 `/chat` 得 401。**修复**：`SecurityConfig` 补
+    `new AntPathRequestMatcher("/chat")).permitAll()`，与相邻页面路由同一写法。
+    **新增 `SecurityConfigPageWhitelistTest`**（standalone MockMvc + 真实 `SecurityFilterChain`，
+    挂载真实 `PageController`）：除 `/chat` 直断言外，还有一条**反射守卫**遍历
+    `PageController` 上全部 `@GetMapping` 路径，逐条要求匿名可访问 —— 将来新增页面路由忘记
+    加白名单会直接转红。两次变异判别力（删 `/chat` 行 / 删无关的 `/eval` 行）均实测转红，
+    失败断言原文见 §40。
+    13a. 🟡 **`GET /api/session/{sessionId}` 对含 `/`、`;`、`%` 的 sessionId 直接 400 —— 登记不修**。
+    Tomcat 拒绝路径段中的编码 `/` 与矩阵分号。写路径无损：特殊字符 sessionId
     （中文 / 空格 / `&` `?` `#` `"` `'` `<` `>` `|`）能正常落库并原样取回。
     会话历史读取与删除走的是同一路径段，**这类 sessionId 会读不出也删不掉**。
-    前端 sessionId 由服务端生成（UUID），正常链路不会触发；风险面是外部导入或
-    客户端自定义 sessionId。另：`PageController` 声明了 `/chat` 路由，但
-    `SecurityConfig` 白名单只有 `/`、`/index`，直接访问 `/chat` 返回 401。
+    **登记不修的理由**：前端 sessionId 由服务端 UUID 生成，正常链路不触发；要修得动
+    Tomcat `relaxedPathChars` / `allowUrlSemicolonInPathSegment` 一类**全局容器配置**，
+    会影响所有路径段的解析规则（含 `/api/**` 全量接口），风险面明显大于收益。
+    服务端**不新增 `@Pattern` 校验**（裁决既定）：只是把 400 换个错误码，读不出的问题依旧。
+    风险面仅限外部导入或客户端自定义 sessionId，属可接受的已知边界。
+    配套清理：`rag_session` 中该探针残留（`tenant_default` id=140，sessionId 含
+    `/ % " ' ; -- <> |`）已删除，删除后全库 8 个租户 schema 的非法字符 sessionId
+    记录数复查为 **0**（留痕见 §40）。
 
 ### 6.2 P-2 双实例实测新增登记（2026-11-26，详见计划文档 §34）
 
