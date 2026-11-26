@@ -273,12 +273,17 @@ Checking /proc/self/fd/0
 >   跨租户样本亦覆盖所有租户）。
 > - `sum()` → **N 倍虚高**（实测真值 12 → `sum`=24），会把正常水位报成积压、触发误回滚。
 > - `avg()` → **会漏报**：新实例从 health `UP` 到首轮收敛（`scheduleWithFixedDelay` 初始延迟 30s）
->   之间上报 `0.0`，实测把真值 12 腰斩成 6。**不要用它配告警**。
+>   之间上报 `0.0`，实测把真值 12 腰斩成 6。**不要用它配告警**。（该 30s 盲区已由 §37 闭合，
+>   但 `avg()` 仍会因新实例稀释真值，结论不变。）
 > - 裸序列 `agent_approval_pending` 数值是对的，但 N 实例会产生 N 条同因告警。
 >
 > ⇒ `CompanyRagApprovalBacklogHigh` 已改为 `max(agent_approval_pending) > 10`
 > （单实例下等价于原表达式，行为不变）。看板同样用 `max()`。
 > 遗留：整批同时重启的 30s 窗口内 `max()` 也会是 0，该窗口积压告警静默（§34 警告 1）。
+> **该遗留已于 2026-11-26 闭合（计划文档 §37）**：`ToolApprovalConverger` 新增
+> `@EventListener(ApplicationReadyEvent.class)` 的 `convergeOnceOnReady()`，readiness 转绿即提交
+> 一轮收敛。真机实测 readiness `UP` 后 **1.1s** 端点即为真值（修复前 `UP` 后 22s 才见真值）。
+> 原文保留以留证据链，现已失效。
 
 ### 4.2 放开前必须清掉的人工待办
 
@@ -440,10 +445,16 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     `sum()` = N 倍虚高（实测真值 12 → 24），`avg()` = 漏报（实测被腰斩为 6），
     裸序列数值正确但产生 N 条同因告警。`CompanyRagApprovalBacklogHigh` 已改为 `max()`，
     `promtool check rules` = `SUCCESS: 12 rules found`。4.1 红框已改写。
-15. 🟡 **积压指标存在「启动 30s 盲区」**：Gauge 在构造期注册、初值 0.0，而收敛器
-    `scheduleWithFixedDelay(..., 30, 30, SECONDS)` 首轮延迟 30s。实测新实例 health `UP`
-    （约 21s）时上报 `0.0`，而 DB 真值 12。**整批同时滚动重启时 `max()` 同样为 0**，
-    该窗口内积压告警完全静默。代码未改（属生产行为变更，超出 P-2 裁决范围）。
+15. ✅ **「启动 30s 盲区」已闭合**（2026-11-26，详见计划文档 §37）：原缺陷是 Gauge 在构造期注册、
+    初值 0.0，而收敛器 `scheduleWithFixedDelay(..., 30, 30, SECONDS)` 首轮延迟 30s。实测新实例 health
+    `UP`（约 21s）时上报 `0.0`，而 DB 真值 12。**整批同时滚动重启时 `max()` 同样为 0**，
+    该窗口内积压告警完全静默。
+    **修法**：新增 `ToolApprovalConverger#convergeOnceOnReady()`，挂 `@EventListener(ApplicationReadyEvent.class)`，
+    把一轮 `converge()` 提交给同一个单线程调度器（异步、与周期任务串行）。选 Ready 事件而非
+    `initialDelay=0`：建表迁移 `migrateToolApprovalTable` 是 `ApplicationRunner`，`@PostConstruct` 期
+    全新库上表可能还不存在，会把积压误置 0；Ready 在全部 Runner 之后发布。
+    **实测**：修复前 readiness `UP` 后 22s 才见真值；修复后 `UP` 后 **1.1s** 端点即为真值 24.0（DB 真值 24）。
+    盲区从 ~30s 收敛到 ~1s，且不再依赖首轮延迟。
 16. 🟡 **`push-github-retry.sh` 内含 `git push --force`**，对 `main` 等 3 个分支每 10 分钟重试 ×6。
     与本仓库「禁止 force push」纪律直接冲突，且 `main` 是共享分支，force 会覆盖他人提交。
     **本轮未执行**，登记为待清理风险：要么删除脚本，要么去掉 `--force` 改为普通推送。

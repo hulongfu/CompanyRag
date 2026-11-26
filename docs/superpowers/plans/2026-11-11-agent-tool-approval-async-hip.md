@@ -4138,7 +4138,177 @@ Tests run: 67, Failures: 0, Errors: 0, Skipped: 0 -- BUILD SUCCESS
 - runbook 6.1 的 4 条真机缺陷：第 10 条本轮已修，**11 / 12 / 13 条仍未改代码**；
   6.2 的第 15 / 16 条 🟡 仍未改代码。
 - ~~`agent.approval.wait.duration` 带 `mode` 标签的 Timer 注册失败~~ → **本节已修**。
-- 启动 30s 的 gauge 盲区（§34 警告 1）。
+- ~~启动 30s 的 gauge 盲区（§34 警告 1）~~ → **§37 已修**。
 - IT 白名单双处人工同步（§35 警告 1）。
 - 遗留待清理项不变：`scripts/tmp-multi-toolcall.sh`、`scripts/tmp-inspect-ckpt.py`、
   `D:/tmp/wt-doc.md`、`push-github-retry.sh`（内含 force push，与纪律冲突，仍未删）。
+
+---
+
+## §37 计划文档 v37：启动 30s 积压盲区 **已闭合**（readiness 转绿即补跑一轮收敛）
+
+> 用户裁决：§36「剩余缺口」逐项处理，**每项独立提交、做完一项停下等确认**。
+> 本轮只做第 1 项（§34 警告 1 / runbook 6.2 第 15 条），未触碰其余 3 项。
+
+### 1. 缺陷与既有防线的边界
+
+`ToolApprovalMetrics:137` 的积压 Gauge 在**构造期**注册并绑定 `volatile double pendingBacklog`（初值 0.0），
+唯一写入方是 `ToolApprovalConverger.converge()`；而 `start():90` 用
+`scheduleWithFixedDelay(this::converge, 30, 30, SECONDS)` —— 首轮固定延迟 30s。
+
+于是新实例在 readiness 转绿（实测 21~27s）到首轮收敛之间存在一段窗口，端点上报的是**构造期初值 0.0
+而非 DB 真值**。§34 已实测该窗口内 `max(agent_approval_pending)` 也是 0，即：
+
+- 整批同时滚动重启时，`max()` 聚合**救不了**这个窗口（所有实例同时报 0）；
+- 更糟的是窗口会把 Prometheus 里已经累计中的 `for: 5m` 打回，等于**顺带吞掉一次正在计时的告警**。
+
+`max()` 修的是聚合口径，修不了时序，这一点 §34 警告 1 已明确，本轮据此确认必须改代码。
+
+### 2. 修复方式：`ApplicationReadyEvent` 补跑一轮，而不是把 initialDelay 改成 0
+
+改动只有 2 个文件（`git diff --stat` = 3 文件 +112 / -5，含文档）：
+
+| 文件 | 改动 |
+|---|---|
+| `ToolApprovalConverger.java` | 新增 `convergeOnceOnReady()`，`@EventListener(ApplicationReadyEvent.class)`，内部 `scheduler.execute(this::converge)`；`scheduler == null` 时直接返回（与 `start()` 的开关口径一致） |
+| `ToolApprovalConvergerTest.java` | 新增 3 个 `@Test`；`tearDown()` 补 `converger.stop()`（原测试从不调度器关闭，属既有卫生问题） |
+| `docs/deployment/agent-tool-approval-gray-release.md` | 6.2 第 15 条 🟡→✅；4.1 的「遗留」与 `avg()` 说明补闭合标注（原文保留以留证据链） |
+
+**为什么是 `ApplicationReadyEvent`（三个候选的取舍）**：
+
+1. ~~`initialDelay` 改 0~~ —— `start()` 是 `@PostConstruct`，此时 `tool_approval_request` 的建表/加列
+   迁移 `migrateToolApprovalTable`（`SchemaMigrationConfig` 的 `ApplicationRunner`）**还没跑**。
+   全新库上首轮会查不到表 → `countPending` 抛异常被 per-schema catch 吞掉 → 积压被**误置 0**，
+   盲区换了个成因继续存在。
+2. ~~`ApplicationStartedEvent`~~ —— 同样早于 `callRunners`，同上。
+3. ✅ `ApplicationReadyEvent` —— 由 `EventPublishingRunListener.ready()` 发布，
+   时序为「容器 refresh → `Started` 日志 → `callRunners` → `running()` → `ready()` →
+   `ReadinessState.ACCEPTING_TRAFFIC`」，即**表结构必然就绪**，且与 readiness 转绿严格同点，
+   不存在「比 readiness 更早导致读到未迁移完的数据」的风险。
+
+**为什么用 `scheduler.execute(...)` 而不是直接调 `converge()`**：Ready 监听器同步跑在主启动线程上，
+直接调用会让一轮全租户 DB 扫描阻塞启动收尾。提交给**同一个单线程调度器**既异步，
+又与 30s 周期任务天然串行 —— 同实例内不会出现两轮 converge 并发；跨实例仍由
+`convergeWithLock` 的 Redisson 租户锁互斥，未新增并发面。
+
+### 3. 判别力实测（两次变异，各自独立转红）
+
+| 变异 | 结果 |
+|---|---|
+| `convergeOnceOnReady()` 方法体改成只判空、不提交任务 | `convergeOnceOnReady_refreshesBacklogWithoutWaitingFirstScheduledRound` FAIL，`Tests run: 18, Failures: 1`（5s 轮询超时后 Gauge 仍为 0.0），BUILD FAILURE |
+| 删掉 `@EventListener(ApplicationReadyEvent.class)` 注解 | `convergeOnceOnReady_isWiredToApplicationReadyEvent` FAIL：`expected: not <null>`，BUILD FAILURE |
+| 恢复修复 | `Tests run: 18, Failures: 0`（`ToolApprovalConvergerTest`） |
+
+第二个变异是必要的：只测方法自身逻辑，注解被删后生产上根本没人调用它，测试却仍全绿 ——
+这正是本类缺陷「静默失效」的形态，必须用反射断言把注解钉住。
+
+窄范围回归（cwd `D:/tmp/CompanyRag`）：
+`mvn -o -pl company-rag-agent test -Dtest=ToolApprovalConvergerTest,ToolApprovalServiceTest,ToolApprovalMetricsPrometheusTest`
+→ `Tests run: 70, Failures: 0, Errors: 0, Skipped: 0` / **BUILD SUCCESS**（18 + 49 + 3）。
+按「最窄真实检查」原则**未跑全仓套件**。
+
+### 4. 真机实测：盲区从 ~22s 收敛到 1.1s
+
+环境：`scripts/walkthrough-run-app.sh`（8080 / 管理端口 9081，PG 5433），
+`AGENT_APPROVAL_ENABLED=true`，`AGENT_APPROVAL_TIMEOUT=120`。
+造数按 §34 第 17 条时区口径：`requested_at = now() + interval '8 hours' + interval '30 minutes'`
+（容器 PG 是 `Etc/UTC`，且要留出远大于 120s 的存活余量，否则首轮就被判超时清掉）。
+探针标记 `tool_name='g37-blindspot-probe'`，走 `SET LOCAL app.tenant_id` + `search_path` 绕过 FORCE RLS，
+**验证后已全部删除**（`DELETE 36`，复查计数 0）。
+
+| 场景 | readiness `UP` 时刻 | 端点首次出现真值 | 盲区时长 |
+|---|---|---|---|
+| 修复前（旧 jar，DB 真值 12） | 12:19:57.0 | 12:20:19（= `@PostConstruct` 12:19:48.5 + 30s 定时首轮） | **≈ 22.0s** |
+| 修复后（新 jar，DB 真值 24） | 12:23:11.6 | **12:23:11.6**（同一轮采样即为 `24.0`） | **≤ 1.1s** |
+
+修复后 `Started ... in 27.28 seconds` 在 12:23:08.3，补跑在 12:23:10.5~12:23:11.6 之间完成，
+即一轮 8 租户 converge 耗时 < 1s；而定时首轮要到 12:23:33.4 才跑 —— 真值上报比定时首轮**提前约 22s**，
+且不再依赖首轮延迟。端点值 24.0 与 DB `count(*)=24` 一致，无重复计入。
+
+> ⚠️ 表中「修复前」那一行原本是**误打误撞拿到的基线**：见下一节警告 1，第一次「修复后」验证
+> 其实跑的是旧 jar。该意外恰好提供了同环境同时区的修复前对照，但结论本身不依赖这次意外 ——
+> 修复前的 22s 与 §34 独立实测的 21s 互相印证。
+
+### 5. 🔴→🟡 严重/警告/建议
+
+#### 严重
+本轮未发现新的严重缺陷。
+
+#### 警告 1：`mvn -pl company-rag-bootstrap package` 会 BUILD SUCCESS 却不更新 jar（本轮真实踩到）
+
+第一次按 workflow 记录的方式重打 boot jar：`package` 输出 `Replacing main artifact ...` + **BUILD SUCCESS**，
+但 `jar tvf` 显示嵌套的 `BOOT-INF/lib/company-rag-agent-1.0.0-SNAPSHOT.jar` 时间戳仍是**上一轮的 10:57**，
+外层 jar 的 mtime 也停在 10:59。结果「修复后的实例」行为与修复前完全一致，一度被误判成
+「`ApplicationReadyEvent` 方案无效」。
+
+- 与 workflow 里已知的「jar 被运行中实例锁定 → `spring-boot:repackage` 失败」是**两种不同形态**：
+  那种会直接红，本形态是**假成功**，危险得多。
+- **处置**：改用 `mvn -pl company-rag-bootstrap clean package -DskipTests`，
+  并以 `jar tvf ... | grep company-rag-agent` 的**嵌套 jar 时间戳**作为唯一判据（外层 mtime 不可信）。
+- 前置条件仍需先 `WALKTHROUGH_STOP_ONLY=1` 停实例。
+- 建议后续把「停实例 → `clean package` → 校验嵌套 jar 时间戳」合并进走查脚本，
+  避免每次靠人记住（本轮未顺手改脚本，属超出本次裁决范围）。
+
+#### 警告 2：DB 抖动时 Gauge 仍会退回 0.0，本轮只闭合了「定时首轮之前」这一段
+
+`converge()` 在 `queryForList` 枚举 schema 失败时直接 `return`，**不调用** `setPendingBacklog`
+（`:107-110`）。因此只要补跑那一轮恰好碰上 DB 不可用，Gauge 就保持构造期初值 0.0，
+直到下一次成功的 converge —— 最长仍是 30s。这是**既有行为**（本轮未改，改了会扩大范围并影响
+「DB 故障时该不该把积压清零」的语义判断），但它意味着：
+
+- 修复消除的是「启动后必然存在的 30s 盲区」，**不是**「所有上报 0 的时刻」；
+- 端点上的 `agent_approval_pending == 0` 有两种含义（真无积压 / 从未成功收敛过），
+  排障时不能只看这一个序列，需配合 `up{instance=...}` 与实例启动时刻判断。
+- 若要彻底闭合，正确做法是让 Gauge 在未成功收敛前**不暴露序列**（或暴露 NaN），
+  而不是写 0；见建议 1。
+
+#### 建议 1：NaN / 「未收敛前不注册」方案未采纳，实验深度如实登记
+
+考虑过把初值改为 `Double.NaN`，让「未收敛」在 PromQL 里天然不满足 `> 10`（NaN 参与比较恒为 false），
+从而把「0」与「未知」区分开。实验只做到这里：
+
+```bash
+docker run --entrypoint sh prom/prometheus:v2.53.1 -c \
+  "printf 'agent_approval_pending{instance=\"inst1\"} NaN\nagent_approval_pending{instance=\"inst2\"} 12\n' | promtool check metrics"
+# 输出仅 `agent_approval_pending no help text`（lint 告警），NaN 样本本身未被判为格式错误
+```
+
+**但这只证明 promtool 的 linter 不拦 NaN，没有证明 Prometheus 抓取/存储/查询链路的语义**
+（未起 Prometheus 实例做真实 scrape 与 `max()` 求值验证）。因此**本轮不采纳**，避免把未验证的
+语义写进生产指标。若将来要做，需要补：真实 Prometheus 抓取 → `max(agent_approval_pending)` 在
+「一个 NaN + 一个 12」下的返回值 → `for: 5m` 状态机在 NaN 打断时的行为。
+
+另：`D:/tmp/nan-probe.om` 与 `company-rag-agent/target/nan-probe.om` 是该实验的探针文件，
+前者在仓库外、后者在 `target/` 下，均不参与构建，已不再被引用。
+
+#### 建议 2：`initialDelay` 仍是硬编码 30s，但未提为配置项
+
+`ApprovalProperties` 至今没有 `initialDelay` / `converge-interval-seconds` 字段。本轮之后，
+「首轮时机」已由 Ready 事件决定，调 `initialDelay` 不再能解决盲区，故优先级显著下降；
+保留硬编码可少一个需要文档同步的旋钮。**不建议**再加一个语义与 Ready 补跑重叠的配置项。
+
+### 6. 计划文档与 runbook 的同步落点
+
+| 位置 | 改动 |
+|---|---|
+| runbook 6.2 第 15 条 | 🟡 → ✅，写明修法、选型理由、修复前后实测数字 |
+| runbook 4.1 聚合口径红框 | 原「遗留：整批同时重启的 30s 窗口…」后追加闭合标注并指向 §37（原文保留） |
+| runbook 4.1 `avg()` 条目 | 补一句「盲区已闭合，但 `avg()` 仍会因新实例稀释真值，结论不变」，避免被误读为 `avg()` 重新可用 |
+| 本节（§36 剩余缺口） | 「启动 30s 的 gauge 盲区」划掉并指向 §37 |
+
+`prometheus-rules.yml` **本轮零改动**，复跑
+`docker run -i --entrypoint promtool prom/prometheus:v2.53.1 check rules /dev/stdin < prometheus-rules.yml`
+→ `SUCCESS: 12 rules found`（确认没有把 `max()` 改回裸序列）。
+
+### 7. 剩余缺口（v37）
+
+- ~~启动 30s 的 gauge 盲区（§34 警告 1）~~ → **本节已修**。
+- runbook 6.1 第 11 / 12 / 13 条真机缺陷（workflow start 500 有副作用、checkpoint 双套索引、
+  sessionId 特殊字符 400 + `/chat` 白名单缺失）—— 待逐项判定「修复」或「登记不修」。
+- IT 白名单双处人工同步（§35 警告 1）。
+- **本节新增**：`mvn -pl company-rag-bootstrap package` 假成功（警告 1），走查脚本尚未把
+  「`clean package` + 嵌套 jar 时间戳校验」固化进去。
+- **本节新增**：DB 抖动时积压 Gauge 退回 0.0（警告 2），属既有语义，未在本轮裁决范围内。
+- 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`（内含 force push，仍未删）。
+  `scripts/tmp-multi-toolcall.sh` 与 `scripts/tmp-inspect-ckpt.py` 已在 §35 实测为**不存在**，
+  文档记录待订正。

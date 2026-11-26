@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.lang.reflect.Constructor;
@@ -17,8 +19,10 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -68,6 +72,7 @@ class ToolApprovalConvergerTest {
 
     @AfterEach
     void tearDown() {
+        converger.stop();
         TenantContext.clear();
     }
 
@@ -296,5 +301,68 @@ class ToolApprovalConvergerTest {
         converger.start();
 
         verify(redissonClient, never()).getLock(anyString());
+    }
+
+    // ---------- 启动 30s 积压盲区（§34 警告 1 / runbook 6.2 第 15 条） ----------
+
+    @Test
+    void convergeOnceOnReady_refreshesBacklogWithoutWaitingFirstScheduledRound() throws Exception {
+        when(jdbcTemplate.queryForList(anyString(), eq(String.class))).thenReturn(List.of("tenant_acme"));
+        when(tenantMapper.selectOne(any())).thenReturn(tenant(1001L, "tenant_acme"));
+        when(mapper.selectList(any())).thenReturn(List.of());
+        when(mapper.selectCount(any())).thenReturn(9L);
+
+        converger.start();
+        // 盲区起点：周期任务首轮还要等 30s，此刻 Gauge 仍是构造期初值 0.0
+        assertEquals(0.0, backlogGauge(), "start() 后 Gauge 应保持构造期初值 0.0");
+
+        converger.convergeOnceOnReady();
+
+        // 盲区闭合：不等 30s，readiness 转绿那一轮就把 DB 真值 9 报出去。
+        // 若把首轮延迟改回唯一来源（删掉 Ready 补跑），本断言会在超时后仍以 0.0 转红。
+        assertEquals(9.0, awaitBacklog(9.0), "Ready 补跑后 Gauge 应等于 DB 真值 9");
+    }
+
+    @Test
+    void convergeOnceOnReady_isWiredToApplicationReadyEvent() throws Exception {
+        // 只测方法自身不构成防线：注解一旦被删，生产上永远不会调用它，盲区原样回归。
+        EventListener listener = ToolApprovalConverger.class
+                .getMethod("convergeOnceOnReady")
+                .getAnnotation(EventListener.class);
+        assertNotNull(listener, "convergeOnceOnReady 必须挂 @EventListener，否则无人调用");
+        assertArrayEquals(new Class<?>[]{ApplicationReadyEvent.class}, listener.value(),
+                "必须绑 ApplicationReadyEvent：更早的事件点建表迁移尚未执行");
+    }
+
+    @Test
+    void convergeOnceOnReady_whenDisabled_doesNotTouchDatabase() {
+        props.setEnabled(false);
+
+        converger.start();
+        converger.convergeOnceOnReady();
+
+        // 开关关闭时没建调度器，补跑必须整体跳过，否则会在未启用审批的部署里白扫一遍库
+        verify(jdbcTemplate, never()).queryForList(anyString(), eq(String.class));
+    }
+
+    /** 读积压 Gauge 当前值。 */
+    private double backlogGauge() {
+        return meterRegistry.get(ToolApprovalMetrics.PENDING_BACKLOG).gauge().value();
+    }
+
+    /**
+     * 轮等待待目标值出现（Ready 补跑是提交给调度器异步执行的）。
+     *
+     * <p>刻意用短轮询而非引入 awaitility：等待上限 5s 远小于生产首轮延迟 30s，
+     * 因此「等得到」本身就证明该轮不是周期任务跑出来的。
+     */
+    private double awaitBacklog(double expected) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5_000L;
+        double value = backlogGauge();
+        while (value != expected && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+            value = backlogGauge();
+        }
+        return value;
     }
 }

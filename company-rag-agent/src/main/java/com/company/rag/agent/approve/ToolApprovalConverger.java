@@ -8,6 +8,8 @@ import com.company.rag.tenant.model.Tenant;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -87,6 +89,32 @@ public class ToolApprovalConverger {
         });
         scheduler.scheduleWithFixedDelay(this::converge, 30, 30, TimeUnit.SECONDS);
         log.info("[APPROVAL] 超时收敛器启动：超时阈值 {}s", props.getTimeoutSeconds());
+    }
+
+    /**
+     * readiness 转绿后立即补跑一轮收敛，闭合「启动 30s 积压盲区」（计划文档 §34 警告 1 / runbook 6.2 第 15 条）。
+     *
+     * <p>原缺陷：积压 Gauge 在 {@link ToolApprovalMetrics} 构造期注册、初值 0.0，而 {@link #start()} 的
+     * {@code scheduleWithFixedDelay} 首轮延迟 30s。实例在 readiness 转绿（实测约 21s）后的 30s 窗口内
+     * 上报 0.0，DB 真值可能很高；整批同时重启时 {@code max()} 同样为 0，
+     * {@code CompanyRagApprovalBacklogHigh} 在该窗口内完全静默（且会把已经累计中的 {@code for: 5m} 打回）。
+     *
+     * <p><b>为什么挂 {@link ApplicationReadyEvent} 而不是把 initialDelay 改成 0</b>：
+     * {@code tool_approval_request} 的建表/加列迁移 {@code migrateToolApprovalTable} 是
+     * {@code ApplicationRunner}，在容器 refresh 之后才执行；{@code @PostConstruct} 期全新库上该表
+     * 可能还不存在，首轮会查不到表并把积压误置 0。Ready 事件在全部 Runner 跑完之后发布，
+     * 此时表结构必然就绪。
+     *
+     * <p><b>为什么用 {@code execute} 提交而不是直接调用</b>：Ready 事件的监听器同步跑在主启动线程上，
+     * 直接调用会让一轮 DB 扫描阻塞启动收尾；提交给同一个单线程调度器既异步执行，又与 30s 周期任务
+     * 天然串行（同实例内不会并发收敛）。跨实例仍由 {@code convergeWithLock} 的租户锁互斥。
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void convergeOnceOnReady() {
+        if (scheduler == null) {
+            return; // 总开关关闭时未建调度器，与 start() 同口径
+        }
+        scheduler.execute(this::converge);
     }
 
     /**
