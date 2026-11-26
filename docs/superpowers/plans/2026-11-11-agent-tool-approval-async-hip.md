@@ -4312,3 +4312,61 @@ docker run --entrypoint sh prom/prometheus:v2.53.1 -c \
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`（内含 force push，仍未删）。
   `scripts/tmp-multi-toolcall.sh` 与 `scripts/tmp-inspect-ckpt.py` 已在 §35 实测为**不存在**，
   文档记录待订正。
+
+## §38 计划文档 v38：runbook 6.1 第 11 条 **已修复**（start HTTP 契约 + 幂等键）
+
+### 1. 缺陷与裁决
+
+`POST /api/workflow/{graphId}/start` 返回 500（真机）/ 406（standalone MockMvc），但实例、
+审批单、checkpoint 副作用已全部落库。根因两层：
+
+1. `WorkflowResult` 访问器是 `interrupted()` 这类非 JavaBean 命名，Jackson 视为零可序列化
+   属性 → 消息转换期 `HttpMediaTypeNotAcceptableException`。controller 直接返回裸对象还违反
+   铁律 R4（REST API 必须返回 `R<T>`）。
+2. 状态码与副作用不一致 → 调用方按失败重试 → 每次重试新建一条 RUNNING 实例 + 重复审批单。
+
+用户裁决：契约修复与幂等**一起修**，加幂等键。
+
+### 2. 实施
+
+| 文件 | 改动 |
+|------|------|
+| `WorkflowResult` | `@JsonProperty` 显式声明 `interrupted/instanceId/taskId`；`@JsonGetter("output")` 把 `NodeOutput` 收敛为 `__final_output__` 文本（框架类同样零属性，直接序列化只会得到空对象） |
+| `WorkflowController.start` | 返回 `R<WorkflowResult>`（R4）；新增可选请求头 `X-Idempotency-Key` 透传服务层 |
+| `WorkflowInstanceService.start(graphId, init, idempotencyKey)` | 新重载；2 参旧签名委托为 `key=null`，`DocPublishSubmitGuard`/`WorkflowTool` 等内部调用方零改动。键命中直接 `replay()` 返回现状（INTERRUPTED 回读在途 PENDING 审批单 id），**绝不重跑图**；`insert` 撞 `DuplicateKeyException` 后回查，命中按幂等成功、未命中原样上抛（不伪装成功） |
+| `WorkflowInstance` / `WorkflowInstanceMapper` | 新增 `idempotencyKey` 字段 + `selectByIdempotencyKey`（不带 tenant_id 条件，与全类同构，隔离靠 search_path + RLS） |
+| `WorkflowDdl` + `sql/init.sql` + 新增 `V9__workflow_instance_idempotency_key.sql` | `ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)` + **部分**唯一索引 `WHERE idempotency_key IS NOT NULL`（NULL 不受约束，未带键的启动保持原语义）；与 `idx_*_wf_task_pending_doc` 同一手法——全仓无 RLock，「查后插」只能靠 DB 唯一约束兜竞态 |
+
+**幂等语义边界（有意为之）**：键代表「同一次提交」。首次提交 FAILED 时，重试同键返回那个失败
+实例而不是重跑；要重跑须换新键。终态实例不回放 output（output 在 checkpoint，重放语义只保证
+不重复起单）。
+
+**风险说明（DB）**：V9 对 `workflow_instance` 全租户补列 + 建索引，均为 `IF NOT EXISTS` 幂等；
+存量行该列为 NULL，不受部分索引约束，无回填需求。生产环境启动兜底会因非属主降级为 warn，
+**必须由 DBA 以 superuser 手工执行 V9**（同 V7 的约束，已写入脚本头注释）。
+
+### 3. 验证（窄范围真实运行）
+
+- 红基线（修复前，standalone MockMvc 走真实 HttpMessageConverter 链）：
+  `mvn -o -pl company-rag-workflow test -Dtest=WorkflowControllerStartHttpTest` →
+  `Status expected:<200> but was:<406>`，日志 `HttpMediaTypeNotAcceptableException:
+  No acceptable representation`，复现真机 500 同源。
+- 绿：`WorkflowControllerStartHttpTest`(3) + `WorkflowStartIdempotencyTest`(3) →
+  `Tests run: 6, Failures: 0` ；`WorkflowDdlTest`(9) 含新增索引断言上下文全绿；
+  `company-rag-web` compile 通过（2 参委托兼容）。
+- 变异判别力 1：删 `@JsonProperty("interrupted")` → 重编译后 2 条红
+  （`No value at JSON path "$.data.interrupted"`）→ 恢复绿。
+  **踩坑记录**：第一次变异没红，原因是 Maven 增量编译未感知改动、跑了旧 class（13:59 的
+  class vs 14:02 的源码）；变异验证必须 `clean test` 或核对 `target/classes` 时间戳。
+- 变异判别力 2：幂等命中分支加 `&& false` → `existingKey_returnsInflightInstanceWithoutRerun`
+  红（`IllegalState ensure checkpoint tables failed`——走进了重跑路径）→ 恢复绿。
+- 未跑全仓套件（按验证窄范围约束）。
+
+### 4. 剩余缺口（v38）
+
+- runbook 6.1 第 12 条（checkpoint 双套索引 + 重启 `already exists`）、第 13 条
+  （`/chat` 白名单缺失 + 探针残留清理；13a 路径段问题登记不修）—— 本节之后逐项处理。
+- IT 白名单双处人工同步（§35 警告 1）。
+- `mvn -pl company-rag-bootstrap package` 假成功（§37 警告 1）。
+- DB 抖动时积压 Gauge 退回 0.0（§37 警告 2）。
+- 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。

@@ -223,6 +223,8 @@ CREATE TABLE IF NOT EXISTS workflow_definition (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_def_graph_id ON workflow_definition (graph_id);
 ALTER TABLE workflow_instance ADD COLUMN IF NOT EXISTS origin_session_id VARCHAR(128);
 ALTER TABLE workflow_instance ADD COLUMN IF NOT EXISTS origin_user_id BIGINT;
+ALTER TABLE workflow_instance ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_inst_idempotency ON workflow_instance (idempotency_key) WHERE idempotency_key IS NOT NULL;
 ALTER TABLE workflow_definition ENABLE ROW LEVEL SECURITY;
 ALTER TABLE workflow_definition FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_wf_definition ON workflow_definition;

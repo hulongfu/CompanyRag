@@ -1530,6 +1530,18 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
      不覆盖本手动执行通道**，故 V7 文本本身只能靠该守卫测试 + 人工预检兜住。
    - 注意：V7 全量是 DDL（无 DML 回填），因此**整个文件都依赖 superuser**，不存在「应用身份也能跑完」的部分。
 
+## 部署依赖（2026-11-27 工作流启动幂等键上线清单，§38）
+
+1. **生产环境必须由 DBA 以 superuser 执行 `sql/migrations/V9__workflow_instance_idempotency_key.sql`**
+   （`workflow_instance` 补 `idempotency_key VARCHAR(128)` 列 + 部分唯一索引
+   `idx_<schema>_wf_inst_idempotency ... WHERE idempotency_key IS NOT NULL`）。
+   - 原因同 V7：Flyway 被 exclude，启动 runner 以非属主身份执行 DDL 会被降级为 warn 不落地。
+   - 后果（不执行时）：`start` 携带 `X-Idempotency-Key` 时首次 insert 即报
+     `column "idempotency_key" of relation "workflow_instance" does not exist`（42703）；
+     不带该头的调用不受影响。
+   - 结构单一来源仍是 `WorkflowDdl`（与 `sql/init.sql`、V9 三处一致，由 `WorkflowDdlTest` 守卫）；
+     幂等索引为**部分**唯一索引，存量行该列为 NULL 不受约束，无回填需求，重复执行幂等。
+
 ---
 
 ### Git Push #27

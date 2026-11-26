@@ -415,11 +415,18 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     该测试 3 条全部转红（并复现同一条 WARN），恢复修复后转绿。
     注：`scripts/check-alert-metrics.sh` 仍只校验家族名，抓不到本类缺陷；
     防线由上述单测承担，不要指望该脚本。
-11. 🟡 **`POST /api/workflow/{graphId}/start` 返回 500，但业务副作用已经发生**。
+11. ✅ **`POST /api/workflow/{graphId}/start` 返回 500，但业务副作用已经发生** → **已修复（v38，详见计划文档 §38）**。
     `WorkflowResult` 没有 Jackson 可序列化属性 → `HttpMediaTypeNotAcceptableException:
     No acceptable representation`。实测 HTTP 500 的同时，DB 已生成 `flow` 审批单 `#20`
     （`instance_id=22`），checkpoint 也写了 3 条。**调用方看到失败、实际已建流程**，
     重试会产生重复实例，属对外契约与幂等风险。
+    **闭合说明（v38）**：`WorkflowResult` 用 `@JsonProperty`/`@JsonGetter` 显式声明 HTTP 属性，
+    `start` 改为返回 `R<WorkflowResult>`（铁律 R4）；并新增可选请求头 `X-Idempotency-Key` ——
+    键命中直接回放现状不重跑图，并发靠 `workflow_instance` 上的**部分唯一索引**兜竞态
+    （`DuplicateKeyException` 回查回放）。验证：standalone MockMvc 红基线复现 406/
+    `No acceptable representation`，修复后 6 例全绿，两次变异判别力转红（详见 §38）。
+    **上线前置：DBA 以 superuser 执行 `sql/migrations/V9__workflow_instance_idempotency_key.sql`**，
+    否则带幂等键的调用会报列不存在（不带该头的调用不受影响）。
 12. 🟡 **checkpoint 索引被建了两套，且每次进程重启刷一条 `already exists` 异常**。
     框架 `PostgresSaver` 的索引 DDL 未用 `IF NOT EXISTS`（日志可见
     `CREATE INDEX idx_lg4jcheckpoint_thread_id ON GraphCheckpoint(thread_id);`）。实测

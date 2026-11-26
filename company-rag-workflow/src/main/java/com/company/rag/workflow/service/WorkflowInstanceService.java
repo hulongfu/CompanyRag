@@ -16,6 +16,7 @@ import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
 import com.company.rag.workflow.engine.WorkflowGraphRegistry;
 import com.company.rag.workflow.engine.WorkflowKeys;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -50,9 +51,34 @@ public class WorkflowInstanceService {
      * 就违反约束。预取后一次插入即完整，也省掉一次 updateById 往返。</p>
      */
     public WorkflowResult start(String graphId, Map<String, Object> initState) {
+        return start(graphId, initState, null);
+    }
+
+    /**
+     * 启动工作流（可带客户端幂等键）。
+     *
+     * <p><b>幂等语义（§38 第 11 条）</b>：{@code idempotencyKey} 非空时，「查 + 插」由列上的
+     * 部分唯一索引兜底（与 {@code idx_*_wf_task_pending_doc} 同一手法：全仓无 RLock，
+     * 查后插必有竞态）。命中已有实例时<b>直接返回该实例的现状，不重跑图</b>——重跑才是
+     * 缺陷本体（重复实例 + 重复审批单）。</p>
+     *
+     * <p>注意：幂等键代表「同一次提交」。若首次提交以 FAILED 收场，本方法会返回那个失败实例
+     * （{@code interrupted=false, output=null}）而不是重新起一条；要重跑请换新键。</p>
+     *
+     * @param idempotencyKey 客户端幂等键，空串按未携带处理
+     */
+    public WorkflowResult start(String graphId, Map<String, Object> initState, String idempotencyKey) {
         Long tenantId = TenantContext.getTenantId();
         if (tenantId == null) {
             throw new IllegalStateException("tenantId required for workflow start (WorkflowInstanceService)");
+        }
+
+        String key = (idempotencyKey == null || idempotencyKey.isBlank()) ? null : idempotencyKey.trim();
+        if (key != null) {
+            WorkflowInstance existing = instanceMapper.selectByIdempotencyKey(key);
+            if (existing != null) {
+                return replay(existing, key);
+            }
         }
 
         Long instanceId = instanceMapper.nextInstanceId();
@@ -66,9 +92,21 @@ public class WorkflowInstanceService {
         // 发起人回传定位：审批可能在别的请求/别的进程完成，届时只能靠实例上落库的 origin 字段找回会话
         inst.setOriginSessionId(TenantContext.getSessionId());
         inst.setOriginUserId(TenantContext.getUserId());
+        inst.setIdempotencyKey(key);
         inst.setCreatedAt(LocalDateTime.now());
         inst.setUpdatedAt(LocalDateTime.now());
-        instanceMapper.insert(inst);
+        try {
+            instanceMapper.insert(inst);
+        } catch (DuplicateKeyException e) {
+            // 并发同键：另一条请求已抢先落库。键非空时冲突只可能是幂等索引，回查后按幂等命中处理；
+            // 回查不到说明冲突来自别处（如主键），必须原样上抛，不能伪装成幂等成功。
+            WorkflowInstance raced = key == null ? null : instanceMapper.selectByIdempotencyKey(key);
+            if (raced == null) {
+                throw e;
+            }
+            log.info("幂等键并发命中 | key={} | instanceId={}", key, raced.getId());
+            return replay(raced, key);
+        }
 
         // 惰性编译并缓存单例图（S1'）+ 绑定 saver（R1：需租户上下文）
         CompiledGraph cg = registry.getOrCompile(graphId);
@@ -217,6 +255,31 @@ public class WorkflowInstanceService {
         m.put("interruptedAt", inst.getInterruptedAt());
         m.put("threadId", inst.getThreadId());
         return m;
+    }
+
+    /**
+     * 幂等命中：按已存在实例的现状重建返回结果，<b>绝不重跑图</b>。
+     *
+     * <p>INTERRUPTED 时回读该实例在途的 PENDING 审批单，让调用方拿到与首次提交一致的 taskId；
+     * 查不到待办（审批已完成或首跑未建单即崩溃）则 taskId 为 null，状态字段仍如实反映实例。</p>
+     */
+    private WorkflowResult replay(WorkflowInstance existing, String key) {
+        if ("INTERRUPTED".equals(existing.getStatus())) {
+            Long taskId = taskMapper.selectList(
+                            new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<WorkflowApprovalTask>()
+                                    .eq(WorkflowApprovalTask::getInstanceId, existing.getId())
+                                    .eq(WorkflowApprovalTask::getStatus, "PENDING")
+                                    .orderByDesc(WorkflowApprovalTask::getCreatedAt)
+                                    .last("LIMIT 1"))
+                    .stream().findFirst().map(WorkflowApprovalTask::getId).orElse(null);
+            log.info("幂等键命中在途实例 | key={} | instanceId={} | node={} | taskId={}",
+                    key, existing.getId(), existing.getCurrentNode(), taskId);
+            return WorkflowResult.interrupted(existing.getId(), existing.getCurrentNode(), taskId);
+        }
+        log.info("幂等键命中已终态实例 | key={} | instanceId={} | status={}",
+                key, existing.getId(), existing.getStatus());
+        // 终态实例不重跑也不回放 output（output 在 checkpoint 里，重放语义只保证「不重复起单」）
+        return WorkflowResult.completed(existing.getId(), null);
     }
 
     private void updateInstance(Long id, String status, String currentNode, String interruptedAt) {

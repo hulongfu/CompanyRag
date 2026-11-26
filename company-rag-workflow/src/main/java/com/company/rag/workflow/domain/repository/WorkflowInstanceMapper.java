@@ -3,6 +3,7 @@ package com.company.rag.workflow.domain.repository;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.company.rag.workflow.domain.model.WorkflowInstance;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
 @Mapper
@@ -15,4 +16,13 @@ public interface WorkflowInstanceMapper extends BaseMapper<WorkflowInstance> {
      */
     @Select("SELECT nextval('workflow_instance_id_seq'::regclass)")
     Long nextInstanceId();
+
+    /**
+     * 按幂等键查已存在的实例（§38 第 11 条）。
+     *
+     * <p>不带 tenant_id 条件：租户隔离由 search_path + RLS 策略兜底，与本类其它查询同构；
+     * 显式写 tenant_id 反而会掩盖「上下文丢失」这类真问题。</p>
+     */
+    @Select("SELECT * FROM workflow_instance WHERE idempotency_key = #{key} LIMIT 1")
+    WorkflowInstance selectByIdempotencyKey(@Param("key") String key);
 }

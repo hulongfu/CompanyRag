@@ -37,6 +37,7 @@
 | V6__document_approval_readability.sql | 2026-10-20 | 全部 `tenant_*`（审批两表 + 两列 + 部分唯一索引） | ✅ 是 |
 | V7__workflow_definition.sql | 2026-10-27 | 全部 `tenant_*`（`workflow_definition` 表 + 两列） | ✅ 是 |
 | V8__transfer_tenant_table_ownership.sql | 2026-11-05 | 全部 `tenant_*`（业务表属主 postgres → company_rag_app） | ❌ 必须手工（且只需执行一次） |
+| V9__workflow_instance_idempotency_key.sql | 2026-11-27 | 全部 `tenant_*`（`workflow_instance` 幂等键列 + 部分唯一索引） | ✅ 是 |
 
 ### V1__fix_tenant_isolation_security.sql
 

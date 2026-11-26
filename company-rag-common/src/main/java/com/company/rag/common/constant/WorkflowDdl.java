@@ -75,6 +75,13 @@ public final class WorkflowDdl {
             ALTER TABLE %1$s.workflow_instance ADD COLUMN IF NOT EXISTS origin_session_id VARCHAR(128);
             ALTER TABLE %1$s.workflow_instance ADD COLUMN IF NOT EXISTS origin_user_id BIGINT;
 
+            -- 客户端幂等键：重复 start 不得重复建实例（runbook 6.1 第 11 条）。
+            -- 用部分唯一索引而非全列唯一：未携带幂等键的启动为 NULL，Postgres 默认不约束 NULL，
+            -- 这类启动保持「每次一条新实例」的原语义。
+            ALTER TABLE %1$s.workflow_instance ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_%1$s_wf_inst_idempotency
+                ON %1$s.workflow_instance (idempotency_key) WHERE idempotency_key IS NOT NULL;
+
             ALTER TABLE %1$s.workflow_instance ENABLE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.workflow_instance FORCE ROW LEVEL SECURITY;
             ALTER TABLE %1$s.workflow_approval_task ENABLE ROW LEVEL SECURITY;

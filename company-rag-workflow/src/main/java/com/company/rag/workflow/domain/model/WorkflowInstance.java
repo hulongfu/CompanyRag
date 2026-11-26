@@ -30,4 +30,6 @@ public class WorkflowInstance {
     private String originSessionId;
     /** 发起人用户 ID */
     private Long originUserId;
+    /** 客户端幂等键（§38 第 11 条）；未携带幂等键启动时为 null，部分唯一索引不约束 NULL */
+    private String idempotencyKey;
 }
