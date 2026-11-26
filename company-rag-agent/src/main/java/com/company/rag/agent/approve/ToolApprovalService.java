@@ -131,7 +131,14 @@ public class ToolApprovalService {
      * @param threadId  业务键 {@code ag:{tenantId}:{UUID}}，对应 {@code GraphThread.thread_name}
      * @param query     挂起时的原始 query，续跑落库用
      * @return 落库后的审批单（含自增 id）
+     *
+     * <p><b>事务</b>：{@code resume_epoch} 由 {@code SELECT MAX(...)+1} 分配，必须与后续 insert
+     * 同事务，否则并发落单会拿到同一 epoch，抢占 SQL（按 epoch 圈定整轮）会跨轮误伤。
+     * <p><b>注意</b>：本方法必须经 Spring 注入的 bean 调用才生效；类内 {@code this.xxx()} 自调用
+     * 绕过代理，注解静默失效。生产链路一律走 {@link #createGraphRequests}，本方法仅供
+     * 单条落单场景（探针、测试、将来确需单条接入时）使用。
      */
+    @Transactional
     public ToolApprovalRequest createGraphRequest(String toolName,
                                                    Map<String, Object> params,
                                                    String sessionId,

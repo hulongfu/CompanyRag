@@ -640,6 +640,22 @@ class ToolApprovalServiceTest {
         verify(mapper, never()).insertIgnoreConflict(any());
     }
 
+    @Test
+    void graphInsertEntries_areTransactionalForEpochAllocation() throws NoSuchMethodException {
+        // §30 L-3：resume_epoch 由「SELECT MAX+1」分配，必须与 insert 同事务，否则并发落单
+        // 撞同一 epoch，抢占 SQL（按 epoch 圈整轮）会跨轮误伤。本类测试全部 POJO 构造、
+        // 不经 Spring 代理，注解在单测里不生效，因此这里守的是「注解存在」这一装配不变式。
+        assertThat(ToolApprovalService.class
+                .getMethod("createGraphRequests", List.class, String.class, String.class, String.class)
+                .isAnnotationPresent(org.springframework.transaction.annotation.Transactional.class))
+                .as("整批入口必须保持 @Transactional").isTrue();
+        assertThat(ToolApprovalService.class
+                .getMethod("createGraphRequest", String.class, Map.class, String.class,
+                        String.class, String.class, String.class)
+                .isAnnotationPresent(org.springframework.transaction.annotation.Transactional.class))
+                .as("单条入口必须保持 @Transactional（L-3 关闭项）").isTrue();
+    }
+
     /**
      * 异常：批次内任一条落单失败必须整体抛出。
      * 若吞掉继续，前端会收到「卡片数 &gt; 审批单数」的半批状态，缺单那张卡永远决策不了。

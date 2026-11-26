@@ -78,10 +78,14 @@ public interface ToolApprovalRequestMapper extends BaseMapper<ToolApprovalReques
      * <p>{@code COALESCE} 兜两类行：存量行（该列上线前为 NULL）与 SYNC 单（不参与轮次语义）。
      * 无任何单时返回 0，故首轮落单的 epoch 为 1。
      *
-     * <p>调用点在 GRAPH 落单事务内（{@code createGraphRequests} 的 {@code @Transactional}）：
-     * 与后续 insert 同事务，同一轮的整批单才会共用一个 epoch。单条入口
-     * {@code createGraphRequest} 没有事务包裹，并发挂起时可能与另一批拿到同一 epoch；该情形下
-     * 两批单会被当作同一轮判定（抢占要求该轮全部单可抢），不会放大成「同一工具执行两次」。
+     * <p>调用点均在 GRAPH 落单事务内（{@code createGraphRequests} 与 {@code createGraphRequest}
+     * 的 {@code @Transactional}）：与后续 insert 同事务，同一轮的整批单才会共用一个 epoch，
+     * 并发挂起也不会拿到同一 epoch。
+     *
+     * <p><b>残留窗口（如实登记）</b>：READ COMMITTED 下「同事务内 {@code SELECT MAX+1} 再 insert」
+     * 并不能完全杜绝两事务取到同一 MAX —— 真正兜住并发撞号的是 {@code (tenant_id, tool_call_id)}
+     * 唯一索引 + 抢占 SQL 要求「该轮全部单可抢」；epoch 相等的两批会被当作同一轮判定，
+     * 不会放大成「同一工具执行两次」。
      */
     @Select("""
             SELECT COALESCE(MAX(resume_epoch), 0) FROM tool_approval_request
