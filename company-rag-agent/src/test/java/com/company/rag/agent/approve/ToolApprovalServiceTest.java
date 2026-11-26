@@ -93,7 +93,9 @@ class ToolApprovalServiceTest {
                 ToolApprovalMetrics.OUTCOME_SUCCESS));
         assertEquals(0.0, counter(ToolApprovalMetrics.RESUME_OUTCOME, "outcome",
                 ToolApprovalMetrics.OUTCOME_FAILED));
-        assertNotNull(meterRegistry.find(ToolApprovalMetrics.WAIT_DURATION).timer());
+        // 必须按 mode 精确取序列：wait_duration 家族只有带 mode 标签的序列，裸名查询会命中多条
+        assertNotNull(meterRegistry.find(ToolApprovalMetrics.WAIT_DURATION)
+                .tag("mode", ToolApprovalService.MODE_SYNC).timer());
         assertNotNull(meterRegistry.find(ToolApprovalMetrics.RESUME_ATTEMPTS).summary());
         // 积压是 Gauge：不注册的话 agent_approval_pending 序列压根不存在，CompanyRagApprovalBacklogHigh 永不触发
         assertEquals(0.0, meterRegistry.get(ToolApprovalMetrics.PENDING_BACKLOG).gauge().value());
@@ -150,7 +152,9 @@ class ToolApprovalServiceTest {
         assertEquals(1.0, counter(ToolApprovalMetrics.DECISIONS,
                 "mode", ToolApprovalService.MODE_GRAPH,
                 "decision", ToolApprovalMetrics.DECISION_APPROVED));
-        assertEquals(1L, meterRegistry.get(ToolApprovalMetrics.WAIT_DURATION).timer().count());
+        // 按 mode 精确取：家族内三个带标签 Timer 并存，裸名查询返回哪一个取决于注册顺序
+        assertEquals(1L, meterRegistry.get(ToolApprovalMetrics.WAIT_DURATION)
+                .tag("mode", ToolApprovalService.MODE_GRAPH).timer().count());
     }
 
     @Test

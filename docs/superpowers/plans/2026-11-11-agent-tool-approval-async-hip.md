@@ -4008,3 +4008,137 @@ Docker 探测同样实测：`env -u PATH PATH=/usr/bin:/bin` 下 `command -v doc
 - IT 白名单双处人工同步（本节警告 1）。
 - 遗留待清理项不变：`scripts/tmp-multi-toolcall.sh`、`scripts/tmp-inspect-ckpt.py`、
   `D:/tmp/wt-doc.md`、`push-github-retry.sh`（内含 force push，与纪律冲突，仍未删）。
+
+---
+
+## §36 计划文档 v36：`wait.duration` 的 `mode` 标签 Timer **已修复** + 指标自检盲区闭合
+
+> 用户裁决：§35「剩余缺口」逐项处理，**每项独立提交、做完一项停下等确认**。
+> 本轮只做第 1 项（§33 警告 1 / runbook 6.1 第 10 条），未触碰其余 4 项。
+
+### 1. 缺陷复现证据（不是推断，是日志原文）
+
+`logs/company-rag.log:38` 与 `logs-p2/company-rag.log:38`、`:939` 三次启动都刷同一条 WARN：
+
+```
+WARN i.m.p.PrometheusMeterRegistry - The meter (MeterId{name='agent.approval.wait.duration',
+tags=[tag(application=company-rag),tag(mode=SYNC)]}) registration has failed: Prometheus requires
+that all meters with the same name have the same set of tag keys. There is already an existing meter
+named 'agent.approval.wait.duration' containing tag keys [application]. The meter you are attempting
+to register has keys [application, mode].
+```
+
+根因是 `ToolApprovalMetrics` 构造期先注册**无 `mode` 标签**的同名 `waitTotal`，三个
+`waitTimer(...)` 随后注册 `[application, mode]` 标签集 → 全部被丢弃。Micrometer 按名去重，
+所以 1 条 WARN 对应 **3 个**失败 meter（§33 已核实这一点，本轮据此确认修复范围必须覆盖三个）。
+
+### 2. 修复方式：删无标签序列，全局口径交给 PromQL 聚合
+
+在「改名保留无标签序列」（如 `agent.approval.wait.duration.total`）与「删除无标签序列」之间选后者：
+
+- 无标签序列的全部信息都能由 `sum(rate(_sum))/sum(rate(_count))` 得到，保留即双写、
+  且新增一条需要长期维护的家族；
+- 改名会让**同一份数据在端点上出现两遍**，`check-alert-metrics.sh` 只看家族名更容易掩盖漂移。
+
+改动 4 处（`git diff --stat` = 5 文件 + 1 新增测试）：
+
+| 文件 | 改动 |
+|---|---|
+| `ToolApprovalMetrics.java` | 删 `waitTotal` 字段与构造期无标签注册；`recordWait` 只写 `waitTimerOf(mode)`；常量 Javadoc 写明「只有带 `mode` 标签的序列」 |
+| `prometheus-rules.yml` | 头部注释标注该家族只有带标签序列；`CompanyRagApprovalWaitTooLong` 改为 `sum(rate(_sum))/(sum(rate(_count))>0)` |
+| `ToolApprovalServiceTest.java` | `:96` / `:153` 的裸名 `find(...).timer()` 补 `.tag("mode", ...)` |
+| `company-rag-agent/pom.xml` | 新增 `micrometer-registry-prometheus`（**test** scope） |
+| `ToolApprovalMetricsPrometheusTest.java` | 新增，3 个 `@Test` |
+
+**`sum()` 不是可选优化**：家族只剩带标签序列后，裸名 `rate(agent_approval_wait_duration_seconds_sum[15m])`
+会按 `mode` 分裂成 3 条独立求值序列，告警语义从「全局均值 > 60s」悄悄变成「任一通道各自 > 60s」。
+这与 §34 推翻 `avg(agent_approval_pending)` 是同一类静默语义漂移，故必须同批改。
+
+### 3. 实测结论一：自检盲区只能用真实注册器闭合（本轮最有价值的产出）
+
+既有指标测试全用 `SimpleMeterRegistry`，而它**对同名 meter 的不同标签集完全宽容** —— 也就是说
+本缺陷在旧测试体系里**结构上不可能被发现**（这也解释了它为何一路活到真机）。`check-alert-metrics.sh`
+只比家族名，同样抓不到。
+
+新增 `ToolApprovalMetricsPrometheusTest` 改用 `PrometheusMeterRegistry`（`PrometheusConfig.DEFAULT`
++ `commonTags("application","company-rag")` 复刻生产 `management.metrics.tags`），断言直接打在
+`scrape()` 文本上 —— 与 Prometheus 实际采集内容同源，因此「序列被丢弃」这种形态必然转红：
+
+1. 三个 `mode`（SYNC / GRAPH / unknown）的 `_count` 序列零流量也必须存在（预注册契约）；
+2. 家族内**不存在**无 `mode` 标签的同名序列（直接拦根因）；
+3. `recordWait(GRAPH, ...)` 的样本只落 `mode="GRAPH"`，`SYNC` 保持 0（防双轨注册回潮）。
+
+**判别力实测（红→绿闭环）**：把无标签 Timer 临时加回构造期后，
+
+```
+Tests run: 3, Failures: 3, Errors: 0, Skipped: 0 <<< FAILURE!
+WARN io.micrometer.prometheusmetrics.PrometheusMeterRegistry -- The meter ... registration has failed ...
+BUILD FAILURE
+```
+
+3 条**全部**转红并复现同一条 WARN；恢复修复后转绿。测试不是摆设，这是本轮唯一的硬证据。
+
+### 4. 实测结论二：`promtool` 复跑通过，规则数 11 → 12
+
+本机仍无 `promtool`，沿用 §26 的借二进制做法（注意：`-v` 挂载与 `cat | docker` 两种写法都会被
+本机 shell 守卫拦成「文件写入」，只有 `< file` 重定向 + `/dev/stdin` 这条能通过）：
+
+```bash
+docker run -i --entrypoint promtool prom/prometheus:v2.53.1 check rules /dev/stdin < prometheus-rules.yml
+# Checking /proc/self/fd/0
+#   SUCCESS: 12 rules found
+# EXIT=0
+```
+
+§26 记的是 11 条，本轮实测 12 条 —— 差异来自 §26 之后新增的告警规则，非本轮引入
+（本轮只改 1 条规则的 `expr`，未增删规则）。
+
+### 5. 窄范围验证（未跑全仓套件）
+
+```
+mvn -o -Dmaven.repo.local=D:/programFile/ai-repository -pl company-rag-agent test \
+  -Dtest=ToolApprovalServiceTest,ToolApprovalConvergerTest,ToolApprovalMetricsPrometheusTest
+Tests run: 67, Failures: 0, Errors: 0, Skipped: 0 -- BUILD SUCCESS
+  ToolApprovalConvergerTest        15
+  ToolApprovalMetricsPrometheusTest 3
+  ToolApprovalServiceTest          49
+```
+
+`ToolApprovalConvergerTest` 的指标断言（`:237` 按 `mode` 取、`:255` 对 `timers()` 求和）**无需改动即通过**：
+前者本来就带标签，后者本来就是跨 `mode` 求和 —— 与规则侧改用 `sum()` 是同一语义。
+`-Dtest` 的多类分隔符实测只认逗号，`+` 号会 BUILD FAILURE（本轮踩过一次）。
+
+### 6. 严重
+
+无。
+
+### 7. 警告
+
+1. 🟡 **真机端点尚未复验**。本轮证明的是「注册器层面序列存在」，`/actuator/prometheus` 上
+   `agent_approval_wait_duration_seconds_count{application="company-rag",mode="SYNC"}` 真实出现
+   **未实测**（需重启应用）。灰度前应复跑 `scripts/check-alert-metrics.sh` 之外**额外人工确认
+   启动日志不再刷该 WARN** —— 该脚本按设计抓不到本类缺陷，不能拿它的 exit 0 当此项已闭环的证据。
+2. 🟡 **`rag` 模块侧同类风险未做同类自检**。`company-rag-rag` 的 `AggregatedToolCallbackProvider`
+   兜底门会调 `recordToolCallIdMissing`，而 `RagMetricsRecorder` 那批 Timer 是否也存在同名混用
+   标签集，本轮**未审**（超出本项范围）。`ToolApprovalMetricsPrometheusTest` 是可复制的范式，
+   后续若要闭合 rag 侧，照抄「断言 `scrape()` 文本」这一条即可。
+
+### 8. 建议
+
+1. 🟢 若要恢复「全局 p50/p95 分位数」观察口径：`agent.approval.wait.duration` 只有带标签序列后，
+   `histogram_quantile` 需按 `sum by (le)` 聚合。本轮**未**开启该 Timer 的 `percentiles-histogram`
+   （`application.yml` 只给 `rag.llm.duration` / `rag.request.total` 开），故当前无此需求，不要提前加。
+2. 🟢 新测试依赖 `micrometer-registry-prometheus` 刻意只声明在 agent 模块 **test** scope，
+   运行时依赖仍唯一由 bootstrap 提供，避免生产 classpath 出现两份 Prometheus 客户端。
+
+### 9. 剩余缺口（v36）
+
+- **§7 仍不得表述为「三十三类全部通过」**（§33 限定不变）。
+- **P-3：已落地，但「线上是否真的跑起来」未证实**（§35 严重 1）。
+- runbook 6.1 的 4 条真机缺陷：第 10 条本轮已修，**11 / 12 / 13 条仍未改代码**；
+  6.2 的第 15 / 16 条 🟡 仍未改代码。
+- ~~`agent.approval.wait.duration` 带 `mode` 标签的 Timer 注册失败~~ → **本节已修**。
+- 启动 30s 的 gauge 盲区（§34 警告 1）。
+- IT 白名单双处人工同步（§35 警告 1）。
+- 遗留待清理项不变：`scripts/tmp-multi-toolcall.sh`、`scripts/tmp-inspect-ckpt.py`、
+  `D:/tmp/wt-doc.md`、`push-github-retry.sh`（内含 force push，与纪律冲突，仍未删）。

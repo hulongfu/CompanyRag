@@ -260,7 +260,7 @@ Checking /proc/self/fd/0
 | `agent_approval_requests_created_total{mode}` | 待审批单创建数（按通道） | 随流量平稳增长 | `mode="graph"` 恒 0 → 高危工具集合为空，检查 `high-risk-tools` 配置与工具 `requiresApproval()`；陡增 → 模型在反复重试同一工具，先查执行失败原因（§19 技能脚本路径类问题就表现为审批单增殖） |
 | `agent_approval_decisions_total{decision}` | 生效决策数 | `approved`/`rejected` 为主 | `decision="timeout"` 占比 > 0.5（告警 `CompanyRagApprovalTimeoutRateHigh`）→ 审批基本没人看，链路形同虚设，先解决值班而非调参 |
 | `agent_approval_pending` | 当前 PENDING 总数，收敛器每 30s 刷新 | < 10 | > 10 持续 5m（`CompanyRagApprovalBacklogHigh`）→ 审批积压，120s 后会被自动拒绝 |
-| `agent_approval_wait_duration_seconds_{sum,count}` | PENDING 落单 → 决策落地均时 | 均值 < 60s | 均值 > 60（`CompanyRagApprovalWaitTooLong`）→ 等待已被超时截断，等价于「审批没人及时看」 |
+| `agent_approval_wait_duration_seconds_{sum,count}{mode}` | PENDING 落单 → 决策落地均时（**只有带 `mode` 标签的序列**，全局曲线须 `sum()` 聚合） | 均值 < 60s | 均值 > 60（`CompanyRagApprovalWaitTooLong`）→ 等待已被超时截断，等价于「审批没人及时看」 |
 | `agent_approval_resume_attempts_{sum,count}` | 续跑尝试次数分布（已按 `resume_epoch` 划断） | 均值 ≈ 1 | 均值 > 2（`CompanyRagApprovalResumeAttemptsHigh`）→ 同一轮真在反复失败，查 checkpoint 与工具执行日志 |
 | `agent_approval_resume_outcome_total{outcome}` | 续跑结果 | `success` 为主 | `failed` 10m 内 ≥ 3（critical）→ 用户侧表现为「批了但没执行」，**立即回滚** |
 | `agent_approval_toolcall_id_missing_total` | GRAPH 放行缺 `toolCallId`、退化为按工具名匹配的次数（§30 L-7，与 warn 日志同源） | **恒 0**（探针已证明生产路径预期不触发） | 出现任意一次即触发 `CompanyRagApprovalToolCallIdMissing` → 拦截器装配或上游框架行为已变，放行精度降级（同名工具后续调用可能被前一次批准覆盖），立即排查，不得当噪声忽略 |
@@ -390,20 +390,26 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
 
 ### 6.1 真机走查新增登记（2026-11-26，详见计划文档 §33）
 
-以下 4 条均为本轮真机走查撞出的**真实缺陷**，代码均未改，放开前需逐项决策：
+以下 4 条均为本轮真机走查撞出的**真实缺陷**，登记时代码均未改；其中第 10 条已在 v36 修复（见该条），
+11 ~ 13 条仍待逐项决策：
 
-10. 🟡 **`agent.approval.wait.duration` 带 `mode` 标签的 Timer 注册失败**（启动 WARN）。
-    机制已核实到代码：`ToolApprovalMetrics.java:138` 先以**无 `mode` 标签**注册同名
-    `waitTotal`，`:256-259` 的 `waitTimer(...)` 再注册 `[application, mode]` 标签集，
-    与 Prometheus「同名 meter 标签集必须一致」冲突而被丢弃。因此 `waitSync` / `waitGraph` /
-    `waitUnknown` **三个带标签 Timer 全部无效**（WARN 只刷 1 条，是 Micrometer 按名去重，
-    不代表只有一个失败）。真实端点实测只有无标签序列：
-    `agent_approval_wait_duration_seconds_count{application="company-rag"} 8`。
-    `scripts/check-alert-metrics.sh` 只校验指标家族名，**抓不到**，属指标自检盲区。
-    影响：runbook 4.1 里任何「按 `mode` 看等待时长」的观察口径实际拿不到数据。
-    **影响面限定**：`prometheus-rules.yml:153-155` 的 `CompanyRagApprovalWaitTooLong`
-    用的正是**无标签**的 `_sum` / `_count`，因此**告警本身仍然有效**；坏掉的只是
-    「SYNC vs GRAPH 谁等得更久」这一层归因能力，不是漏报风险。
+10. ✅ **`agent.approval.wait.duration` 带 `mode` 标签的 Timer 注册失败** → **已修复（v36）**。
+    原缺陷机制：`ToolApprovalMetrics` 构造期先以**无 `mode` 标签**注册同名 `waitTotal`，
+    随后 `waitTimer(...)` 再注册 `[application, mode]` 标签集，与 Prometheus
+    「同名 meter 标签集必须一致」冲突而被整体丢弃 —— `waitSync` / `waitGraph` / `waitUnknown`
+    **三个带标签 Timer 全部无效**（WARN 只刷 1 条是 Micrometer 按名去重，不代表只有一个失败），
+    真实端点只剩 `agent_approval_wait_duration_seconds_count{application="company-rag"} 8`。
+    **修复方式（最小改动）**：删除无标签 `waitTotal`，家族只保留三个带 `mode` 标签的序列；
+    全局均值改由规则侧 `sum(rate(_sum)) / sum(rate(_count))` 聚合，语义等价。
+    `CompanyRagApprovalWaitTooLong` 已同步加上显式 `sum()` —— 家族只剩带标签序列后，
+    裸名表达式会按 `mode` 分裂成多条求值序列，告警语义会从「全局均值」悄悄变成
+    「每通道各自判断」，故该 `sum()` 是修复的必要组成而非可选优化。
+    **自检盲区已闭合**：新增 `ToolApprovalMetricsPrometheusTest`，改用真实
+    `PrometheusMeterRegistry` 并对 `scrape()` 文本断言三个 `mode` 序列存在、
+    且家族内不存在无 `mode` 标签的同名序列。判别力实测：把无标签 Timer 加回构造期后
+    该测试 3 条全部转红（并复现同一条 WARN），恢复修复后转绿。
+    注：`scripts/check-alert-metrics.sh` 仍只校验家族名，抓不到本类缺陷；
+    防线由上述单测承担，不要指望该脚本。
 11. 🟡 **`POST /api/workflow/{graphId}/start` 返回 500，但业务副作用已经发生**。
     `WorkflowResult` 没有 Jackson 可序列化属性 → `HttpMediaTypeNotAcceptableException:
     No acceptable representation`。实测 HTTP 500 的同时，DB 已生成 `flow` 审批单 `#20`

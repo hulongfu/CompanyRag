@@ -40,7 +40,12 @@ public class ToolApprovalMetrics {
     /** 续跑重试次数分布（每次抢占成功记录本轮是第几次尝试） */
     static final String RESUME_ATTEMPTS = "agent.approval.resume.attempts";
 
-    /** 审批等待时长：PENDING 落单 → 决策落地（单位秒） */
+    /**
+     * 审批等待时长：PENDING 落单 → 决策落地（单位秒），标签 {@code mode=SYNC|GRAPH|unknown}。
+     *
+     * <p>该指标<b>只有</b>带 {@code mode} 标签的序列，不存在无标签版本 —— 同名 meter 混用不同标签集
+     * 会被 Prometheus 注册器整体丢弃（见构造函数内注册处注释）。
+     */
     static final String WAIT_DURATION = "agent.approval.wait.duration";
 
     /** 当前待决策（PENDING）审批单总数，由超时收敛器每 30s 刷新一次（审批积压信号） */
@@ -95,7 +100,6 @@ public class ToolApprovalMetrics {
      */
     private volatile double pendingBacklog;
 
-    private final Timer waitTotal;
     private final Timer waitSync;
     private final Timer waitGraph;
     private final Timer waitUnknown;
@@ -134,10 +138,10 @@ public class ToolApprovalMetrics {
                 .description("当前待决策(PENDING)审批单数（审批积压）")
                 .register(meterRegistry);
 
-        // 无标签 Timer 供规则里的全局分位数直接引用；带 mode 标签的用于区分两条通道的等待差异
-        this.waitTotal = Timer.builder(WAIT_DURATION)
-                .description("审批等待时长（PENDING 落单到决策落地）")
-                .register(meterRegistry);
+        // 只注册带 mode 标签的三个 Timer，**不再注册无标签同名 Timer**：
+        // Prometheus 要求同名 meter 的标签集必须一致，无标签版本会与 [application, mode] 冲突，
+        // 导致三个带标签 Timer 全部注册失败（runbook 6.1 第 10 条）。全局均值改由规则侧
+        // sum(_sum)/sum(_count) 聚合得到，聚合语义等价。
         this.waitSync = waitTimer(meterRegistry, ToolApprovalService.MODE_SYNC);
         this.waitGraph = waitTimer(meterRegistry, ToolApprovalService.MODE_GRAPH);
         this.waitUnknown = waitTimer(meterRegistry, MODE_UNKNOWN);
@@ -233,7 +237,7 @@ public class ToolApprovalMetrics {
         if (millis < 0) {
             return;
         }
-        waitTotal.record(millis, TimeUnit.MILLISECONDS);
+        // 只记带 mode 标签的序列：全局曲线由 Prometheus 侧 sum() 聚合，代码里不再维护第二份同名 Timer
         waitTimerOf(mode).record(millis, TimeUnit.MILLISECONDS);
     }
 

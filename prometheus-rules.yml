@@ -12,7 +12,8 @@
 #   - agent_approval_decisions_total{mode,decision=approved|rejected|timeout}
 #   - agent_approval_resume_outcome_total{outcome=success|failed}
 #   - agent_approval_resume_attempts_{count,sum,max}
-#   - agent_approval_wait_duration_seconds_{count,sum}
+#   - agent_approval_wait_duration_seconds_{count,sum}（**只有带 mode 标签的序列**，
+#     全局曲线靠 sum() 聚合；无标签同名 meter 会因 Prometheus 标签集一致性约束被整体丢弃）
 #   - agent_approval_pending（Gauge，由超时收敛器每 30s 刷新）
 #   - agent_approval_toolcall_id_missing_total（GRAPH 放行缺 toolCallId、退化为按工具名匹配的次数）
 groups:
@@ -151,11 +152,14 @@ groups:
           description: "最近 15 分钟平均续跑尝试 {{ $value }} 次，接近上限 3。resume_attempts 已按审批轮次划断，偏高应优先按「同一轮反复真失败」排查 checkpoint 与工具执行日志。"
 
       # 审批等待时长 P50 超过超时阈值：等待时长已被超时截断，等价于「审批基本没人及时看」
+      # 必须显式 sum() 聚合：wait_duration 只有带 mode 标签的序列（无标签同名 meter 会被
+      # Prometheus 的标签集一致性约束整体丢弃），不写 sum() 时本表达式会按 mode 分裂成
+      # 多条独立求值序列，告警语义从「全局均值」变成「每个通道各自判断」。
       - alert: CompanyRagApprovalWaitTooLong
         expr: |
-          rate(agent_approval_wait_duration_seconds_sum[15m])
+          sum(rate(agent_approval_wait_duration_seconds_sum[15m]))
           /
-          (rate(agent_approval_wait_duration_seconds_count[15m]) > 0)
+          (sum(rate(agent_approval_wait_duration_seconds_count[15m])) > 0)
           > 60
         for: 15m
         labels:

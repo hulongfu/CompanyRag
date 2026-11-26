@@ -89,5 +89,13 @@
             <artifactId>postgresql</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- 指标注册自检：SimpleMeterRegistry 对「同名 meter 标签集不一致」完全宽容，
+             只有真实 Prometheus 注册器才会丢弃序列（runbook 6.1 第 10 条就是这么漏掉的），
+             故审批域指标测试必须用 PrometheusMeterRegistry（版本由 BOM 管理） -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>
