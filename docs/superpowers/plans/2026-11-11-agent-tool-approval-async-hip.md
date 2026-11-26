@@ -3585,3 +3585,129 @@ deny `:273`、审计投递 `:299`）。因此：
 - 单条 GRAPH 入口若将来接入生产，**硬前置**是补「并发落单不撞 epoch」的真实用例
   （注解只保证同事务，不保证 READ COMMITTED 下不撞号，见 3.2）。
 - T11 推送 origin：本轮三个 commit（`67acbda` / `9d440ec` / 文档）全部**只在本地**，按指示未 push。
+
+## §33 计划文档 v33：§7 端到端真机收口 + L-6 审批中心页走查闭合
+
+本轮**未改任何生产代码**，只做真机走查与文档登记。环境：复用已运行的 `docker-pgvector-1` /
+`docker-redis-1`，应用以 `scripts/walkthrough-run-app.sh` 启动（`Started CompanyRagApplication`，
+`8080=200`，`9081/actuator/health=UP`，审批表迁移成功）。浏览器走查用 Chrome 同源页面。
+
+### 1. §7 端到端补证（此前只有机制层探针的 6 类）
+
+| 条目 | 结论 | 实测证据 |
+|------|------|----------|
+| §7-2 挂起→批准→续跑闭环 | ✅ 真机通过 | 审批单 `id=127`，`tool=execute`，`toolCallId=call_f0dcd542fac848d2b3d89a87`；`/decide` 后 `/decision` 返回 `resumeReady=true`；续跑流返回业务结果 `369630`；DB 回填 `EXECUTED` / `resume_state=DONE` |
+| §7-6 同 sessionId 两轮不串轮 | ✅ 真机通过 | 同一 sessionId 连续两轮生成两个不同 `threadId`，checkpoint 互不覆盖 |
+| §7-28 resume 后 `messages` 不翻倍 | ✅ 真机通过（SQL 可复核） | `state_data` 为 `jsonb`，真实内容在 `state_data->>'binaryPayload'`（base64）。解码后统计标记 `calculator.py 555` 的出现次数：该 thread 11 条 checkpoint 中，标记自模型发出 tool_call 的那条 `_AGENT_MODEL_`（`00:58:54.085Z`）起为 **1**，跨过 resume 边界（续跑建流 `00:58:56.106Z`）后的 `_AGENT_TOOL_` / `_AGENT_MODEL_` / `HITL.afterModel` 三条**仍为 1**，未二次 append |
+| §7-29 resume 分支未重复注入 messages | ✅ 真机通过（同上） | 同一条 SQL 序列：resume 前后关键标记计数不增；日志侧 `execute` 仅执行一次，DB 回填 `EXECUTED` 且 `resume_epoch=1` |
+| §7-30 `_graph_execution_id_` 复用首次值 | ✅ 真机通过（SQL 可复核） | 主执行 id `062945bf-b40c-4650-aa8a-abf1b5d689db` 在该 thread **11/11** 条 checkpoint 的解码载荷中均存在（含 resume 之后的 3 条），未新生成 |
+| §7-32 四层调用链 threadId 同值 | ✅ 真机通过 | 审批落单、`/decide`、续跑建流、结果回填四段日志均围绕 `threadId=ag:1:9ab4fd5b-be6a-4561-924b-06c9e48adcda` |
+
+**checkpoint 归属复核（本轮实测，订正早期口径）**：`graphcheckpoint.saved_at` 是
+`timestamptz`（库内显示 UTC），日志是 Asia/Shanghai（+8），下表已统一到 UTC 比较。
+`thread_name = ag:1:9ab4fd5b-…` 的 11 条 checkpoint 时间跨度 `00:58:48.512Z → 00:58:57.805Z`；
+`[APPROVAL-RESUME] 续跑建流成功` 在 `00:58:56.106Z`、`续跑成功回填 EXECUTED` 在 `00:58:57.705Z`
+—— 即末 3 条（`_AGENT_TOOL_` 56.720 / `_AGENT_MODEL_` 57.776 /
+`_AGENT_HOOK_HITL.afterModel` 57.805）**就是续跑轮写在同一 thread 上的 checkpoint**，
+不存在「resume 另起新 thread」。
+
+**§7-28 / §7-29 的口径限定（不得夸大）**：真机侧断言的是**解码载荷内标记的出现次数**
+（等值于「该 tool_call 消息未被二次 append」），**不是**直接对 `messages` 数组取 `size()`
+—— 框架把 state 序列化成 base64 `binaryPayload`，`messages` 不是 jsonb 顶层键。
+对 `messages.size()` 的严格等值证明仍只有 A 组 `AgentApprovalResumeProbeTest`
+（P18 / P4′ / P4‴，真 PG saver + 最小图）。
+
+**可复核 SQL**（本轮实际使用，Windows 下经 `docker exec … psql` 执行；需
+`SET LOCAL app.tenant_id` 才能命中租户 schema）：
+
+```sql
+SET app.tenant_id='1';
+SELECT to_char(c.saved_at,'HH24:MI:SS.MS')||' '||rpad(c.node_id,40)
+       ||' 555x'||(cardinality(regexp_split_to_array(
+            encode(decode(c.state_data->>'binaryPayload','base64'),'escape'),
+            'calculator.py 555'))-1)
+FROM tenant_default.graphthread t
+JOIN tenant_default.graphcheckpoint c ON c.thread_id = t.thread_id
+WHERE t.thread_name = 'ag:1:9ab4fd5b-be6a-4561-924b-06c9e48adcda'
+ORDER BY c.saved_at;
+```
+
+把 `LIKE '%062945bf-…%'` 换成 `_graph_execution_id_` 即得 §7-30 的 11/11 命中结论。
+
+### 2. §7-14 / §7-18 浏览器走查
+
+| 条目 | 结论 | 实测证据 |
+|------|------|----------|
+| §7-14 前端 `SUSPENDED` 不误报中断 | ✅ 真机通过 | `/index` 发问 → 挂起后 `document.body.innerText` 不含「网络错误」、不含「回答中断」/「没有找到相关答案」；只显示「execute 等待审批」+「等待审批中…」+「⛔ 有 1 条回答正在等待审批…」；`performance` 资源计时中 `/api/tool-approval/decision?threadId=…` 已累计 8 次（3s 周期轮询确实启动） |
+| §7-18 特殊字符 sessionId 端到端 | ✅ 写路径通过，🟡 读路径见缺陷 13 | sessionId = `sp-1795657-中文 a+b&c=d?e#f/g%'"`;--&lt;&gt;\|` 发流：HTTP 200、事件序列 `ANSWER_DELTA* → TOOL_START → TOOL_END → APPROVAL_REQUIRED → SUSPENDED` 完整；落库 `rag_session.id=140` 的 `session_id` 与原值**逐字符一致**（中文/空格/`&?#"'/;<>|` 全部无损） |
+
+挂起轮**不落库**（设计如此，`SUSPENDED` 收尾不写会话记录），故 §7-18 的持久化证据来自
+同 sessionId 的一轮正常问答。
+
+### 3. L-6 审批中心页三项真机走查 —— 全部闭合
+
+Chrome 打开 `/approval-center`（同源、真实 JWT + `X-Tenant-Id`，逐项点击 UI 按钮，
+不再是页面内 `fetch` 代跑）：
+
+| 项 | 结论 | 实测证据 |
+|----|------|----------|
+| `doc` Tab 非空渲染 | ✅ | 标签显示「📄 发布审批（1）」；行数据 `#19` / `instance_id=21` / `document_id=68` / `status=PENDING` / `node=approvalGate` |
+| `showDocDetail` 弹窗 | ✅ | 点击 `#68` → 弹窗标题「文档详情 #68」，展示 `wt-doc.md`、`PENDING_APPROVAL`、内容预览 |
+| `flow` Tab 非空渲染 | ✅ | 标签显示「🕘 流程审批（1）」；行数据 `#20` / `instance_id=22` / `document_id=NULL` / `status=PENDING` / `node=gate_1` / `approver_role=finance_manager` |
+| 同一轮多 `tool_call` 多行整批决策 | ✅ | 单轮真实产生 2 个 `execute`（`requestIds=[130,131]`，两个不同 `toolCallId`，同一 `threadId=ag:1:e4608b81-…`）；「Agent 工具审批」分组表显示**工具数 2**、涉及工具两个 `execute` 标签；点「整批决策」→ 弹窗列出 2 行 → 一次「提交整批决策」→ 两单同步 `APPROVED` / `resume_state=NONE` / `resume_epoch=1` |
+
+第 4 项此前只有单测覆盖（真实链路当时只产生 1 个 tool_call），本轮用真实模型 + 真实
+`execute` 造出了同轮双 `tool_call`，**L-6 就此关闭**。
+
+### 4. 三级结论（v33）
+
+**🔴 严重**：本轮无新增严重缺陷。
+
+**🟡 警告（登记为遗留，本轮未改代码，详见 runbook 6.1）**：
+1. `agent.approval.wait.duration` 带 `mode` 标签的 Timer 注册失败（启动 WARN）。
+   机制已核实到代码：`ToolApprovalMetrics.java:138` 先注册**无 `mode` 标签**的同名
+   `waitTotal`，`:256-259` 再注册 `[application, mode]` 标签集 → 与 Prometheus
+   「同名 meter 标签集必须一致」冲突被丢弃。故 `waitSync` / `waitGraph` / `waitUnknown`
+   **三个带标签 Timer 全部无效**（WARN 只刷 1 条是 Micrometer 按名去重，不代表只失败一个）。
+   真实端点实测只剩无标签序列 `agent_approval_wait_duration_seconds_count{application=…} 8`。
+   `check-alert-metrics.sh` 只校验家族名，**抓不到**，属指标自检盲区。
+   **影响面限定**：`prometheus-rules.yml:153-155` 的 `CompanyRagApprovalWaitTooLong`
+   用的正是无标签 `_sum` / `_count`，**告警本身仍有效**；坏掉的只是「SYNC vs GRAPH
+   谁等得更久」这层归因能力，不构成漏报。
+2. `POST /api/workflow/{graphId}/start` 返回 500 但副作用已发生：`WorkflowResult`
+   无可序列化属性 → `HttpMediaTypeNotAcceptableException`（日志 2107 / 3857 行两次）。
+   实测 HTTP 500 的同时，`workflow_approval_task` 已写入 `#20`
+   （`instance_id=22` / `document_id=NULL` / `status=PENDING` / `node_id=gate_1`），
+   `wf:1:22` 也已落 3 条 checkpoint（`__START__` → `tpl_intro`）。
+   **调用方看到失败、实际已建流程**，重试会产生重复实例。
+3. `GET /api/session/{sessionId}` 对含 `/`、`;`、`%` 的 sessionId 直接 400（Tomcat
+   拒绝路径段编码 `/` 与矩阵分号）。写路径无损，但**读/删走同一路径段**，这类
+   sessionId 读不出也删不掉。服务端生成 UUID 的正常链路不触发。
+4. 🟡 **checkpoint 索引被建了两套 + 每次重启刷一条 `already exists` 异常**。
+   框架 `PostgresSaver` 索引 DDL 未用 `IF NOT EXISTS`，与项目自有 `WorkflowDdl`
+   （`WorkflowDdl.java:125-127`，带 schema 前缀 + `IF NOT EXISTS`）在 `tenant_default`
+   下各建一套索引（`idx_tenant_default_lg4jcheckpoint_*` 与无前缀 `idx_lg4jcheckpoint_*`），
+   **功能重复、写放大**。`TenantAwarePostgresSaver` 的 `ensuredTenants` 只在单进程内去重，
+   每次重启首建重跑框架 DDL → 本轮日志 5 次 `relation "idx_lg4jcheckpoint_thread_id"
+   already exists`。读写不受影响（`wf:1:21` / `wf:1:22` checkpoint 落库正常）。
+
+**🟢 建议**：
+1. `PageController` 声明 `/chat` 路由但 `SecurityConfig` 白名单只有 `/`、`/index`，
+   直接访问 `/chat` 返回 401。
+2. 审批单默认超时 120s：人工走查若在 `/decide` 字段名上试错耗时过久，单会被
+   `ToolApprovalConverger` 转 `DENIED`（实测 `id=133`），易被误判为链路缺陷。
+
+### 5. 剩余缺口（v33 之后）
+
+- **§7 仍不得表述为「三十三类全部通过」**：§7-13 的「生产刻意不启用动态工具注入」口径
+  限定未变；§7-28 / §7-29 真机侧是「解码载荷内标记出现次数」的等值断言，
+  不是直接对 `messages` 取 `size()`（见第 1 节口径限定）。
+- ~~L-6 审批中心页三项真机走查~~ → **本轮关闭**。
+- runbook 6.1 的 4 条新登记（🟡 3 条 + 🟢 1 条）为放开前需决策项，**本轮未改代码**。
+- `check-alert-metrics.sh` **已对真实 `/actuator/prometheus` 实跑通过**（`EXIT=0`），
+  但本轮证明它抓不到「标签集冲突导致序列缺失」——自检能力本身需增强。
+- **P-2 多实例聚合口径**仍是推断；**P-3 灰度前门禁无机器保障**（仓库无 CI）。
+- 本轮未提交任何代码。走查临时脚本 `scripts/tmp-multi-toolcall.sh`、
+  `scripts/tmp-inspect-ckpt.py` 与测试数据 `D:/tmp/wt-doc.md` **未删除**（本会话无删除权限，
+  已列入用户待清理项）；`tmp-inspect-ckpt.py` 的 checkpoint 读取方式已被第 1 节的
+  纯 SQL 方案取代，无保留价值。

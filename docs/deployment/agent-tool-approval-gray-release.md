@@ -349,9 +349,12 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
    四模块联合 + `-am`，1309 例 / Failures 0 / Errors 0 / Skipped 11，BUILD SUCCESS，
    `*IT` 38 例全绿）。1.2 的 `-Dtest` 白名单版仍保留，但保留理由已改为「范围更小、更快」，
    不再是「联合放开未验证」。
-5. **审批中心页走查未覆盖**：`doc`/`flow` Tab 的非空渲染、`showDocDetail` 弹窗、
-   以及「同一轮多 tool_call」的多行整批决策（真实链路本轮只产生 1 个 tool_call，
-   多行分组仅有单测覆盖）。
+5. ~~**审批中心页走查未覆盖**~~ → **L-6 已闭合**（2026-11-26 真机，Chrome 同源实测）：
+   `doc` Tab（`#19` / `document_id=68` / `node=approvalGate`）非空渲染、`showDocDetail`
+   弹窗（标题「文档详情 #68」+ `PENDING_APPROVAL` + 内容预览）、`flow` Tab（`#20` /
+   `instance_id=22` / `approver_role=finance_manager`）非空渲染，以及「同一轮多 tool_call」
+   的**多行整批决策**（单轮 2 个 `execute`：`requestIds=[130,131]`，分组表显示「工具数 2」，
+   一次提交整批后两单同步 `APPROVED`）均已实测通过。详见计划文档 §33。
 6. **§7-13 口径限定**：高危工具集合若为空（`high-risk-tools` 配成空且无工具自报
    `requiresApproval()`），审批链路不会被触发。第 3 节第 1 档的
    「`mode="graph"` 计数必须增长」就是为抓这个。
@@ -361,6 +364,46 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
    强制 `status=PENDING`），该文案未经真机验证。
 9. **前端权限判定依赖可篡改的 `localStorage.role`**（§20 建议 2）。服务端有
    `@PreAuthorize` 兜底，属体验层问题，但审计时不要把它当访问控制。
+
+### 6.1 真机走查新增登记（2026-11-26，详见计划文档 §33）
+
+以下 4 条均为本轮真机走查撞出的**真实缺陷**，代码均未改，放开前需逐项决策：
+
+10. 🟡 **`agent.approval.wait.duration` 带 `mode` 标签的 Timer 注册失败**（启动 WARN）。
+    机制已核实到代码：`ToolApprovalMetrics.java:138` 先以**无 `mode` 标签**注册同名
+    `waitTotal`，`:256-259` 的 `waitTimer(...)` 再注册 `[application, mode]` 标签集，
+    与 Prometheus「同名 meter 标签集必须一致」冲突而被丢弃。因此 `waitSync` / `waitGraph` /
+    `waitUnknown` **三个带标签 Timer 全部无效**（WARN 只刷 1 条，是 Micrometer 按名去重，
+    不代表只有一个失败）。真实端点实测只有无标签序列：
+    `agent_approval_wait_duration_seconds_count{application="company-rag"} 8`。
+    `scripts/check-alert-metrics.sh` 只校验指标家族名，**抓不到**，属指标自检盲区。
+    影响：runbook 4.1 里任何「按 `mode` 看等待时长」的观察口径实际拿不到数据。
+    **影响面限定**：`prometheus-rules.yml:153-155` 的 `CompanyRagApprovalWaitTooLong`
+    用的正是**无标签**的 `_sum` / `_count`，因此**告警本身仍然有效**；坏掉的只是
+    「SYNC vs GRAPH 谁等得更久」这一层归因能力，不是漏报风险。
+11. 🟡 **`POST /api/workflow/{graphId}/start` 返回 500，但业务副作用已经发生**。
+    `WorkflowResult` 没有 Jackson 可序列化属性 → `HttpMediaTypeNotAcceptableException:
+    No acceptable representation`。实测 HTTP 500 的同时，DB 已生成 `flow` 审批单 `#20`
+    （`instance_id=22`），checkpoint 也写了 3 条。**调用方看到失败、实际已建流程**，
+    重试会产生重复实例，属对外契约与幂等风险。
+12. 🟡 **checkpoint 索引被建了两套，且每次进程重启刷一条 `already exists` 异常**。
+    框架 `PostgresSaver` 的索引 DDL 未用 `IF NOT EXISTS`（日志可见
+    `CREATE INDEX idx_lg4jcheckpoint_thread_id ON GraphCheckpoint(thread_id);`）。实测
+    `tenant_default` 下 `graphcheckpoint` / `graphthread` 同时存在**两套索引**：项目自有
+    `WorkflowDdl`（`:125-127`，带 schema 前缀 + `IF NOT EXISTS`）建的
+    `idx_tenant_default_lg4jcheckpoint_thread_id` 等，与框架 DDL 建的无前缀名
+    `idx_lg4jcheckpoint_thread_id` 等，**功能重复、写放大**。`TenantAwarePostgresSaver`
+    的 `ensuredTenants` 只在**单进程内**按租户去重，故每次重启首建都会重跑框架 DDL，
+    撞上上一轮自己留下的无前缀索引 → 本轮日志 5 次
+    `PSQLException: ERROR: relation "idx_lg4jcheckpoint_thread_id" already exists`。
+    读写不受影响（checkpoint 正常落库），但**冗余索引需清理**，否则误导排障且拖慢写入。
+13. 🟡 **`GET /api/session/{sessionId}` 对含 `/`、`;`、`%` 的 sessionId 直接 400**
+    （Tomcat 拒绝路径段中的编码 `/` 与矩阵分号）。写路径无损：特殊字符 sessionId
+    （中文 / 空格 / `&` `?` `#` `"` `'` `<` `>` `|`）能正常落库并原样取回。
+    会话历史读取与删除走的是同一路径段，**这类 sessionId 会读不出也删不掉**。
+    前端 sessionId 由服务端生成（UUID），正常链路不会触发；风险面是外部导入或
+    客户端自定义 sessionId。另：`PageController` 声明了 `/chat` 路由，但
+    `SecurityConfig` 白名单只有 `/`、`/index`，直接访问 `/chat` 返回 401。
 
 ---
 
