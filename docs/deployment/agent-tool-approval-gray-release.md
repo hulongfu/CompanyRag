@@ -31,6 +31,10 @@ docker info >/dev/null && echo "docker OK" || echo "Docker 未运行 —— 门�
 
 ### 1.2 灰度前门禁（T9 决策：集成 IT 在此强制执行，日常 verify.sh 不含）
 
+> **P-3 之后（2026-11-26）**：本节命令已由 CI 的 `approval-gate-it` stage 自动执行
+> （`scripts/ci-approval-gate-it.sh`，见 6.3）。手工执行仍可用于本地预检，把 `mvn` 换成
+> 本机路径并带上 `-o -Dmaven.repo.local=...` 即可；CI 侧不加 `-o`，走 runner 的在线仓库。
+
 **必须执行的命令（审批域限定版，已实跑通过）**：
 
 ```bash
@@ -353,8 +357,11 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
    ~~仓库无 CI~~ → **措辞订正（2026-11-26 实测）**：本仓库**存在** Gitee Go 流水线
    `.gitee/workflows/ci.yml`（push 到 `main` 前缀 + `v` 前缀 tag 触发），但其构建命令是
    `mvn clean package -B -DexcludedGroups=integration-test ...`，**显式排除集成测试**。
-   ⇒ 「灰度前必跑」目前仍是**流程约束而非技术约束**：现有 CI 拦不住漏跑集成测试的发布，
-   要靠人执行本文。真正的技术约束需 P-3（引入能跑 `-Pintegration-test` 的真实 CI）。
+   ~~⇒ 「灰度前必跑」目前仍是流程约束而非技术约束~~ → **P-3 已落地（2026-11-26，见 6.3）**：
+   `.gitee/workflows/ci.yml` 新增 `approval-gate-it` stage 实跑 1.2 的白名单命令。
+   **但落地程度有前提**：该 stage 依赖 runner 提供 docker daemon，而 Gitee Go 托管 runner
+   是否提供**未能在线核实**（文档抓取失败）。脚本已按「无 Docker 即 `exit 1`」实现，
+   最坏情况是流水线红、不会假绿；首次 push 后需看真实日志确认它到底跑起来了没有。
    另：历史上 github 远端常不可达、失败即放弃不重试，故不能假设 origin 侧有兜底。
 3. **`-Pintegration-test` 是标签级放开**：任何人新增未打 `integration-test` 标签的 `*IT`，
    会进默认 `mvn test` 并尝试起容器而断构建。该约束**已由 `scripts/check-it-tags.sh` 机器校验**
@@ -439,14 +446,57 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     「早于当前 8 小时」，30s 内即被收敛器全部置 `DENIED`，看起来像「指标不上报」。
     正确写法 `requested_at = now() + interval '8 hours'`，且需留出 > 120s 存活余量。
 
+### 6.3 P-3 集成测试 CI 门禁落地（2026-11-26）
+
+18. ✅ **P-3 已落地**：`.gitee/workflows/ci.yml` 新增 `approval-gate-it` stage（位于
+    `build-and-test` 与 `docker-build` 之间），逻辑落在 `scripts/ci-approval-gate-it.sh`。
+    **本地实测**（`JAVA_HOME=jdk-17` + `MAVEN_OPTS=-Dmaven.repo.local=D:/programFile/ai-repository`，
+    `real 2m22.563s`，`BUILD SUCCESS`）：7 个 IT 类 / 38 例全绿 ——
+    document 8、agent 6 + 10、rag 2、workflow 4 + 4、web 4，`Failures/Errors/Skipped` 均为 0。
+    用例数与 1.3 记录的 38 例一致，同样**不要拿用例总数当固定基线**。
+
+19. 🔴 **落地前提未经证实：Gitee Go runner 是否提供 docker daemon**。
+    Testcontainers 起真 PG 必须有 docker，而 Gitee Go 文档抓取失败（返回「附件不存在或链接已过期」），
+    无法在线核实托管 runner 的能力。**已按「宁可红、不可假绿」实现**：脚本先探
+    `command -v docker` 再探 `docker info`，任一失败立即 `exit 1` 并打印迁移自建 runner 的提示，
+    绝不 warn 后跳过。**首次 push 到 main 后必须去流水线日志确认该 stage 的真实结局**，
+    不要假设它已经生效。
+
+20. ✅ **该门禁零密钥依赖（实测反证）**：本地实跑时**未注入** `DASHSCOPE_API_KEY` /
+    `SILICONFLOW_API_KEY` / `POSTGRES_PASSWORD` / `REDIS_PASSWORD` 中任何一个，38 例仍全绿
+    —— 真库由 Testcontainers 自带容器提供。故 CI 侧**刻意不配任何密钥**。
+    ⚠️ **风险提示**：`.env` 被 `.gitignore:24` 忽略、未被 git 跟踪，**runner 上根本不存在该文件**；
+    若为「让 CI 能读到配置」而把 `.env` 提交进仓库，等于把 `DASHSCOPE_API_KEY`、
+    `SILICONFLOW_API_KEY`、`POSTGRES_SUPERUSER_PASSWORD`、`JWT_SECRET` 永久写入远端历史，
+    属不可逆泄露。将来若某条 IT 确实需要密钥，只能走 Gitee Go 流水线的密钥/环境变量配置。
+
+21. 🟡 **假绿风险已由 `scripts/ci-assert-it-ran.sh` 封堵，但白名单需人工同步**。
+    门禁命令带 `-Dsurefire.failIfNoSpecifiedTests=false`（`-am` 带进的模块无匹配类，不加会断构建），
+    它同时让「一个测试都没匹配到」变成 `BUILD SUCCESS`。故 maven 退出码之后独立核 surefire 报告：
+    期望类必须有报告、`Tests run > 0`、`Failures/Errors` 为 0。
+    **5 条判定路径均已实测**：绿→0；类无报告→1；有报告但 `Tests run=0`→1；报告根不存在→2；
+    无参数→2。且用 `MVN=true`（伪造 maven 成功）验证过断言确实能把假绿拦成 `exit 1`。
+    **残留缺口**：新增审批域 IT 时，`ci-approval-gate-it.sh` 的 `-Dtest` 与断言白名单
+    **两处都要手工加**，漏加则该 IT 不受门禁保护且不会报错——与 P-4 已机器化的标签约束相比，
+    这一处仍是人工约束。
+
+22. 🟡 **`commands` 用单行 `bash scripts/...` 而非多行块标量**。本仓库唯一验证过的写法是
+    `>-` 单行折叠；`|-` 多行块在 Gitee Go 上是否支持无法本地核实。故把 39 行 shell 移入脚本，
+    YAML 只留一行调用，同时换来「脚本可 `bash -n`、可本地实跑」两项可验证性。
+    若将来确需在 YAML 内写多行命令，需先在 Gitee 上验证块标量解析。
+
 ---
 
 ## 7. 门禁命令的长期改进建议
 
-1. 引入 CI runner，把第 1.2 节的限定版命令放进 CI——CI 有隔离环境承载 Docker 成本。
-2. 在 CI 就绪前，**不要**把 `-Pintegration-test` 塞进 `scripts/verify.sh`：
+1. ~~引入 CI runner，把第 1.2 节的限定版命令放进 CI~~ → **已落地（P-3，见 6.3）**：
+   `.gitee/workflows/ci.yml` 的 `approval-gate-it` stage 调用 `scripts/ci-approval-gate-it.sh`。
+   原判断「CI 有隔离环境承载 Docker 成本」在 Gitee Go 托管 runner 上**尚未证实**（见 6.3 第 19 条）。
+
+2. **不要把 `-Pintegration-test` 塞进 `scripts/verify.sh`**（P-3 落地后此条仍然成立）：
    该脚本 `:7` 承诺的是「只编译并测试有改动的模块」的最快反馈，塞进去会让每次窄改动
-   都要起 Docker，且无 Docker 的环境直接断构建。
+   都要起 Docker，且无 Docker 的环境直接断构建。集成测试归 CI stage，本地按需走
+   `scripts/ci-approval-gate-it.sh` 或 `scripts/run-it.sh`。
 3. ~~给 `*IT` 打标签加一道静态检查~~ → **已落地（P-4）**：`scripts/check-it-tags.sh`
    已接入 `scripts/verify.sh`，第 6 节第 3 条从人工约束变为机器约束。
    退出码 2 专门表示「扫描失效」（扫描根不存在或一个 `*IT.java` 都没找到），

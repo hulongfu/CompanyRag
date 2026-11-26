@@ -3870,14 +3870,141 @@ gauge 恒为 0，**看起来像"指标不上报"，实为造数据时区错**。
 
 - **§7 仍不得表述为「三十三类全部通过」**（§33 的限定未变：§7-13 是「刻意不启用动态工具注入」
   的口径限定；§7-28 / §7-29 真机侧是解码载荷内标记计数的等值断言）。
-- **P-3 灰度前门禁无机器保障**：本轮按用户裁决启动「引入真实 CI」，但**平台 / runner /
-  密钥注入方式**三项属共享系统与密钥授权，未定案前不落 CI 配置文件。
+- ~~**P-3 灰度前门禁无机器保障**~~ → **P-3 已落地（v35 / §35）**。但落地带一个**未证实的前提**
+  （runner 是否提供 docker daemon），故不能据此宣布缺口关闭，见 §35 严重 1。
   同时**订正旧口径**：§29 / §31 / §32 / §33 及 runbook 第 6 节第 2 条原文写的「**仓库无 CI**」
   **不准确** —— 实测存在 `.gitee/workflows/ci.yml`（Gitee Go，push 到 `main` 前缀 + `v` 前缀
   tag 触发），但其构建命令 `mvn clean package -B -DexcludedGroups=integration-test ...`
-  **显式排除集成测试** ⇒ 结论不变（拦不住漏跑集成测试的发布），只是成因是「有 CI 但不覆盖」，
-  不是「没有 CI」。runbook 第 6 节第 2 条已就地订正措辞。
+  **显式排除集成测试** ⇒ 当时的结论成立（拦不住漏跑集成测试的发布），成因是「有 CI 但不覆盖」，
+  不是「没有 CI」。runbook 第 6 节第 2 条已就地订正措辞（v35 再次订正为「已覆盖，前提待证」）。
 - runbook 6.1 的 4 条真机缺陷（🟡 3 + 🟢 1）仍未改代码；
   6.2 新增 15 / 16 两条 🟡（启动盲区、`push-github-retry.sh` 的 force push）亦未改。
 - `agent.approval.wait.duration` 带 `mode` 标签的 Timer 注册失败（§33 警告 1）仍未修。
 - 启动 30s 的 gauge 盲区（§34 警告 1）。
+
+---
+
+## §35 计划文档 v35：P-3 集成测试 CI 门禁**落地**（附一个未证实的前提）+ main 双远端推送结果
+
+> 用户裁决：P-3 选「扩展 Gitee Go，新增一个跑 `-Pintegration-test` 的 job」；
+> 针对「runner 是否提供 Docker 无法核实」追问，用户选「先写 job，开头加 Docker 探测，无 Docker 明确失败」。
+> 本轮**未改任何 Java 代码**，新增 2 个 CI 脚本 + 1 个 CI stage + 文档订正。
+
+### 1. 实测结论一：审批域门禁 IT 的依赖面比预想的小（读码实测）
+
+用户提供的密钥信息（`.env` 内有 `DASHSCOPE_API_KEY` / `SILICONFLOW_API_KEY` / Redis 与 PG 密码）
+**本门禁一个都不需要**。逐个读码确认：
+
+| IT 类 | Testcontainers | 读外部密钥 |
+|-------|---------------|-----------|
+| `ToolApprovalConcurrencyIT` | 是 | 否 |
+| `AgentApprovalResumeRealSaverIT` | 否 | 否 |
+| `DocumentPublishApprovalPipelineIT` | 否 | 否 |
+| `AgentApprovalResumeFallbackGateIT` | 否 | 否 |
+| `JsonGraphWorkflowIT` | 是 | 否 |
+| `WorkflowDefinitionDdlIT` | 是 | 否 |
+| `TenantAgentIsolationIT` | 否 | 否 |
+
+⇒ 唯一的外部依赖是 **docker daemon**（3 个类经 Testcontainers 起真 PG）。
+⇒ CI 侧**刻意零密钥注入**。
+
+### 2. 实测结论二：`.env` 在 runner 上不存在，且**绝不能**为 CI 提交它
+
+- 实测：`git ls-files --error-unmatch .env` → `error: pathspec '.env' did not match any file(s)`；
+  `.gitignore:24` 明确忽略 `.env`（另有 `.env.docker` / `.env.local` / `.env.*.backup`）。
+- ⇒ **Gitee Go runner 上不存在 `.env`**，「.env 里有密码」这一信息对 CI 无效。
+- 🔴 **风险提示（必须让决策者知晓）**：若为了让 CI 读到配置而把 `.env` 提交进仓库，
+  等于把 `DASHSCOPE_API_KEY`、`SILICONFLOW_API_KEY`、`POSTGRES_SUPERUSER_PASSWORD`、
+  `JWT_SECRET` 永久写入远端仓库历史 —— 不可逆泄露。将来若确有需要，只能走
+  Gitee Go 流水线的密钥/环境变量配置，不落仓库。
+
+### 3. 实测结论三：门禁命令**独立实跑 GREEN**（2m22s）
+
+`scripts/ci-approval-gate-it.sh` 本地实跑（`JAVA_HOME=jdk-17`、
+`MAVEN_OPTS=-Dmaven.repo.local=D:/programFile/ai-repository`、本机 docker 28.5.1）：
+
+| 模块 | IT 类 | Tests run | 结果 |
+|------|-------|-----------|------|
+| document | `DocumentPublishApprovalPipelineIT` | 8 | 绿 |
+| agent | `AgentApprovalResumeRealSaverIT` | 6 | 绿 |
+| agent | `ToolApprovalConcurrencyIT` | 10 | 绿 |
+| rag | `AgentApprovalResumeFallbackGateIT` | 2 | 绿 |
+| workflow | `JsonGraphWorkflowIT` | 4 | 绿 |
+| workflow | `WorkflowDefinitionDdlIT` | 4 | 绿 |
+| web | `TenantAgentIsolationIT` | 4 | 绿 |
+
+`BUILD SUCCESS`，`Failures/Errors/Skipped` 全为 0，`real 2m22.563s`。
+38 例与 runbook 1.3 记录一致；沿用 1.2 的纪律：**不拿用例总数当固定基线**。
+
+**反证零密钥**：本次实跑**未注入**任何 API key 或 DB/Redis 密码，38 例仍全绿。
+
+### 4. 实测结论四：假绿路径已被封堵（`scripts/ci-assert-it-ran.sh`，5 条判定全实测）
+
+门禁命令必须带 `-Dsurefire.failIfNoSpecifiedTests=false`（`-am` 带进的模块无匹配类，
+不加会断构建），但它同时让「一个测试都没匹配到」变成 `BUILD SUCCESS`。
+故 maven 退出码之后**独立核 surefire 报告**：每个期望类都要有报告、`Tests run > 0`、
+`Failures/Errors` 为 0。退出码与 `check-it-tags.sh` 同构（0 通过 / 1 不通过 / 2 扫描失效）。
+
+| 场景 | 注入方式 | 实测退出码 |
+|------|---------|-----------|
+| 类真的跑过 | 现存报告 | **0** |
+| 类不存在 / 改名 / 被排除 | 传一个无报告的类名 | **1** |
+| 有报告但 `Tests run=0` | 构造 fixture 报告 | **1** |
+| 报告根不存在 | `IT_REPORT_ROOT=D:/tmp/nope` | **2** |
+| 根下无任何报告 | 指向无报告目录 | **2** |
+| 无参数 | 不传参 | **2** |
+| **maven 成功但 IT 一例未跑** | `MVN=true SKIP_DOCKER=1` | **1**（7 条缺失全报出）|
+
+末行是关键：伪造 maven 成功，断言仍把假绿拦成 `exit 1`。
+
+Docker 探测同样实测：`env -u PATH PATH=/usr/bin:/bin` 下 `command -v docker` 失败
+→ 打印迁移自建 runner 的提示并 `exit 1`，**不 warn 后跳过**。
+
+### 5. 严重（v35）
+
+1. 🔴 **落地前提未经证实：Gitee Go 托管 runner 是否提供 docker daemon**。
+   文档抓取失败（「附件不存在或链接已过期」），无法在线核实。已按「宁可红、不可假绿」实现，
+   最坏情况是 stage 红而非绿。**行动项：首次 push 到 main 后必须看流水线日志**，
+   确认该 stage 是跑起来了、还是被 Docker 探测拦下了。在此之前 P-3 只能记作「已落地、待线上验证」。
+
+### 6. 警告（v35）
+
+1. 🟡 **IT 白名单需人工同步两处**：`ci-approval-gate-it.sh` 的 `-Dtest` 与断言类名列表。
+   新增审批域 IT 时漏加，则该 IT 不受门禁保护**且不报错**。与 P-4 已机器化的标签约束相比，
+   这里仍是人工约束。若要机器化，可让脚本从 `-Dtest` 模式反查 surefire 报告集合做双向核对。
+2. 🟡 **`commands` 刻意只用单行 `bash scripts/ci-approval-gate-it.sh`**。本文件唯一验证过的写法是
+   `>-` 单行折叠，`|-` 多行块标量在 Gitee Go 上能否解析无法本地核实。把 39 行 shell 移进脚本，
+   换来 `bash -n` + 本地实跑两项可验证性。若将来确需在 YAML 内写多行，先在 Gitee 上验证块标量。
+3. 🟡 **CI 的 mvn 不加 `-o`**（走 runner 在线仓库），与本地纪律 `-o -Dmaven.repo.local=...` 不同口径。
+   本地那条是**环境缺配置**的补丁（`verify.sh:29-33` 已写明），不是通用要求；CI 上强行加 `-o`
+   会在空仓库上一次依赖都解析不到。
+
+### 7. 建议（v35）
+
+1. 🟢 **推送纪律本轮实测有效，并暴露一个通用坑**：pre-push 门禁在 `MAVEN_REPO_LOCAL` 未注入时
+   以「离线模式解析不到 artifact」失败，症状像代码问题、实为环境缺配置（正是 `verify.sh` 注释
+   点名的失效模式）。建议按该注释把 `<localRepository>` 写进 `~/.m2/settings.xml`，
+   一次配置后手工 mvn / IDE / verify.sh / run-it.sh 全部生效，不再依赖每个入口单独传参。
+2. 🟢 **门禁基线宽窄会改变失败面**：推 gitee（基线 `a2e6c5a`）圈 4 模块、通过；推 origin
+   （基线 `8728887`，落后 58 提交）把 `company-rag-bootstrap` 也圈进来，撞上
+   `spring-boot:repackage` 无法重命名 jar —— 被运行中的实例（PID 5232）锁定。
+   ⇒ 本地跑宽范围门禁前，先确认没有在跑的实例占用 `target/*.jar`。
+   本轮用 `WALKTHROUGH_STOP_ONLY=1 scripts/walkthrough-run-app.sh` 释放该锁（原实例已停，可按需重启）。
+
+### 8. 推送结果（如实登记，不含推断）
+
+| 远端 | 范围 | 提交数 | 结果 |
+|------|------|--------|------|
+| `gitee/main` | `a2e6c5a → 0732047` | 17 | ✅ 成功（pre-push 门禁实跑通过，无 `--no-verify`、无 `--force`）|
+| `origin/main` | `8728887 → 0732047` | 58 | ❌ 未推送。第一次失败＝环境缺 `MAVEN_REPO_LOCAL`；补上后重跑测试全绿（139 份 surefire 报告 0 失败 0 错误）但仍红，真因＝jar 被运行中实例锁定。按用户裁决**不重试**，用户随后明确「不推了，origin 保持现状」|
+
+### 9. 剩余缺口（v35）
+
+- **§7 仍不得表述为「三十三类全部通过」**（§33 限定不变）。
+- **P-3：已落地，但「线上是否真的跑起来」未证实**（本节严重 1）。
+- runbook 6.1 的 4 条真机缺陷、6.2 的第 15 / 16 条 🟡 仍未改代码。
+- `agent.approval.wait.duration` 带 `mode` 标签的 Timer 注册失败（§33 警告 1）仍未修。
+- 启动 30s 的 gauge 盲区（§34 警告 1）。
+- IT 白名单双处人工同步（本节警告 1）。
+- 遗留待清理项不变：`scripts/tmp-multi-toolcall.sh`、`scripts/tmp-inspect-ckpt.py`、
+  `D:/tmp/wt-doc.md`、`push-github-retry.sh`（内含 force push，与纪律冲突，仍未删）。
