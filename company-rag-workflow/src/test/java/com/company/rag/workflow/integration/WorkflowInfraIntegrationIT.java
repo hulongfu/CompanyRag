@@ -29,6 +29,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.springframework.context.ApplicationEventPublisher;
@@ -50,9 +51,17 @@ import static org.mockito.Mockito.mock;
  * <p>不加载完整 Spring 上下文（避免 Redis 等外部依赖）：手动构建 Hikari 数据源、
  * 带 {@link TenantSchemaInterceptor} 的 SqlSessionFactory、并 new 出各 service bean。
  * 覆盖：全链路、双 approve 只一生效、🔴跨租户 checkpoint 互不可见（红线）、Q9 resume 失败补偿+重试。</p>
+ *
+ * <p><b>类名以 {@code IT} 结尾并带 {@code @Tag("integration-test")}</b>：本类会启动 Testcontainers
+ * 真 PG，而 CI 的构建阶段不带 Docker。改名前本类叫 {@code *Test}，既不被
+ * {@code -DexcludedGroups=integration-test} 排除（因为没打标签），也不被
+ * {@code scripts/check-it-tags.sh} 扫到（因为只扫 {@code *IT.java}），
+ * 于是在无 Docker 的 runner 上必然失败。两个条件缺一不可，改动前请先读
+ * {@code docs/deployment/agent-tool-approval-gray-release.md}。</p>
  */
+@Tag("integration-test")
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
-class WorkflowInfraIntegrationTest {
+class WorkflowInfraIntegrationIT {
 
     static PostgreSQLContainer<?> pg;
     static HikariDataSource hikari;

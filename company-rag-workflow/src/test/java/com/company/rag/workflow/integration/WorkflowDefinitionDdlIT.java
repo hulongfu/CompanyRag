@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * {@link WorkflowDdl} 真 PG 落地验证（Testcontainers + 纯 JDBC，不加载 Spring 上下文）。
  *
- * <p>装配范式对齐同目录 {@code WorkflowInfraIntegrationTest}：本模块没有
+ * <p>装配范式对齐同目录 {@code WorkflowInfraIntegrationIT}：本模块没有
  * {@code @SpringBootConfiguration}，且本类只验证 DDL 与 RLS，Spring 上下文纯属多余依赖。</p>
  *
  * <p><b>为什么打 {@code @Tag("integration-test")} 而不是 {@code @IntegrationTest}</b>：

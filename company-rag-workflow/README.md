@@ -91,7 +91,7 @@ com.company.rag.workflow
 3. **start/resume 同租户复用同一 saver**（S1'）：同 `(graphId, tenantId)` 键命中同一 `CompiledGraph`+saver，checkpoint 读写一致。
 4. **建表 DDL 幂等**：`initTable(dropFirst, createTables=true)` + `CREATE TABLE IF NOT EXISTS`；并发建表 `SQLState=42P07` 容错。
 
-红线回归测试：`WorkflowInfraIntegrationTest.cross_tenant_checkpoint_invisible`（真 PG，租户2 按租户1 threadId 查 checkpoint 必为空）。
+红线回归测试：`WorkflowInfraIntegrationIT.cross_tenant_checkpoint_invisible`（真 PG，租户2 按租户1 threadId 查 checkpoint 必为空）。
 
 ---
 
@@ -132,7 +132,7 @@ com.company.rag.workflow
 mvn -pl company-rag-workflow test -Dtest='TenantAwareDataSourceTest,TenantAwarePostgresSaverTest,GraphCoreApiProbeTest,WorkflowGraphRegistryTest,WorkflowApprovalServiceTest' -Dsurefire.failIfNoSpecifiedTests=false
 
 # 集成（需 Docker，Testcontainers 真 PG）
-mvn -pl company-rag-workflow test -Dtest='WorkflowInfraIntegrationTest' -Dsurefire.failIfNoSpecifiedTests=false
+mvn -pl company-rag-workflow test -Dtest='WorkflowInfraIntegrationIT' -Dsurefire.failIfNoSpecifiedTests=false
 
 # 单类定向（v1.7.1 起可独立运行，不依赖其他测试预热 MyBatis-Plus TableInfo）
 mvn -pl company-rag-workflow test -Dtest=WorkflowApprovalServiceTest -Dsurefire.failIfNoSpecifiedTests=false

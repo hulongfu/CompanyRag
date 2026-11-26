@@ -51,7 +51,7 @@ import static org.mockito.Mockito.when;
  * doc_chunk / vector_store 四者最终一致</b> —— 而四者不一致正是本期全部风险的落点。
  * 本测试对设计 §11 的三条禁止迁移逐条给红灯，并断言「延迟向量化」的本质：审批通过前 vector_store 必须 0 行。</p>
  *
- * <p>装配范式对齐 {@code WorkflowInfraIntegrationTest}：PostgreSQLContainer → Hikari →
+ * <p>装配范式对齐 {@code WorkflowInfraIntegrationIT}：PostgreSQLContainer → Hikari →
  * 带 {@link TenantSchemaInterceptor} 的 SqlSessionFactory → 直接 new 出各 service。
  * 只把外部依赖（EmbeddingModel、Tika 解析）替换为桩，状态机与写库逻辑全部走真实实现。
  * workflow 两表不在本模块，跨模块（审批单）一致性断言留给部署手工验证。</p>

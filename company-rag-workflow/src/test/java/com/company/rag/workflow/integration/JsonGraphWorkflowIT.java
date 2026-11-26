@@ -71,14 +71,14 @@ import static org.mockito.Mockito.mock;
 /**
  * DSL JSON → 编译 → 启动 → 中断 → 审批 → 终态事件 的端到端 IT（真 PG + Testcontainers）。
  *
- * <p><b>与 {@code WorkflowInfraIntegrationTest} 的分工</b>：那个 IT 用手写 Java {@code GraphDef}
+ * <p><b>与 {@code WorkflowInfraIntegrationIT} 的分工</b>：那个 IT 用手写 Java {@code GraphDef}
  * 验基础设施（checkpoint 租户隔离、Q9 补偿重试），审批服务里的定义查询/事件发布全是 mock，
  * 因此<b>终态事件与 DSL 通道从未被真实跑通过</b>。本 IT 恰好补上这段：
  * DSL JSON 落 {@code workflow_definition} → {@link DynamicGraphDefSource} 按租户加载 →
  * {@link JsonGraphCompiler} 编译 → registry 编译成可运行图 → 真 {@link WorkflowCompletedEvent}
  * 经<b>手写收集器</b>落进断言。全链路零 mock（只 mock 了 llm/http 客户端，DSL 里没有这两类节点）。</p>
  *
- * <p><b>装配照抄 {@code WorkflowInfraIntegrationTest}</b>：不加载 Spring 上下文（本模块无
+ * <p><b>装配照抄 {@code WorkflowInfraIntegrationIT}</b>：不加载 Spring 上下文（本模块无
  * {@code @SpringBootConfiguration}），手动 Hikari + {@link MybatisSqlSessionFactoryBean} +
  * {@link TenantSchemaInterceptor} + {@code openSession(true)}；表结构直接 apply
  * {@link WorkflowDdl}（与生产同一份 DDL，含 checkpoint 两表），不再手抄列定义。</p>
