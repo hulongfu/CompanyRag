@@ -58,12 +58,15 @@ JAVA_HOME=D:/programFile/java/jdk-17 \
 
 合计 35 例，`Failures: 0, Errors: 0, Skipped: 0`。
 
+> 该表是 2026-11-25 的快照，用例数会随后续提交增长（1.3 记录了 2026-11-26 同一批 IT 已为 38 例
+> 及其成因），比对结果时以「Failures/Errors 为 0」为准，不要拿用例总数当固定基线。
+
 > 日志里出现 `PostgresSaver -- error executing command` +
 > `PSQLException: ERROR: permission denied for schema tenant_appr_saver_it` 属**预期输出**：
 > `AgentApprovalResumeRealSaverIT:103` 用非特权应用身份连接，该报错正是被测行为的证据之一。
 > 不要因它判定失败，判定只看 surefire 计数与 `BUILD` 结果。
 
-### 1.3 整模块放开曾恒定失败（P-5，已修复）
+### 1.3 整模块放开（P-5 已修复；四模块联合已实跑通过）
 
 **历史症状**：直接用「`-Pintegration-test` 不加 `-Dtest`」的整模块放开时，`company-rag-rag`
 会因 `SiliconFlowRerankClientIntegrationTest` 报
@@ -87,10 +90,52 @@ yml 占位符 `default_siliconflow_api_key`）时整类**跳过**而非失败。
 | 值为占位符 `default_siliconflow_api_key` | 同上（负向预查生效，不会拿占位符打真机） |
 | 假的 `sk-…` 值 | `skipped=0 errors=4`（`401 Unauthorized`）—— 证明守卫确有放行能力，不是永久跳过 |
 
-**修复后的实跑范围（务必照此理解）**：仅 `company-rag-rag` 单模块整模块放开复跑过，
-结果 `Tests run: 222, Failures: 0, Errors: 0, Skipped: 4` / **BUILD SUCCESS**。
-**四模块联合放开（1.2 的 `-pl` 组合）未据此重跑**，因此 1.2 的 `-Dtest` 白名单版
-**仍是本 runbook 的权威门禁命令**；把它换成整模块放开之前，需先实跑一次四模块联合验证。
+**修复后的实跑范围（2026-11-26 已补齐四模块联合）**：
+
+- 单模块（P-5 关闭当轮）：`company-rag-rag` 整模块放开，`Tests run: 222, Failures: 0, Errors: 0, Skipped: 4` / **BUILD SUCCESS**。
+- **四模块联合放开（本轮实跑，此前的限定已撤销）**：
+
+```bash
+cd D:/tmp/CompanyRag
+JAVA_HOME=D:/programFile/java/jdk-17 \
+  D:/programFile/java/apache-maven-3.6.3/bin/mvn -o \
+  -Dmaven.repo.local=D:/programFile/ai-repository \
+  -Pintegration-test \
+  -pl company-rag-agent,company-rag-rag,company-rag-web,company-rag-workflow -am test
+```
+
+2026-11-26 08:36~08:38 实跑：**BUILD SUCCESS，`Total time: 02:44 min`**，`-am` 带入的 9 个模块
+surefire 汇总 **合计 1309 例，Failures: 0，Errors: 0，Skipped: 11**：
+
+| 模块 | tests | failures | errors | skipped |
+|---|---|---|---|---|
+| common | 88 | 0 | 0 | 0 |
+| tenant | 121 | 0 | 0 | 7 |
+| document | 127 | 0 | 0 | 0 |
+| agent | 371 | 0 | 0 | 0 |
+| mcp | 17 | 0 | 0 | 0 |
+| mcp-client | 30 | 0 | 0 | 0 |
+| rag | 225 | 0 | 0 | 4 |
+| workflow | 145 | 0 | 0 | 0 |
+| web | 185 | 0 | 0 | 0 |
+
+11 例 skipped 全部可解释、且都不是审批域：`RlsIsolationTest` 6 例 + `AuditLogTenantIsolationIT`
+1 例（均为 `@EnabledIfSystemProperty(named="it.pg", matches="true")`，未传 `-Dit.pg`）、
+`SiliconFlowRerankClientIntegrationTest` 4 例（无真实 key，P-5 守卫按设计跳过）。
+
+`*IT` 实际执行 8 个类、**38 例全绿**：`DocumentPublishApprovalPipelineIT` 8、
+`AgentApprovalResumeRealSaverIT` 6、`ToolApprovalConcurrencyIT` 10、
+`AgentApprovalResumeFallbackGateIT` 2、`JsonGraphWorkflowIT` 4、`WorkflowDefinitionDdlIT` 4、
+`TenantAgentIsolationIT` 4，另有白名单 `AuditLogTenantIsolationIT` 1 例按设计跳过。
+
+> 与 1.2 的 35 例差异说明（不是回归）：1.2 那张表是 2026-11-25 的快照，此后
+> `a81b456` / `ed01f37` 给 `AgentApprovalResumeRealSaverIT`（5→6）与
+> `ToolApprovalConcurrencyIT`（8→10）补过用例，故同一批 IT 现为 38 例。
+
+**结论**：整模块放开（去掉 `-Dtest`）已实跑通过，1.2 的 `-Dtest` 白名单版**不再是因为
+「联合放开没验证过」才保留**。两者现在的区别只是范围与耗时：白名单版只跑审批链路相关 IT
+（约 1m50s），整模块放开跑全部 1309 例（约 2m44s）。按 1.2 的 T9 决策，日常仍可用白名单版做
+门禁；整模块放开版已具备作为放开前最终验证的资格。
 
 真机 rerank 的 `latency < 5000ms` 断言只在配了真实 key 时才会执行，属外网链路粗筛，
 **不是性能 SLA**，不得作为性能结论引用。
@@ -299,8 +344,11 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
    会进默认 `mvn test` 并尝试起容器而断构建。该约束**已由 `scripts/check-it-tags.sh` 机器校验**
    并接入 `scripts/verify.sh`（P-4 关闭），不再只靠 `pom.xml` 注释与人工遵守。
 4. ~~`SiliconFlowRerankClientIntegrationTest` 是坏测试，会让整模块放开恒定失败~~
-   → **P-5 已关闭**（见 1.3）：改为不起容器 + 凭证守卫跳过。但**四模块联合放开未据此重跑**，
-   1.2 的 `-Dtest` 白名单版仍是权威门禁命令。
+   → **P-5 已关闭**（见 1.3）：改为不起容器 + 凭证守卫跳过。
+   ~~但**四模块联合放开未据此重跑**~~ → **已重跑并通过**（2026-11-26，见 1.3：
+   四模块联合 + `-am`，1309 例 / Failures 0 / Errors 0 / Skipped 11，BUILD SUCCESS，
+   `*IT` 38 例全绿）。1.2 的 `-Dtest` 白名单版仍保留，但保留理由已改为「范围更小、更快」，
+   不再是「联合放开未验证」。
 5. **审批中心页走查未覆盖**：`doc`/`flow` Tab 的非空渲染、`showDocDetail` 弹窗、
    以及「同一轮多 tool_call」的多行整批决策（真实链路本轮只产生 1 个 tool_call，
    多行分组仅有单测覆盖）。

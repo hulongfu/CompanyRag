@@ -3458,3 +3458,130 @@ deny `:273`、审计投递 `:299`）。因此：
 - **L-7 退化分支仍只有 warn 无指标**；**L-3 单条入口仍无事务约束**（§30 建议未采纳为本轮范围）。
 - `check-alert-metrics.sh` 对真实 `/actuator/prometheus` 的比对仍未跑过一次（应用未起，脚本按设计 exit=2）。
 - T11 推送 origin（github 不可达，经用户指示本轮仍不 push）。
+
+---
+
+## §32 计划文档 v32：L-7 / L-3 关闭 + 四模块联合放开实跑（撤销 §31 的范围限定）
+
+> **节号说明**：沿用既有映射，本轮版本号 **v32**、节号 **§32**，无跳号。
+> 本轮三件事全部有实跑证据；下文对「实测」与「推断」严格分列，不得混读。
+
+### 1. 本轮范围
+
+| 项 | 处置 | commit |
+|----|------|--------|
+| L-7 退化分支缺指标 | 关闭：补 counter + Prometheus 告警 + runbook 指标表 | `67acbda` |
+| L-3 单条入口无事务 | 关闭：补 `@Transactional`（**经用户裁决选 A**，见第 3 节） | `9d440ec` |
+| 四模块联合放开（§31 遗留的范围限定） | 实跑通过，限定已撤销 | 本文档 + runbook |
+
+### 2. L-7：`hasHitlApproval` 退化分支补可告警 counter
+
+`AggregatedToolCallbackProvider.hasHitlApproval` 在缺 `agentToolCallId` 时会退化为「按工具名
+匹配审批单」。§30 判定该分支「只有 warn、不可告警」，本轮补机器可观测面：
+
+- `ToolApprovalMetrics` 新增 `TOOLCALL_ID_MISSING = "agent.approval.toolcall.id.missing"`，
+  构造期预注册（沿用本类既有约定：预注册后 Prometheus 才有值向量，`increase()` 不会拿空序列）；
+  暴露名为 `agent_approval_toolcall_id_missing_total`。
+- `AggregatedToolCallbackProvider` 构造器新增 `ToolApprovalMetrics` 依赖；退化分支的
+  **放行与 fail-closed 两条路径都计数**（该分支本身即异常装配信号，与放行与否无关）。
+- `prometheus-rules.yml` 新增告警 `CompanyRagApprovalToolCallIdMissing`：
+  `increase(agent_approval_toolcall_id_missing_total[10m]) > 0` 即触发；审批域由 5 条增至 6 条。
+- runbook 4.1 指标表纳入该序列，promtool 口径同步为 `SUCCESS: 12 rules found`。
+
+**实测**（三条都是真实命令输出，非推断）：
+
+| 验证 | 命令要点 | 结果 |
+|------|----------|------|
+| 规则语法 | `docker run -i --entrypoint promtool prom/prometheus:v2.53.1 check rules /dev/stdin < prometheus-rules.yml` | `SUCCESS: 12 rules found` |
+| 窄范围单测 | `-pl company-rag-rag -am -Dtest=AggregatedToolCallbackProviderTenantScopedTest,AggregatedToolCallbackProviderTenantTest,KnowledgeBaseToolIntegrationTest` | `Tests run: 21, Failures: 0, Errors: 0, Skipped: 0` / `BUILD SUCCESS` |
+| 判别力 | 临时摘除 `toolApprovalMetrics.recordToolCallIdMissing();` | 两个 counter 用例变红；恢复后全绿 |
+
+开发期踩坑（记录以免复发）：① 单模块跑必须带 `-am`，否则 `company-rag-rag` 编译用的是本地仓库
+旧 `company-rag-agent` jar，找不到新增方法；② counter 正常路径不能断「序列不存在」——
+`SimpleMeterRegistry` 里已预注册，正确断言是读 count 并断为 0。
+
+### 3. L-3：单条入口补 `@Transactional`（用户裁决，未自行选定方案）
+
+按纪律先做调用图取证，列出两个候选方案与影响面后**停下询问用户**，用户选定
+「A. 补 `@Transactional`」。
+
+#### 3.1 调用图实测
+
+| 事实 | 取证方式 |
+|------|----------|
+| `createGraphRequests`（整批）有 `@Transactional`，唯一生产调用方是 `StreamingAgentExecutor:295` | 读码 + `grep` 全仓 |
+| `createGraphRequest`（单条）在 `src/main` **零调用方**；6 处调用点全在测试 | `grep` 全仓 `src/main` / `src/test` |
+| 相关测试均 `new ToolApprovalService(...)`，不经 Spring 代理 | 读码 |
+| `company-rag-agent/pom.xml` 已含 `spring-boot-starter-jdbc`，事务管理器不缺 | 读 pom |
+
+由此得出（**推断，但前提全部实测**）：补注解的爆炸半径为零 —— 不改任何运行行为、
+不需要改任何既有测试；它只是把 §30 那条「生产要走单条入口前必须先补事务」的口头硬前置，
+变成代码里的既有事实。
+
+#### 3.2 落地内容与残留风险
+
+- `ToolApprovalService.createGraphRequest(...)` 加 `@Transactional`，javadoc 写明：单条入口
+  非生产主链路、生产走批量、**必须经 Spring 注入 bean 调用**（`this.` 自调用会让注解静默失效）。
+- 订正 `ToolApprovalRequestMapper.selectMaxResumeEpoch` 上过时的注释（原文称单条入口「没有事务
+  包裹」）。同时如实登记**残留窗口**：READ COMMITTED 下「同事务内 `SELECT MAX+1` 再 insert」
+  并不能完全杜绝两事务取到同一 MAX；真正兜底靠 `(tenant_id, tool_call_id)` 唯一索引 + 抢占 SQL
+  要求「整轮全部单可抢」，epoch 相撞会被判为同一轮，不会放大成「同一工具执行两次」。
+- 新增装配级不变式测试 `graphInsertEntries_areTransactionalForEpochAllocation`：断言两个入口
+  的 `@Transactional` 存在性（本类测试 POJO 构造，注解在单测内不生效，故守的是注解不丢失）。
+
+**实测**：
+
+| 验证 | 范围 | 结果 |
+|------|------|------|
+| 判别力 | 临时摘除单条入口注解 | `ToolApprovalServiceTest`：`Tests run: 49, Failures: 1` / `BUILD FAILURE` |
+| 恢复后 | `-pl company-rag-agent -am -Dtest=ToolApprovalServiceTest,AgentApprovalResumeProbeTest,AgentApprovalResumeEndToEndTest` | `Tests run: 59, Failures: 0, Errors: 0, Skipped: 0` / `BUILD SUCCESS` |
+
+未放宽断言、未删测试、未加 `@Disabled`。**未跑并发撞 epoch 的真实用例** —— 若将来单条入口接入
+生产，该测试仍是前置条件（见第 6 节）。
+
+### 4. 四模块联合放开实跑（撤销 §31 / runbook 1.3 的范围限定）
+
+命令、逐模块计数与 skipped 归因全部记录在 runbook 1.3，此处只记结论与差异核对：
+
+- **实测**：`-Pintegration-test -pl company-rag-agent,company-rag-rag,company-rag-web,company-rag-workflow -am test`
+  → **BUILD SUCCESS，`Total time: 02:44 min`**，9 模块合计 **1309 例 / Failures 0 / Errors 0 / Skipped 11**。
+- 11 例 skipped 全部可解释且不在审批域：`RlsIsolationTest` 6 + `AuditLogTenantIsolationIT` 1
+  （`@EnabledIfSystemProperty(named="it.pg")` 未传参）、`SiliconFlowRerankClientIntegrationTest` 4
+  （P-5 凭证守卫按设计跳过）。
+- `*IT` 实际执行 8 类 **38 例全绿**（含 `ToolApprovalConcurrencyIT` 10、`AgentApprovalResumeRealSaverIT` 6、
+  `AgentApprovalResumeFallbackGateIT` 2、`DocumentPublishApprovalPipelineIT` 8）。
+- **与 runbook 1.2 那张 35 例旧表的差异属正常增长**，不是回归：`a81b456` / `ed01f37` 分别给
+  RealSaver（5→6）与 Concurrency（8→10）补过用例。此结论由「旧表日期 + 两个 commit 的提交日期
+  + 当前 `@Test` 计数」对账得出，属**核对推断**，非重跑历史版本实测。
+
+**口径变更**：runbook 1.3 与 6.4 中「四模块联合放开未据此重跑，白名单版是权威门禁命令」已改写。
+白名单版**继续保留**，但理由变为「范围更小、更快（约 1m50s vs 2m44s）」，不再是「联合放开未验证」。
+整模块放开版自此具备作为放开前最终验证的资格。
+
+### 5. 变更清单（本轮）
+
+| 文件 | 变更 | commit |
+|------|------|--------|
+| `company-rag-agent/.../approve/ToolApprovalMetrics.java` | 新增 `toolcall.id.missing` counter（预注册） | `67acbda` |
+| `company-rag-rag/.../config/AggregatedToolCallbackProvider.java` | 注入 metrics，退化分支两路计数 | `67acbda` |
+| `AggregatedToolCallbackProviderTenantScopedTest` / `TenantTest` / `AgentApprovalResumeFallbackGateIT` / `KnowledgeBaseToolIntegrationTest` | 构造点适配 + 3 例 counter 断言 | `67acbda` |
+| `prometheus-rules.yml` | 新增 `CompanyRagApprovalToolCallIdMissing`（共 12 条规则） | `67acbda` |
+| `company-rag-agent/.../approve/ToolApprovalService.java` | 单条入口 `@Transactional` + javadoc 约束 | `9d440ec` |
+| `company-rag-agent/.../approve/ToolApprovalRequestMapper.java` | 订正过时注释 + 登记残留窗口 | `9d440ec` |
+| `company-rag-agent/.../approve/ToolApprovalServiceTest.java` | 新增注解存在性不变式测试 | `9d440ec` |
+| `docs/deployment/agent-tool-approval-gray-release.md` | 4.1 指标表；1.3 联合放开实测；6.4 撤销限定 | 本轮 |
+| 本文件 | 新增 §32（v32） | 本轮 |
+
+### 6. 剩余缺口（v32 收尾）
+
+- **§7 仍不得表述为「三十三类全部通过」**：§7-2/6/28/29/30/32 真机端到端、§7-14/18 浏览器走查、
+  §7-13 的「生产刻意不启用动态工具注入」口径均未变。
+- ~~L-7~~ → **本轮关闭**（counter + 告警 + 判别力）。
+- ~~L-3~~ → **本轮关闭**（用户裁决选 A；注解存在性有守卫，并发撞 epoch 用例仍未补）。
+- **L-2 / L-1 / L-4 / L-5** 维持 §30「不改」判定，理由未变。
+- **L-6 审批中心页三项真机走查**仍未闭合。
+- **P-2 多实例聚合口径**仍是推断；**P-3 灰度前门禁无机器保障**（仓库无 CI，靠人执行 runbook）。
+- `check-alert-metrics.sh` 对真实 `/actuator/prometheus` 的比对仍未跑过一次（应用未起，脚本按设计 exit=2）。
+- 单条 GRAPH 入口若将来接入生产，**硬前置**是补「并发落单不撞 epoch」的真实用例
+  （注解只保证同事务，不保证 READ COMMITTED 下不撞号，见 3.2）。
+- T11 推送 origin：本轮三个 commit（`67acbda` / `9d440ec` / 文档）全部**只在本地**，按指示未 push。
