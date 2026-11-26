@@ -93,8 +93,11 @@ groups:
     rules:
       # 审批积压：Gauge 由超时收敛器每 30s 刷新，连续两个刷新周期仍高说明审批人缺位
       # 阈值 10 为初始建议值；注意审批单 120s 会自动转 DENIED，积压高企等价于「大量高危调用被自动拒绝」
+      # 用 max() 而非裸序列/sum/avg（计划 §34 双实例实测）：每个实例上报的都是**全局** PENDING 数，
+      # sum 会 N 倍虚高；avg 会被「新实例首轮收敛前上报 0.0」拉低（实测真值 12 被腰斩成 6，方向是漏报）；
+      # 裸序列在 N 实例下产生 N 条同因告警。max 在单实例下等价于原序列，多实例下即真值。
       - alert: CompanyRagApprovalBacklogHigh
-        expr: agent_approval_pending > 10
+        expr: max(agent_approval_pending) > 10
         for: 5m
         labels:
           severity: warning

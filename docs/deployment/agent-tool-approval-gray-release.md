@@ -261,9 +261,20 @@ Checking /proc/self/fd/0
 | `agent_approval_resume_outcome_total{outcome}` | 续跑结果 | `success` 为主 | `failed` 10m 内 ≥ 3（critical）→ 用户侧表现为「批了但没执行」，**立即回滚** |
 | `agent_approval_toolcall_id_missing_total` | GRAPH 放行缺 `toolCallId`、退化为按工具名匹配的次数（§30 L-7，与 warn 日志同源） | **恒 0**（探针已证明生产路径预期不触发） | 出现任意一次即触发 `CompanyRagApprovalToolCallIdMissing` → 拦截器装配或上游框架行为已变，放行精度降级（同名工具后续调用可能被前一次批准覆盖），立即排查，不得当噪声忽略 |
 
-> 🔴 多实例下 `agent_approval_pending` 的聚合方式未定（T1 遗留）：该 gauge 由收敛器刷新，
-> 多实例部署时是各实例各自上报还是取其一，**未验证**。多实例环境看这条指标前先确认口径，
-> 否则可能把「N 倍重复计数」当成积压，或相反。
+> ✅ 多实例下 `agent_approval_pending` 的聚合口径**已实测确定**（原 T1 遗留 / P-2，
+> 结论与实测数据见计划文档 §34）：**唯一正确聚合是 `max(agent_approval_pending)`**。
+>
+> - 收敛器（`ToolApprovalConverger`）恒定枚举**全部** `tenant_%` schema，且积压统计刻意放在
+>   Redisson 收敛锁**之外**，因此**每个实例上报的都是全局 PENDING 总数**（实测双实例逐次相等，
+>   跨租户样本亦覆盖所有租户）。
+> - `sum()` → **N 倍虚高**（实测真值 12 → `sum`=24），会把正常水位报成积压、触发误回滚。
+> - `avg()` → **会漏报**：新实例从 health `UP` 到首轮收敛（`scheduleWithFixedDelay` 初始延迟 30s）
+>   之间上报 `0.0`，实测把真值 12 腰斩成 6。**不要用它配告警**。
+> - 裸序列 `agent_approval_pending` 数值是对的，但 N 实例会产生 N 条同因告警。
+>
+> ⇒ `CompanyRagApprovalBacklogHigh` 已改为 `max(agent_approval_pending) > 10`
+> （单实例下等价于原表达式，行为不变）。看板同样用 `max()`。
+> 遗留：整批同时重启的 30s 窗口内 `max()` 也会是 0，该窗口积压告警静默（§34 警告 1）。
 
 ### 4.2 放开前必须清掉的人工待办
 
@@ -339,7 +350,12 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
 
 1. **§7 三十三类不得表述为「全部通过」**。计划文档 §13/:299 的纪律仍然有效。
 2. **依赖 `-Pintegration-test` 的条目默认门禁不执行**（T9 决策 B：归灰度前门禁）。
-   仓库无 CI，「灰度前必跑」目前是**流程约束而非技术约束**——靠人执行本文，不是靠机器拦。
+   ~~仓库无 CI~~ → **措辞订正（2026-11-26 实测）**：本仓库**存在** Gitee Go 流水线
+   `.gitee/workflows/ci.yml`（push 到 `main` 前缀 + `v` 前缀 tag 触发），但其构建命令是
+   `mvn clean package -B -DexcludedGroups=integration-test ...`，**显式排除集成测试**。
+   ⇒ 「灰度前必跑」目前仍是**流程约束而非技术约束**：现有 CI 拦不住漏跑集成测试的发布，
+   要靠人执行本文。真正的技术约束需 P-3（引入能跑 `-Pintegration-test` 的真实 CI）。
+   另：历史上 github 远端常不可达、失败即放弃不重试，故不能假设 origin 侧有兜底。
 3. **`-Pintegration-test` 是标签级放开**：任何人新增未打 `integration-test` 标签的 `*IT`，
    会进默认 `mvn test` 并尝试起容器而断构建。该约束**已由 `scripts/check-it-tags.sh` 机器校验**
    并接入 `scripts/verify.sh`（P-4 关闭），不再只靠 `pom.xml` 注释与人工遵守。
@@ -404,6 +420,24 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     前端 sessionId 由服务端生成（UUID），正常链路不会触发；风险面是外部导入或
     客户端自定义 sessionId。另：`PageController` 声明了 `/chat` 路由，但
     `SecurityConfig` 白名单只有 `/`、`/index`，直接访问 `/chat` 返回 401。
+
+### 6.2 P-2 双实例实测新增登记（2026-11-26，详见计划文档 §34）
+
+14. ✅ **P-2 已闭合**：多实例聚合口径实测钉死为 **`max(agent_approval_pending)`**。
+    `sum()` = N 倍虚高（实测真值 12 → 24），`avg()` = 漏报（实测被腰斩为 6），
+    裸序列数值正确但产生 N 条同因告警。`CompanyRagApprovalBacklogHigh` 已改为 `max()`，
+    `promtool check rules` = `SUCCESS: 12 rules found`。4.1 红框已改写。
+15. 🟡 **积压指标存在「启动 30s 盲区」**：Gauge 在构造期注册、初值 0.0，而收敛器
+    `scheduleWithFixedDelay(..., 30, 30, SECONDS)` 首轮延迟 30s。实测新实例 health `UP`
+    （约 21s）时上报 `0.0`，而 DB 真值 12。**整批同时滚动重启时 `max()` 同样为 0**，
+    该窗口内积压告警完全静默。代码未改（属生产行为变更，超出 P-2 裁决范围）。
+16. 🟡 **`push-github-retry.sh` 内含 `git push --force`**，对 `main` 等 3 个分支每 10 分钟重试 ×6。
+    与本仓库「禁止 force push」纪律直接冲突，且 `main` 是共享分支，force 会覆盖他人提交。
+    **本轮未执行**，登记为待清理风险：要么删除脚本，要么去掉 `--force` 改为普通推送。
+17. 🟡 **造 PENDING 数据时的时区坑（排障经验，非缺陷）**：容器 PG `SHOW timezone` = `Etc/UTC`，
+    而超时判定用应用侧 `LocalDateTime.now()`（+8）。用 `now()` 直插 `requested_at` 会被判成
+    「早于当前 8 小时」，30s 内即被收敛器全部置 `DENIED`，看起来像「指标不上报」。
+    正确写法 `requested_at = now() + interval '8 hours'`，且需留出 > 120s 存活余量。
 
 ---
 
