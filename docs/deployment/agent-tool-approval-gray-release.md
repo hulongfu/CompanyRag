@@ -427,7 +427,8 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     `No acceptable representation`，修复后 6 例全绿，两次变异判别力转红（详见 §38）。
     **上线前置：DBA 以 superuser 执行 `sql/migrations/V9__workflow_instance_idempotency_key.sql`**，
     否则带幂等键的调用会报列不存在（不带该头的调用不受影响）。
-12. 🟡 **checkpoint 索引被建了两套，且每次进程重启刷一条 `already exists` 异常**。
+12. ✅ **checkpoint 索引被建了两套，且每次进程重启刷一条 `already exists` 异常 —— 已修复**
+    （详见计划文档 §39）。
     框架 `PostgresSaver` 的索引 DDL 未用 `IF NOT EXISTS`（日志可见
     `CREATE INDEX idx_lg4jcheckpoint_thread_id ON GraphCheckpoint(thread_id);`）。实测
     `tenant_default` 下 `graphcheckpoint` / `graphthread` 同时存在**两套索引**：项目自有
@@ -438,6 +439,11 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     撞上上一轮自己留下的无前缀索引 → 本轮日志 5 次
     `PSQLException: ERROR: relation "idx_lg4jcheckpoint_thread_id" already exists`。
     读写不受影响（checkpoint 正常落库），但**冗余索引需清理**，否则误导排障且拖慢写入。
+    **修复**：两处 saver（`TenantAwarePostgresSaver` / `AgentTenantPostgresSaver`）改为覆写
+    框架 `initTable`，只执行项目 `WorkflowDdl.buildCheckpoint(schema)`（前缀名 + `IF NOT EXISTS`），
+    框架那份 DDL 从此不再被执行；两条建表通道互为幂等重放。冗余无前缀索引已按 §39 记录的
+    `pg_stat_user_indexes` 前置检查后在 `tenant_default` DROP，全库无前缀索引数复查为 0。
+    **无需 DBA 执行迁移**：结构不变，只停止创建冗余索引 + 一次性 DROP。
 13. 🟡 **`GET /api/session/{sessionId}` 对含 `/`、`;`、`%` 的 sessionId 直接 400**
     （Tomcat 拒绝路径段中的编码 `/` 与矩阵分号）。写路径无损：特殊字符 sessionId
     （中文 / 空格 / `&` `?` `#` `"` `'` `<` `>` `|`）能正常落库并原样取回。

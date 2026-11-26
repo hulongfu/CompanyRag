@@ -23,9 +23,29 @@ import java.sql.Statement;
  */
 public class TenantAwareDataSource extends DelegatingDataSource {
 
+    /** schema 名白名单：只允许字母/下划线开头的标识符，与 TenantSchemaInterceptor 同构 */
+    private static final java.util.regex.Pattern SCHEMA_NAME =
+            java.util.regex.Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]*$");
+
     public TenantAwareDataSource(javax.sql.DataSource delegate) {
         super();
         setTargetDataSource(delegate);
+    }
+
+    /**
+     * 校验并返回当前租户 schema 名，供需要把 schema 拼进 SQL 文本的调用方复用（如 checkpoint DDL）。
+     *
+     * <p>DLL 模板 {@code WorkflowDdl} 明确不做校验，校验责任一直落在调用点；这里收敛成单一实现，
+     * 避免每处各抄一份正则。</p>
+     */
+    public static String requireValidSchema(String schema) {
+        if (schema == null || schema.isBlank()) {
+            throw new IllegalStateException("tenant schema required (TenantAwareDataSource)");
+        }
+        if (!SCHEMA_NAME.matcher(schema).matches()) {
+            throw new IllegalStateException("非法 Schema 名称：" + schema);
+        }
+        return schema;
     }
 
     @Override
@@ -39,7 +59,7 @@ public class TenantAwareDataSource extends DelegatingDataSource {
                             + schema + ", tenantId=" + tenantId);
         }
         // 校验 schema 名称，防止 SQL 注入（与 TenantSchemaInterceptor 一致）
-        if (!schema.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
+        if (!SCHEMA_NAME.matcher(schema).matches()) {
             throw new IllegalStateException("非法 Schema 名称：" + schema);
         }
         Connection c = super.getConnection();

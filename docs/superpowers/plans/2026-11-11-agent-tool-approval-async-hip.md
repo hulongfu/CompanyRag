@@ -4370,3 +4370,106 @@ docker run --entrypoint sh prom/prometheus:v2.53.1 -c \
 - `mvn -pl company-rag-bootstrap package` 假成功（§37 警告 1）。
 - DB 抖动时积压 Gauge 退回 0.0（§37 警告 2）。
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。
+
+## §39 计划文档 v39：runbook 6.1 第 12 条 **已修复**（checkpoint 双套索引 + 重启 `already exists`）
+
+### 1. 缺陷与裁决
+
+同一张 checkpoint 表上叠出两套索引，且每次进程重启刷一条
+
+```text
+org.postgresql.util.PSQLException: ERROR: relation "idx_lg4jcheckpoint_thread_id" already exists
+```
+
+根因两条，互相放大：
+
+1. **索引名是 schema 级唯一**。框架 `PostgresSaver.initTable` 的 create 批次用无前缀名
+   （`idx_lg4jcheckpoint_thread_id` 等 3 条），项目 `WorkflowDdl` 用带 schema 前缀名
+   （`idx_tenant_default_lg4jcheckpoint_thread_id` 等 3 条）。两组名字互不冲突 → 同一张表上
+   堆出两套语义完全相同的索引，每次写 checkpoint 维护双份（写放大 + 占用）。
+2. **框架那 3 条 `CREATE INDEX` 没有 `IF NOT EXISTS`**（`javap -p -c` 反编译
+   `spring-ai-alibaba-graph-core-1.1.2.2` 的 `PostgresSaver.initTable` 常量池实证）。
+   `ensuredTenants` 只在**单进程内**按租户去重，重启后是空的 → 每次重启、以及多实例部署里
+   第二个实例启动，都会重跑框架 DDL 撞上上一轮自己留下的无前缀索引，必抛该异常。
+
+框架 DDL 原文（反编译常量池）：
+
+```sql
+CREATE INDEX idx_lg4jcheckpoint_thread_id ON GraphCheckpoint(thread_id);
+CREATE INDEX idx_lg4jcheckpoint_thread_id_saved_at_desc ON GraphCheckpoint(thread_id, saved_at DESC);
+CREATE UNIQUE INDEX idx_unique_lg4jthread_thread_name_unreleased ON GraphThread(thread_name) WHERE is_released = FALSE;
+```
+
+用户裁决：修 saver 索引逻辑，并手工 SQL 清理 `tenant_default` 的无前缀冗余索引。
+
+### 2. 实施
+
+| 文件 | 改动 |
+|------|------|
+| `WorkflowDdl` | 抽出 `CHECKPOINT_TEMPLATE`（两表 + 3 条**前缀名 + `IF NOT EXISTS`** 索引）与 `CHECKPOINT_DROP_TEMPLATE`；新增 `buildCheckpoint(schema)` / `buildCheckpointDrop(schema)`。`TEMPLATE` 拼接 checkpoint 段 + `CHECKPOINT_GRANT_TEMPLATE`，superuser 预建通道产物逐字不变（`WorkflowDdlTest` 的 `init.sql`/`V7` 同步守卫仍绿） |
+| `TenantAwarePostgresSaver` / `AgentTenantPostgresSaver` | 各覆写框架 `protected void initTable(dropTablesFirst, createTables)`，**不再调用框架 DDL**，改为执行 `WorkflowDdl.buildCheckpoint(schema)`。两条建表通道（superuser 预建 / saver 自建）从此共用同一份索引名，互为幂等重放 |
+| `TenantAwareDataSource` | 抽出 `public static requireValidSchema(schema)`（预编译 `Pattern`），saver 拼 schema 进 DDL 文本前统一走它；`getConnection()` 原有的注入校验改为复用同一实现，消除两处各抄一份正则 |
+| 新增 `CheckpointIndexIdempotencyIT` | Testcontainers 真 PG，3 例：① 只建出前缀索引、框架 3 个无前缀名计数必须为 0；② 换全新 saver 实例（等价重启后 `ensuredTenants` 为空）重放不抛异常且索引数不变；③ 连续 3 次重放后 `graphcheckpoint` 恰 3 条索引（主键+2）、`graphthread` 恰 2 条（主键+1） |
+| `WorkflowDdlTest` | 新增 `buildCheckpoint_usesPrefixedAndIdempotentIndexNames`：断言 checkpoint 段三条索引**同时**具备前缀名与 `IF NOT EXISTS`，且 GRANT 不在 saver 通道产物内 |
+
+**GRANT 为什么单独拆出**：`GRANT` 留在 `CHECKPOINT_TEMPLATE` 里会让 saver（应用身份）在
+表属主非它时抛 42501，把整批 DDL（含建表）一起回滚，反而废掉「应用自建」这条兜底通道。
+应用自己建的表本就归它所有，也不需要 GRANT。故 GRANT 只留在 superuser 预建通道。
+
+**顺带修掉一处 §38 遗漏（非本条引入）**：`WorkflowInfraIntegrationIT` 手工 `CREATE TABLE
+workflow_instance` 缺 `idempotency_key` 列 → 第 11 条把该字段映射进实体后，该 IT 4 例报
+`ERROR: column "idempotency_key" does not exist`（42703）。已在建表语句补列并注因。
+这是「手建表与 `WorkflowDdl` 人工同步」的第 N 次踩坑，仍归 §35 警告 1 登记项。
+
+**风险说明（DB / 权限）**：
+- 结构不变，**无需 DBA 执行迁移**；只是不再创建冗余索引，加一次性 DROP。
+- DROP 前置检查：`pg_stat_user_indexes` 显示三条无前缀索引 `idx_scan` 分别为 341 / 73 / 9。
+  这些扫描发生在旧代码路径（`ORDER BY saved_at DESC` 走 `(thread_id, saved_at DESC)`），
+  DROP 后优化器改用定义完全相同的前缀索引，`EXISTS` 于其他 7 个租户 schema 的同类索引
+  全部只有前缀版，实测读写正常 —— 但**回滚窗口内若需恢复，只能 `REINDEX`/重建**，
+  故 DROP 语句与前缀版定义已在本节留痕。
+- 覆写 `initTable` 依赖框架 protected 签名不变。`AgentTenantPostgresSaver` 的 `initTable`
+  由父类**构造器**虚分派触发，执行时线程必须已持有 `TenantContext`（`AgentFactory.createTenantSaver`
+  已保证）；签名或调用时机在升级 graph-core 时会由编译期/IT 立即暴露，不会静默退化。
+
+### 3. 验证（窄范围真实运行）
+
+- 绿（cwd `D:/tmp/CompanyRag`）：
+  - `mvn -o -pl company-rag-common test -Dtest=WorkflowDdlTest` → `Tests run: 13, Failures: 0, Errors: 0`
+  - `mvn -o -pl company-rag-workflow test -Dtest=CheckpointIndexIdempotencyIT -Dgroups=integration-test -DexcludedGroups=none` → `Tests run: 3, Failures: 0, Errors: 0`
+  - 同法 `WorkflowInfraIntegrationIT` → `Tests run: 5, Failures: 0`（补列前 4 例 42703 红）
+  - 同法 `company-rag-agent -Dtest=AgentApprovalResumeRealSaverIT` → `Tests run: 6, Failures: 0`
+  - `mvn -o -pl company-rag-agent test -Dtest=AgentTenantPostgresSaverSnapshotTest` → `Tests run: 3, Failures: 0`
+  - `mvn -o -pl company-rag-tenant test` → `Tests run: 121, Failures: 0, Errors: 0, Skipped: 7`
+- 真 PG（`docker-pgvector-1`，superuser）行为验证：
+  - DROP 前 `pg_indexes` 确认 `tenant_default` 6 条 `idx_%lg4j%`，其中 3 条无前缀，且
+    `indexdef` 与前缀版**逐字等价**（同为 btree、同列、同 `WHERE is_released = false`）。
+  - DROP 三条无前缀索引 → `DROP INDEX` ×3 → 复查
+    `COUNT(*) ... WHERE indexname IN (三个无前缀名)` = **0**；全库 8 个租户 schema 各剩 3 条前缀索引。
+  - 把 `buildCheckpoint("tenant_default")` 渲染出的语句在真库连跑两遍 → 全部
+    `NOTICE: ... already exists, skipping`，退出码 0，索引数仍为 3（不再出现 `already exists` 报错）。
+- 变异判别力 1（saver 覆写退回框架实现）：`TenantAwarePostgresSaver.initTable` 开头插入
+  `if (true) { super.initTable(dropTablesFirst, createTables); return; }` →
+  `mvn -o -pl company-rag-workflow test -Dtest=CheckpointIndexIdempotencyIT -Dgroups=integration-test -DexcludedGroups=none`
+  → `Tests run: 3, Failures: 1`，失败断言原文：
+  `org.opentest4j.AssertionFailedError: 出现框架的无前缀索引 idx_lg4jcheckpoint_thread_id：说明执行的是框架内置 DDL，会与项目前缀索引叠成两套 ==> expected: <0> but was: <1>`；
+  另两例同时抛 `PSQLException: ERROR: relation "idx_lg4jcheckpoint_thread_id" already exists`
+  （即原缺陷异常被精确复现）→ 恢复后 `Tests run: 3, Failures: 0`。
+- 变异判别力 2（checkpoint 索引丢 `IF NOT EXISTS`）：`WorkflowDdl.CHECKPOINT_TEMPLATE` 中
+  `CREATE INDEX IF NOT EXISTS idx_%1$s_lg4jcheckpoint_thread_id` 去掉 `IF NOT EXISTS` →
+  `mvn -o -pl company-rag-common test -Dtest=WorkflowDdlTest` → `Tests run: 13, Failures: 1`，
+  红在 `WorkflowDdlTest.buildCheckpoint_usesPrefixedAndIdempotentIndexNames(WorkflowDdlTest.java:93)`
+  → 恢复后 `Tests run: 13, Failures: 0`。
+  **口径限定**：该变异下 IT **不会**转红 —— `ensureTablesForCurrentTenant` 有意吞掉 42P07
+  （多实例并发建表容错），所以「幂等」这条只能由 common 的文本守卫钉住，不能声称 IT 覆盖它。
+- 未跑全仓套件（按验证窄范围约束）。
+
+### 4. 剩余缺口（v39）
+
+- runbook 6.1 第 13 条（`/chat` 白名单缺失 + `rag_session` id=140 探针残留清理；
+  13a sessionId 路径段特殊字符问题按裁决**登记不修**）—— 本节之后处理。
+- IT 白名单双处人工同步（§35 警告 1）：**本轮再次踩到**（`WorkflowInfraIntegrationIT` 缺
+  `idempotency_key` 列），已升级为「手建表缺列即 42703」的重复证据，仍不修。
+- `mvn -pl company-rag-bootstrap package` 假成功（§37 警告 1）。
+- DB 抖动时积压 Gauge 退回 0.0（§37 警告 2）。
+- 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。

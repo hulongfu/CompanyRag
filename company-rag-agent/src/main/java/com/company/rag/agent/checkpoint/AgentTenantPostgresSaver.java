@@ -4,6 +4,7 @@ import com.alibaba.cloud.ai.graph.RunnableConfig;
 import com.alibaba.cloud.ai.graph.checkpoint.BaseCheckpointSaver;
 import com.alibaba.cloud.ai.graph.checkpoint.Checkpoint;
 import com.alibaba.cloud.ai.graph.checkpoint.savers.postgresql.PostgresSaver;
+import com.company.rag.common.constant.WorkflowDdl;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
 import com.company.rag.tenant.db.TenantAwareDataSource;
@@ -154,10 +155,39 @@ public class AgentTenantPostgresSaver extends PostgresSaver {
     }
 
     /**
+     * 覆写框架建表：只执行本项目 checkpoint DDL，绝不执行框架内置那份。
+     *
+     * <p>原因与 workflow 侧 {@code TenantAwarePostgresSaver#initTable} 完全一致
+     * （runbook 6.1 第 12 条）：框架那份索引 DDL 无 {@code IF NOT EXISTS} 且索引名无 schema 前缀，
+     * 既会在同一张表上叠出两套索引，又会在每次进程重启时刷
+     * {@code relation "idx_lg4jcheckpoint_thread_id" already exists}。</p>
+     *
+     * <p>本方法由父类构造器触发（虚分派到本覆写），因此执行时线程上必须已持有
+     * {@code TenantContext}——{@code AgentFactory.createTenantSaver} 已保证这一点。</p>
+     */
+    @Override
+    protected void initTable(boolean dropTablesFirst, boolean createTables) throws SQLException {
+        if (!dropTablesFirst && !createTables) {
+            return;
+        }
+        String schema = TenantAwareDataSource.requireValidSchema(TenantContext.getSchema());
+        try (Connection c = getConnection(); java.sql.Statement st = c.createStatement()) {
+            if (dropTablesFirst) {
+                st.execute(WorkflowDdl.buildCheckpointDrop(schema));
+            }
+            if (createTables) {
+                st.execute(WorkflowDdl.buildCheckpoint(schema));
+            }
+        }
+    }
+
+    /**
      * 在当前租户 schema 内建 checkpoint 表。
      *
-     * <p>参数顺序为 {@code initTable(dropTablesFirst, createTables)}，第一个是 drop。
-     * 并发建表的 42P07 与「表已由迁移脚本以 superuser 预建、应用无 schema CREATE 权限」的
+     * <p>建表语句来自 {@link WorkflowDdl#buildCheckpoint}（见 {@link #initTable}），
+     * 全部对象带 {@code IF NOT EXISTS}，重启与多实例并发重放均安全。
+     *
+     * <p>并发建表的 42P07 与「表已由迁移脚本以 superuser 预建、应用无 schema CREATE 权限」的
      * 42501 都必须忽略，否则每个租户首次落 checkpoint 就会失败。
      *
      * @param dropFirst 是否先删表（仅测试用）

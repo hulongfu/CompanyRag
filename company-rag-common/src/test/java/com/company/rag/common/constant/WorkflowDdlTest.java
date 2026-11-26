@@ -73,6 +73,62 @@ class WorkflowDdlTest {
                 "RLS 只能套在三张带 tenant_id 的 workflow 表上，checkpoint 表加了会完全读不到");
     }
 
+    /** 框架 PostgresSaver 内置 DDL 里的索引名（无前缀），项目侧绝不能出现，否则同表叠出两套索引 */
+    private static final java.util.List<String> FRAMEWORK_UNPREFIXED_INDEXES = java.util.List.of(
+            "idx_lg4jcheckpoint_thread_id",
+            "idx_lg4jcheckpoint_thread_id_saved_at_desc",
+            "idx_unique_lg4jthread_thread_name_unreleased");
+
+    @Test
+    void buildCheckpoint_usesPrefixedAndIdempotentIndexNames() {
+        String ddl = WorkflowDdl.buildCheckpoint("tenant_a");
+
+        // 索引名必须带 schema 前缀：索引名 schema 内唯一，无前缀名与框架那份互不冲突 → 双份索引
+        assertTrue(ddl.contains("CREATE INDEX IF NOT EXISTS idx_tenant_a_lg4jcheckpoint_thread_id"));
+        assertTrue(ddl.contains("ON tenant_a.GraphCheckpoint (thread_id)"));
+        assertTrue(ddl.contains("CREATE UNIQUE INDEX IF NOT EXISTS "
+                + "idx_tenant_a_unique_lg4jthread_thread_name_unreleased"));
+        // 重启/多实例重放的前提：任何 CREATE 都必须带 IF NOT EXISTS，否则第二次必抛 already exists
+        assertTrue(ddl.contains("CREATE INDEX IF NOT EXISTS"));
+        assertFalse(ddl.contains("CREATE INDEX idx_"), "存在无 IF NOT EXISTS 的 CREATE INDEX");
+        assertFalse(ddl.contains("CREATE UNIQUE INDEX idx_"), "存在无 IF NOT EXISTS 的 CREATE UNIQUE INDEX");
+        for (String frameworkIndex : FRAMEWORK_UNPREFIXED_INDEXES) {
+            assertFalse(ddl.contains(" " + frameworkIndex),
+                    "出现了框架的无前缀索引名，会与项目前缀索引叠成两套：" + frameworkIndex);
+        }
+    }
+
+    @Test
+    void buildCheckpoint_omitsGrantAndRlsSoApplicationIdentityCanExecuteIt() {
+        String ddl = WorkflowDdl.buildCheckpoint("tenant_a");
+
+        // saver 以应用身份执行：GRANT 非自己属主的表会 42501 并把整批（含建表）一起回滚，
+        // RLS/policy 需要属主权限且 checkpoint 表无 tenant_id 列，套上会完全读不到。
+        assertFalse(ddl.contains("GRANT"), "saver 通道不能带 GRANT：非属主执行必 42501 拖垮整批 DDL");
+        assertFalse(ddl.contains("ROW LEVEL SECURITY"));
+        assertFalse(ddl.contains("POLICY"));
+        // 但两张表本身必须在，否则 saver 读写直接 relation does not exist
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.GraphThread"));
+        assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS tenant_a.GraphCheckpoint"));
+    }
+
+    @Test
+    void buildCheckpoint_isContainedInBuildSoBothChannelsShareOneSchema() {
+        // 预建通道（superuser）与 saver 自建通道必须逐字同源，否则两条通道各建一套结构又回到双索引
+        String schema = "tenant_share";
+        assertTrue(WorkflowDdl.build(schema).contains(WorkflowDdl.buildCheckpoint(schema)),
+                "build() 与 buildCheckpoint() 已漂移：checkpoint 结构出现两份真相");
+    }
+
+    @Test
+    void buildCheckpointDrop_dropsBothTablesScopedToSchema() {
+        String drop = WorkflowDdl.buildCheckpointDrop("tenant_a");
+        assertTrue(drop.contains("DROP TABLE IF EXISTS tenant_a.GraphCheckpoint CASCADE"));
+        assertTrue(drop.contains("DROP TABLE IF EXISTS tenant_a.GraphThread CASCADE"));
+        assertFalse(drop.contains("DROP TABLE IF EXISTS GraphCheckpoint"),
+                "不限定 schema 的 DROP 会随 search_path 漂移到别的租户");
+    }
+
     @Test
     void build_leavesNoUnrenderedPlaceholder() {
         String ddl = WorkflowDdl.build("tenant_abc_123");

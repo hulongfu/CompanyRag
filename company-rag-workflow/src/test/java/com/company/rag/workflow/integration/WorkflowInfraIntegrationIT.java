@@ -102,7 +102,9 @@ class WorkflowInfraIntegrationIT {
                         + "current_node VARCHAR(128), interrupted_at VARCHAR(128), thread_id VARCHAR(256) NOT NULL, "
                         // origin_* 两列必须与 WorkflowDdl 同步：实体字段一旦映射到 insert，缺列即 42703
                         + "created_by VARCHAR(64), created_at TIMESTAMP DEFAULT now(), updated_at TIMESTAMP DEFAULT now(), "
-                        + "origin_session_id VARCHAR(128), origin_user_id BIGINT)");
+                        + "origin_session_id VARCHAR(128), origin_user_id BIGINT, "
+                        // idempotency_key 必须与 WorkflowDdl 同步：实体字段一旦映射到 insert，缺列即 42703
+                        + "idempotency_key VARCHAR(128))");
                 st.execute("CREATE TABLE IF NOT EXISTS " + schema + ".workflow_approval_task ("
                         + "id BIGSERIAL PRIMARY KEY, tenant_id BIGINT, instance_id BIGINT, node_id VARCHAR(128), "
                         + "approver_role VARCHAR(64), status VARCHAR(32), payload_json TEXT, "

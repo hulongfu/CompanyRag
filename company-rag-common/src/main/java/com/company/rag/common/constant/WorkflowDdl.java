@@ -22,6 +22,64 @@ public final class WorkflowDdl {
         // 工具类，禁止实例化
     }
 
+    /**
+     * checkpoint 两表及其索引的结构（框架 saver 读写的裸表名 + 项目自有前缀索引名）。
+     *
+     * <p>单独成常量有两个理由：① saver 侧只需这一段，跑整个 {@link #TEMPLATE} 会连带
+     * RLS/policy/grant，应用身份必然 42501；② saver 必须与预建通道用同一份索引名，否则
+     * 各建一套就是双份索引写放大（runbook 6.1 第 12 条）。</p>
+     *
+     * <p>索引名必须带 schema 前缀：索引名是 schema 级唯一的，框架 saver 用的是无前缀名，
+     * 与本项目前缀名互不冲突，于是同一张表上会堆出两套索引。</p>
+     */
+    private static final String CHECKPOINT_TEMPLATE = """
+            -- checkpoint 表：结构必须与 graph-core 的 PostgresSaver 内置 DDL 逐字段一致
+            -- （表名/列名不可改，saver 按未限定名读写，落点由 search_path 决定）。
+            -- 必须在此预建：应用身份对租户 schema 只有 USAGE 无 CREATE，saver 自建必然 42501。
+            -- 无 tenant_id 列，隔离完全依赖 schema（对齐 workflow-infra 设计 §5.2）。
+            CREATE TABLE IF NOT EXISTS %1$s.GraphThread (
+                thread_id UUID PRIMARY KEY,
+                thread_name VARCHAR(255),
+                is_released BOOLEAN DEFAULT FALSE NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS %1$s.GraphCheckpoint (
+                checkpoint_id UUID PRIMARY KEY,
+                parent_checkpoint_id UUID,
+                thread_id UUID NOT NULL,
+                node_id VARCHAR(255),
+                next_node_id VARCHAR(255),
+                state_data JSONB NOT NULL,
+                state_content_type VARCHAR(100) NOT NULL,
+                saved_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT fk_thread FOREIGN KEY (thread_id)
+                    REFERENCES %1$s.GraphThread (thread_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_%1$s_lg4jcheckpoint_thread_id
+                ON %1$s.GraphCheckpoint (thread_id);
+            CREATE INDEX IF NOT EXISTS idx_%1$s_lg4jcheckpoint_thread_id_saved_at_desc
+                ON %1$s.GraphCheckpoint (thread_id, saved_at DESC);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_%1$s_unique_lg4jthread_thread_name_unreleased
+                ON %1$s.GraphThread (thread_name) WHERE is_released = FALSE;
+            """;
+
+    /** checkpoint 两表的删除语句（限定 schema，避免误删其他租户；CASCADE 连带索引/外键）。 */
+    private static final String CHECKPOINT_DROP_TEMPLATE = """
+            DROP TABLE IF EXISTS %1$s.GraphCheckpoint CASCADE;
+            DROP TABLE IF EXISTS %1$s.GraphThread CASCADE;
+            """;
+
+    /**
+     * checkpoint 两表的授权（仅 superuser 预建通道用）。
+     *
+     * <p>不放进 {@link #CHECKPOINT_TEMPLATE}：saver 以应用身份执行，若表属主不是它，
+     * {@code GRANT} 会抛 42501 并把整批（含建表）一起回滚，反而让「应用自建」这条通道失效。
+     * 应用自己建的表本就是它所有，本来也不需要 GRANT。</p>
+     */
+    private static final String CHECKPOINT_GRANT_TEMPLATE = """
+            GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.GraphThread TO company_rag_app;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.GraphCheckpoint TO company_rag_app;
+            """;
+
     private static final String TEMPLATE = """
             CREATE TABLE IF NOT EXISTS %1$s.workflow_instance (
                 id BIGSERIAL PRIMARY KEY,
@@ -108,39 +166,31 @@ public final class WorkflowDdl {
             GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.workflow_definition TO company_rag_app;
             GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_app;
 
-            -- checkpoint 表：结构必须与 graph-core 的 PostgresSaver 内置 DDL 逐字段一致
-            -- （表名/列名/类型不可改，saver 按未限定名读写，落点由 search_path 决定）。
-            -- 必须在此预建：应用身份对租户 schema 只有 USAGE 无 CREATE，saver 自建必然 42501。
-            -- 无 tenant_id 列，隔离完全依赖 schema（对齐 workflow-infra 设计 §5.2）。
-            CREATE TABLE IF NOT EXISTS %1$s.GraphThread (
-                thread_id UUID PRIMARY KEY,
-                thread_name VARCHAR(255),
-                is_released BOOLEAN DEFAULT FALSE NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS %1$s.GraphCheckpoint (
-                checkpoint_id UUID PRIMARY KEY,
-                parent_checkpoint_id UUID,
-                thread_id UUID NOT NULL,
-                node_id VARCHAR(255),
-                next_node_id VARCHAR(255),
-                state_data JSONB NOT NULL,
-                state_content_type VARCHAR(100) NOT NULL,
-                saved_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                CONSTRAINT fk_thread FOREIGN KEY (thread_id)
-                    REFERENCES %1$s.GraphThread (thread_id) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS idx_%1$s_lg4jcheckpoint_thread_id
-                ON %1$s.GraphCheckpoint (thread_id);
-            CREATE INDEX IF NOT EXISTS idx_%1$s_lg4jcheckpoint_thread_id_saved_at_desc
-                ON %1$s.GraphCheckpoint (thread_id, saved_at DESC);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_%1$s_unique_lg4jthread_thread_name_unreleased
-                ON %1$s.GraphThread (thread_name) WHERE is_released = FALSE;
-            GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.GraphThread TO company_rag_app;
-            GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.GraphCheckpoint TO company_rag_app;
-            """;
+             """ + CHECKPOINT_TEMPLATE + CHECKPOINT_GRANT_TEMPLATE;
 
-    /** 渲染指定 schema 的 workflow 三表 DDL（建表 + 索引 + 补列 + RLS + policy）。 */
+    /** 渲染指定 schema 的 workflow 三表 DDL（建表 + 索引 + 补列 + RLS + policy + checkpoint 表）。 */
     public static String build(String schemaName) {
         return String.format(TEMPLATE, schemaName);
+    }
+
+    /**
+     * 只渲染 checkpoint 两表及其索引（saver 自建通道用，见 saver 侧 {@code ensureTablesForCurrentTenant}）。
+     *
+     * <p>不含 RLS/policy/grant 之外的任何 workflow 表内容：saver 每次首建都在请求线程上跑，
+     * 让它执行整份 {@link #build} 会连带 {@code DROP POLICY}/{@code CREATE POLICY}，
+     * 应用身份必然 42501 而把整段 DDL 一起失败掉。</p>
+     */
+    public static String buildCheckpoint(String schemaName) {
+        return String.format(CHECKPOINT_TEMPLATE, schemaName);
+    }
+
+    /**
+     * 删除 checkpoint 两表（仅测试重建用）。
+     *
+     * <p>表名必须裸写：saver 按未限定名读写，DROP 也要落在 {@code search_path} 指向的同一张表上，
+     * 但索引/约束会随 {@code CASCADE} 一并删除，故这里限定 schema 以免误删别的租户。</p>
+     */
+    public static String buildCheckpointDrop(String schemaName) {
+        return String.format(CHECKPOINT_DROP_TEMPLATE, schemaName);
     }
 }
