@@ -454,6 +454,26 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     `PageController` 上全部 `@GetMapping` 路径，逐条要求匿名可访问 —— 将来新增页面路由忘记
     加白名单会直接转红。两次变异判别力（删 `/chat` 行 / 删无关的 `/eval` 行）均实测转红，
     失败断言原文见 §40。
+    13b. ✅ **真机实测已闭合（2026-11-27，详见计划文档 §41）**。§40 遗留的口径限定
+    （standalone MockMvc 未启动 Spring Boot 上下文，真机 `GET /chat` 返回 200 与页面渲染
+    **未经实测**）本轮已用真实进程实测收掉：起 boot jar（PID 14052，`Started ... in 27.649 seconds`）
+    后 `GET /chat` → **`HTTP/1.1 200`**、`Content-Type: text/html;charset=UTF-8`、98208 字节完整
+    页面框架（`<div id="app">` + `.mount('#app')` 齐全），且与 `/`、`/index` 的响应**md5 完全相同**
+    （`b07ee2c285305b10299a2978d3518963`）；`GET /api/session/sp-1` 仍 **401**
+    `{"code":401,"message":"未认证或 Token 无效"}`，证明未顺带放开 `/api/**`；
+    `/chat-x`、`/nope`、`/chat/` 均 **401**，证明放行是精确路径而非前缀外溢。
+    **真机结论与 §40 测试结论一致，无不一致**。实测命令与响应原文见 §41 第 3 节。
+    13c. 🟡 **`/*.html` 静态通配使 §40 反射守卫对 `.html` 后缀路由永久绿灯 —— 登记待办**。
+    `SecurityConfig` 的 `AntPathRequestMatcher("/*.html")).permitAll()` 会匿名放行**任意根级单段
+    `.html`** 路径。`PageController` 的 `/audit-log.html` 真机 200，但 `SecurityConfig` 内
+    **无任何 audit-log 显式白名单条目**，其放行完全来自该通配。后果：将来新增
+    `@GetMapping("/xxx.html")` 页面路由时，即使忘记配白名单也照样匿名 200，反射守卫
+    （断言「非 401/403」）**永远不会转红** —— §40 的「新增页面路由漏配会转红」这一保证
+    只对**不带 `.html` 后缀**的路由成立。**当前不构成泄露**：实测 `/index.html`、`/login.html`、
+    `/admin.html`、`/approval-center.html` 全部 **404**（`classpath:/templates/` 不在静态映射路径，
+    模板不可被静态 handler 直出）。**待办**：把守卫断言从「非 401/403」改为「存在显式页面白名单
+    条目」，或把 `/*.html` 收敛为显式静态目录前缀。审计「哪些页面匿名可达」时须记住
+    放行通道有**两条**（显式条目 + 该通配），只看显式清单会漏 `/audit-log.html`。
     13a. 🟡 **`GET /api/session/{sessionId}` 对含 `/`、`;`、`%` 的 sessionId 直接 400 —— 登记不修**。
     Tomcat 拒绝路径段中的编码 `/` 与矩阵分号。写路径无损：特殊字符 sessionId
     （中文 / 空格 / `&` `?` `#` `"` `'` `<` `>` `|`）能正常落库并原样取回。

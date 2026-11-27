@@ -4646,3 +4646,268 @@ NOTICE:  TOTAL illegal_count=0
   变异恢复后未触发重编译导致一次假红，判绿须确认日志有 `Compiling`。
 - DB 抖动时积压 Gauge 退回 0.0（§37 警告 2）不变。
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。
+
+
+## §41 计划文档 v41：§40 口径缺口 **真机闭合**（`GET /chat` 实测 200 + 模板渲染）+ 查出守卫例一个永久盲区
+
+> 本轮**无任何源码/测试代码改动**，是纯真机实测。因此**本轮无变异判别力验证**（变异验证的前提是
+> 存在被测代码改动，本轮没有）。作为等价代价，本轮把实测命令与响应**原文**全部留痕，
+> 并新增两项 §40 未做的反向对照（见第 3 节 ⑤⑥）。
+
+### 1. 缺陷与裁决
+
+§40 第 3 节自己写明了口径限定：`SecurityConfigPageWhitelistTest` 是 **standalone MockMvc，
+未启动 Spring Boot 上下文**，它只证明「授权规则放行 `/chat`」，**不覆盖** thymeleaf 模板渲染、
+`PageController` 视图名是否对应真实模板，且「真机 `GET /chat` 返回 200 页面内容未经实测」。
+
+本轮裁决：**必须起真实进程实测，不许用测试冒充真机**。要闭合的三个问题：
+
+| 问题 | §40 是否覆盖 | 本轮实测结论 |
+|------|:---:|------|
+| 真实过滤器链下 `/chat` 是否 200 | 否（standalone） | ✅ **200**，`Content-Type: text/html;charset=UTF-8` |
+| 返回体是否是**页面框架**（而非空壳/错误页） | 否 | ✅ 98208 字节完整 HTML，`<div id="app">` + `createApp(...).mount('#app')` 齐全 |
+| 视图名 `index` 是否对应**真实模板**并被模板引擎处理 | 否 | ✅ 模板在 jar 内存在，且模板引擎确实在链路上（反证见第 3 节 ④） |
+
+### 2. 实施（本轮只有「起服务」，无代码改动）
+
+按 §37 警告 1 的既定处置走，三步顺序固定：
+
+1. **先停实例**（jar 被运行中进程锁定时 repackage 会失败）：
+   `WALKTHROUGH_STOP_ONLY=1 bash scripts/walkthrough-run-app.sh`
+   → `[walkthrough] 端口 8080 无监听实例，无需停`
+2. **重打 boot jar**：`mvn -o -pl company-rag-bootstrap clean package -DskipTests`
+   → `BUILD SUCCESS`，日志有 `Replacing main artifact ... with repackaged archive`。
+3. **以嵌套 jar 时间戳为唯一判据**（外层 mtime 不可信，§37 警告 1）：
+
+   ```text
+    13283 Fri Nov 27 08:49:26 CST 2026 BOOT-INF/classes/com/company/rag/bootstrap/config/SecurityConfig.class
+   163913 Thu Nov 26 10:05:36 CST 2026 BOOT-INF/lib/company-rag-web-1.0.0-SNAPSHOT.jar
+   167998 Thu Nov 26 14:25:38 CST 2026 BOOT-INF/lib/company-rag-agent-1.0.0-SNAPSHOT.jar
+   ```
+
+   `SecurityConfig.class` 是 **11-27 08:49** —— 即本轮 §40 修复确实进了这个 jar（对比：开工时
+   外层 jar 停在 11-26 12:22，而 §40 提交在 11-26 20:45，旧 jar **必然不含**该修复）。
+   嵌套 web / agent jar 未重编（`-pl` 只重编 bootstrap），但两者时间戳分别 ≥ 各自模块最新源文件
+   （web 最新源 `templates/index.html` 11-25 17:07 ≤ 11-26 10:05；agent 最新源
+   `AgentTenantPostgresSaver.java` 11-26 14:25 = 11-26 14:25），故不构成陈旧 class 风险。
+4. **起服务**：`bash scripts/walkthrough-run-app.sh`（内部 `. ./.env` 注入凭据、`SERVER_PORT=8080`）
+   → `Started CompanyRagApplication in 27.649 seconds`，PID 14052，`0.0.0.0:8080 LISTENING`。
+
+### 3. 验证（真机 curl 原文，cwd `D:/tmp/CompanyRag`）
+
+**① 修复点本身 —— `GET /chat` 期望 200 且含页面框架**
+
+```console
+$ curl -s -i http://localhost:8080/chat -o /dev/null -D -
+HTTP/1.1 200
+X-Content-Type-Options: nosniff
+X-XSS-Protection: 0
+Cache-Control: no-cache, no-store, max-age=0, must-revalidate
+Pragma: no-cache
+Expires: 0
+X-Frame-Options: DENY
+Content-Type: text/html;charset=UTF-8
+Content-Language: zh-CN
+Transfer-Encoding: chunked
+Date: Fri, 27 Nov 2026 00:50:57 GMT
+```
+
+响应体首尾原文（中间省略处已标注）：
+
+```html
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CompanyRag - 企业知识库</title>
+    <link rel="stylesheet" href="https://cdn.staticfile.net/element-plus/2.6.1/index.css">
+    <script src="https://cdn.staticfile.net/vue/3.4.21/vue.global.prod.min.js"></script>
+    ...（中间 98k 字节省略）...
+    <!-- 尾部 -->
+    }
+}).use(ElementPlus).mount('#app');
+</script>
+</body>
+</html>
+```
+
+框架完整性机器判据（非人眼判断）：
+
+```console
+$ curl -s http://localhost:8080/chat | grep -c 'id="app"'     # → 1
+$ curl -s http://localhost:8080/chat | grep -c 'createApp'    # → 2
+$ curl -s -o /dev/null -w "%{http_code} %{content_type} %{size_download}\n" http://localhost:8080/chat
+200 text/html;charset=UTF-8 98208
+```
+
+**② 相邻路由未被动到 —— `/` 与 `/index` 仍 200**
+
+```console
+$ curl -s -o /dev/null -w "status=%{http_code} type=%{content_type} bytes=%{size_download}\n" http://localhost:8080/
+status=200 type=text/html;charset=UTF-8 bytes=98208
+$ curl -s -o /dev/null -w "status=%{http_code} type=%{content_type} bytes=%{size_download}\n" http://localhost:8080/index
+status=200 type=text/html;charset=UTF-8 bytes=98208
+```
+
+三路由命中同一 handler 的**强证据**（不只是都 200，而是字节级同一份渲染结果）：
+
+```console
+$ curl -s http://localhost:8080/chat | md5sum   # b07ee2c285305b10299a2978d3518963  *-
+$ curl -s http://localhost:8080/      | md5sum   # b07ee2c285305b10299a2978d3518963  *-
+```
+
+**③ 没顺带放开 `/api/**` —— 期望仍 401**
+
+```console
+$ curl -s -i http://localhost:8080/api/session/sp-1 | head -12
+HTTP/1.1 401
+X-Content-Type-Options: nosniff
+X-XSS-Protection: 0
+Cache-Control: no-cache, no-store, max-age=0, must-revalidate
+Pragma: no-cache
+Expires: 0
+X-Frame-Options: DENY
+Content-Type: application/json;charset=UTF-8
+Content-Length: 50
+Date: Fri, 27 Nov 2026 00:51:01 GMT
+
+{"code":401,"message":"未认证或 Token 无效"}
+```
+
+**④ 模板渲染真发生（不是静态资源直出冒充）**
+
+`PageController` 的 9 个视图名与 jar 内模板**一一对应**（嵌套 `company-rag-web` jar 内 `templates/`
+恰好 9 个 `.html`，与 `index/login/documents/admin/eval/approval-center/mcp-status/
+workflow-definitions/audit-log` 九个视图名完全重合），且
+`company-rag-web/src/main/resources/static/` 目录为**空**，不存在静态资源顶替模板的可能。
+
+模板引擎确实在链路上的**反证**（拿带 thymeleaf 属性的页面比对源文件与响应）：
+
+```console
+$ diff <(sed -n '20,26p' company-rag-web/src/main/resources/templates/mcp-status.html) \
+       <(curl -s http://localhost:8080/mcp-status | sed -n '20,26p')
+5c5
+< <script th:inline="none">
+---
+> <script>
+$ wc -c < company-rag-web/src/main/resources/templates/mcp-status.html   # 1930
+$ curl -s http://localhost:8080/mcp-status | wc -c                       # 1877
+```
+
+即源文件里的 `th:inline="none"` 属性在响应中**已被模板引擎消费掉**，字节数随之变化。这条比
+「响应里找不到 `th:` 属性」更有说服力：它证明链路上真有 thymeleaf，只是 `index.html` 本身
+**不含任何 thymeleaf 属性**（`grep -o "[[:space:]]th:[a-zA-Z-]*" templates/index.html` → 0 命中，
+`xmlns:th` 亦为 0；此前若看到 42 次 `th:` 命中，那是 `width:`/`min-width:`/`max-width:`/`month:`
+的子串误匹配）。所以 `/chat` 的响应与源模板**字节数相同（98208）是正确结果**，不是「没渲染」。
+
+**⑤ 反向对照：白名单是精确路径，不是前缀匹配**
+
+```console
+$ for p in /chat-x /nope /chat/ ; do curl -s -o /dev/null -w "%{http_code} $p\n" "http://localhost:8080$p"; done
+401 /chat-x
+401 /nope
+401 /chat/
+```
+
+`/chat` 的放行没有外溢成 `/chat/**` 前缀放行。`/chat/`（带尾斜杠）得 401 而非 404，是
+Spring Boot 3.x 默认关闭 trailing-slash 匹配后落入 `anyRequest().authenticated()`，属预期。
+
+**⑥ 反向对照：模板源码不会被 `/*.html` 静态通配直出**
+
+`SecurityConfig` 有 `new AntPathRequestMatcher("/*.html")).permitAll()` 这条静态资源通配，
+需确认它不会让人绕过 controller 直接读到模板源文件：
+
+```console
+$ for p in /index.html /login.html /admin.html /approval-center.html; do
+    curl -s -o /dev/null -w "%{http_code} $p\n" "http://localhost:8080$p"; done
+404 /index.html
+404 /login.html
+404 /admin.html
+404 /approval-center.html
+```
+
+`classpath:/templates/` 不在静态资源映射路径内，模板**不可**被静态 handler 直出，无源码泄露。
+
+**⑦ `PageController` 全部路由真机状态（§40 守卫例的真机对照）**
+
+```console
+/                        status=200 bytes=98208
+/index                   status=200 bytes=98208
+/chat                    status=200 bytes=98208
+/login                   status=200 bytes=3919
+/documents               status=200 bytes=9749
+/admin                   status=200 bytes=4757
+/eval                    status=200 bytes=33030
+/approval-center         status=200 bytes=52813
+/mcp-status              status=200 bytes=1877
+/workflow-definitions    status=200 bytes=15904
+/audit-log.html          status=200 bytes=15500
+```
+
+启动后日志无 `Circular view path` / `TemplateInputException`；仅有的 ERROR 是 MCP client
+`http://localhost:9001/mcp` 连接拒绝（该 MCP server 未启动，与页面路由无关）。
+
+**结论：真机结果与 §40 的测试结论完全一致，未发现不一致。** §40 那条口径限定的三个子问题
+（真实过滤器链、模板渲染、视图名↔模板对应）本轮全部实测闭合。
+
+### 4. 🔴→🟡 严重/警告/建议
+
+#### 严重
+本轮未发现新的严重缺陷。真机行为与 §40 结论一致，`/chat` 缺陷确认已闭合。
+
+#### 警告 1：`/*.html` 通配让 §40 的反射守卫对 `.html` 后缀路由**永久绿灯**（本轮查出的真实盲区）
+
+`SecurityConfig` 有静态资源通配 `new AntPathRequestMatcher("/*.html")).permitAll()`。
+`PageController` 里恰好有一条 `.html` 后缀路由：`@GetMapping("/audit-log.html")`。真机实测它 **200**，
+但 `SecurityConfig` 全文 `grep -n "audit"` → **无任何 audit-log 显式白名单条目** —— 它的放行
+完全来自那条通配，不是显式配置。
+
+由此得到两条后果：
+
+- **§40 文档记录的白名单清单不完整**：§40 与 runbook 第 13 条把页面白名单描述为若干条显式
+  `AntPathRequestMatcher`（`/`、`/login`、`/index`、`/chat`、`/eval`、`/admin`、`/documents`、
+  `/approval-center`、`/mcp-status`、`/workflow-definitions`），但实际放行页面路由的通道有**两条**：
+  显式条目 + `/*.html` 通配。按那份清单去审计「哪些页面匿名可达」会漏掉 `/audit-log.html`。
+- **守卫例存在结构性盲区**：`everyPageControllerRouteIsPermittedAnonymously` 断言的是「非 401/403」。
+  将来任何人新增一条 `@GetMapping("/xxx.html")` 页面路由，**即使完全忘记配白名单也照样匿名 200**，
+  守卫例**永远不会转红**。§40 声称的「将来新增页面路由忘记加白名单会直接转红」这个保证，
+  对**不带 `.html` 后缀**的路由成立，对带后缀的**不成立**。本轮未改测试（无代码改动纪律），
+  留作后续：要么把守卫例的断言从「非 401/403」改成「存在**显式**的页面白名单条目」，
+  要么收敛 `/*.html` 通配的范围。
+
+#### 警告 2：`/*.html` 通配本身的授权面（本轮实测未复现泄露，但语义应显式承认）
+
+`AntPathRequestMatcher("/*.html")` 匹配**任意**单段 `.html` 路径。本轮实测证明当前它
+**不构成模板源码泄露**（第 3 节 ⑥：`/index.html` 等全部 404，`templates/` 不在静态映射路径），
+也不构成越权（这些路径没有 handler）。但它的实际效果是：**任何将来落在根级单段的 `.html`
+请求都会匿名放行**。这条规则的授权影响面大于 §40 文档给人的印象，建议后续把它改成显式的
+静态资源目录前缀（`/static/**` 一类已有条目），而不是根级通配。本轮**不改**（属独立裁决项）。
+
+#### 建议 1：`/chat` 未登录时的跳转链实测无问题
+
+`templates/index.html:602` 有
+`window.location.href = '/login?redirect=' + encodeURIComponent(window.location.pathname)`。
+从 `/chat` 未登录访问时，跳转目标为 `/login?redirect=%2Fchat`，而 `/login` 本身在白名单内，
+不构成死循环。本轮只做了静态核对，**未在浏览器里跑完整登录回跳**（真机 curl 无法执行 JS）。
+
+#### 建议 2：本轮 jar 判据的适用边界写清，避免被误当成「全模块新鲜」
+
+`-pl company-rag-bootstrap clean package` 只重编 bootstrap，嵌套的 web/agent jar 取自本地
+仓库既有构建物。本轮实测目标恰好是 bootstrap 里的 `SecurityConfig` + web 里的模板，
+且两者时间戳判据都通过，所以结论成立。**若后续要实测 web/agent/rag 自身的改动，必须先
+`-am` 或先 install 对应模块，否则会出现「jar 里根本没有那处改动」的假绿**（正是 §37 警告 1
+的同族陷阱，只是换了成因）。
+
+### 5. 剩余缺口（v41）
+
+- **§40 的 `/chat` 真机口径限定 → 本轮已闭合**（第 3 节 ①②③④）。
+- **本轮新增**：§40 反射守卫对 `.html` 后缀路由永久绿灯（警告 1）。这是本轮唯一的新增待办，
+  且它属于「测试的判别力」缺陷而非生产缺陷 —— 生产行为实测全部正确。
+- **本轮新增**：`/*.html` 根级通配授权面建议收敛（警告 2），独立裁决项，未动。
+- **本轮新增**：`/chat` 的浏览器端登录回跳未实测（建议 1，curl 无法执行 JS）。
+- 13a（sessionId 路径段特殊字符）仍按 §40 裁决登记不修。
+- IT 白名单双处人工同步（§35 警告 1）不变。
+- `mvn -pl company-rag-bootstrap package` 假成功（§37 警告 1）不变；本轮另记一条同族成因（建议 2）。
+- DB 抖动时积压 Gauge 退回 0.0（§37 警告 2）不变。
+- 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。
