@@ -35,18 +35,29 @@ docker info >/dev/null && echo "docker OK" || echo "Docker 未运行 —— 门�
 > （`scripts/ci-approval-gate-it.sh`，见 6.3）。手工执行仍可用于本地预检，把 `mvn` 换成
 > 本机路径并带上 `-o -Dmaven.repo.local=...` 即可；CI 侧不加 `-o`，走 runner 的在线仓库。
 
+> **§42 之后（2026-11-27）**：**不要再手抄 `-Dtest` / `-pl` 清单**。门禁成员的唯一数据源是
+> `scripts/gate-it-manifest.sh`（= git 索引里全部 `*IT.java` − 显式豁免清单），CI 与本地预检
+> 都从它派生，因此下面的命令**刻意写成从脚本取值**，手抄等于重新引入 §42 消灭的那份副本。
+> 想知道本轮到底会跑哪 9 个类：`bash scripts/gate-it-manifest.sh`。
+
 **必须执行的命令（审批域限定版，已实跑通过）**：
 
 ```bash
 cd D:/tmp/CompanyRag
+# 清单唯一数据源：任一非 0 说明门禁清单不可信，此时预检结果没有意义
+GATE_IT_CLASSES=$(bash scripts/gate-it-manifest.sh --classes) || exit 1
+GATE_MODULES=$(bash scripts/gate-it-manifest.sh --modules) || exit 1
 JAVA_HOME=D:/programFile/java/jdk-17 \
   D:/programFile/java/apache-maven-3.6.3/bin/mvn -o \
   -Dmaven.repo.local=D:/programFile/ai-repository \
   -Pintegration-test \
-  -pl company-rag-agent,company-rag-rag,company-rag-web,company-rag-workflow -am \
-  -Dtest='ToolApproval*IT,AgentApproval*IT,TenantAgentIsolationIT,JsonGraphWorkflowIT,WorkflowDefinitionDdlIT,DocumentPublishApprovalPipelineIT' \
+  -pl "$GATE_MODULES" -am \
+  -Dtest="$GATE_IT_CLASSES" \
   -Dsurefire.failIfNoSpecifiedTests=false test
 ```
+
+> 本地预检也建议先跑 `bash scripts/ci-approval-gate-it.sh`（带 Docker 探测、跑前陈旧报告清理
+> 与独立断言），上面这条展开命令只在需要自定义 `-o` / 仓库路径时使用。
 
 **2026-11-25 实跑结果**（cwd `D:/tmp/CompanyRag`，`real 1m52.773s`，`BUILD SUCCESS`）：
 
@@ -140,6 +151,13 @@ surefire 汇总 **合计 1309 例，Failures: 0，Errors: 0，Skipped: 11**：
 「联合放开没验证过」才保留**。两者现在的区别只是范围与耗时：白名单版只跑审批链路相关 IT
 （约 1m50s），整模块放开跑全部 1309 例（约 2m44s）。按 1.2 的 T9 决策，日常仍可用白名单版做
 门禁；整模块放开版已具备作为放开前最终验证的资格。
+
+> **§42 之后（2026-11-27）的口径修正**：上面「白名单版」这个说法已经名不副实 —— 它现在不是
+> 一份人工维护的名单，而是 `scripts/gate-it-manifest.sh` 从 git 索引派生出的**全部非豁免 `*IT`**
+> （当前 9 个类）。也就是说 1.2 与 1.3 的区别**不再是「白名单 vs 放开」**，而是：
+> 1.2 = 全部 `*IT`（− 3 条外部依赖豁免）+ 独立断言；1.3 = `*IT` 加上全部普通单测。
+> 新增 `*IT` 会自动进 1.2，无需任何人工登记；本节手写的 `-pl` 只影响 1.3 的放开范围，
+> 与门禁无关，故不随门禁清单变动。
 
 真机 rerank 的 `latency < 5000ms` 断言只在配了真实 key 时才会执行，属外网链路粗筛，
 **不是性能 SLA**，不得作为性能结论引用。
@@ -535,15 +553,45 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     `SILICONFLOW_API_KEY`、`POSTGRES_SUPERUSER_PASSWORD`、`JWT_SECRET` 永久写入远端历史，
     属不可逆泄露。将来若某条 IT 确实需要密钥，只能走 Gitee Go 流水线的密钥/环境变量配置。
 
-21. 🟡 **假绿风险已由 `scripts/ci-assert-it-ran.sh` 封堵，但白名单需人工同步**。
+21. ✅ ~~**假绿风险已由 `scripts/ci-assert-it-ran.sh` 封堵，但白名单需人工同步**~~
+    → **§42 已闭合（2026-11-27）**：白名单不再存在，门禁成员由 `scripts/gate-it-manifest.sh`
+    从 git 索引派生（详见计划文档 §42）。
     门禁命令带 `-Dsurefire.failIfNoSpecifiedTests=false`（`-am` 带进的模块无匹配类，不加会断构建），
     它同时让「一个测试都没匹配到」变成 `BUILD SUCCESS`。故 maven 退出码之后独立核 surefire 报告：
     期望类必须有报告、`Tests run > 0`、`Failures/Errors` 为 0。
-    **5 条判定路径均已实测**：绿→0；类无报告→1；有报告但 `Tests run=0`→1；报告根不存在→2；
-    无参数→2。且用 `MVN=true`（伪造 maven 成功）验证过断言确实能把假绿拦成 `exit 1`。
-    **残留缺口**：新增审批域 IT 时，`ci-approval-gate-it.sh` 的 `-Dtest` 与断言白名单
-    **两处都要手工加**，漏加则该 IT 不受门禁保护且不会报错——与 P-4 已机器化的标签约束相比，
-    这一处仍是人工约束。
+    **判定路径均已实测**：绿→0；类无报告→1；有报告但 `Tests run=0`→1；`Failures/Errors≠0`→1；
+    报告根不存在→2；根下无报告→2；无参数→2。且用 `MVN=true`（伪造 maven 成功）验证过断言
+    确实能把假绿拦成 `exit 1`。
+    ~~**残留缺口**：新增审批域 IT 时，`ci-approval-gate-it.sh` 的 `-Dtest` 与断言白名单
+    **两处都要手工加**，漏加则该 IT 不受门禁保护且不会报错~~ → **§42 已消除**：`-Dtest`、`-pl`、
+    断言入参三者由同一集合派生，构造上不可能漂移；新增 `*IT` 只要进了 git 索引就自动同时
+    受跑与受断言，未进索引则 `gate-it-manifest.sh` 直接 `exit 1`。已实测该不变量（建一个未
+    `git add` 的 `Gate42ProbeIT` → `PROBE_RC=1`）。
+
+23. ✅ **§42（2026-11-27）：门禁成员改为单一数据源派生，并封堵陈旧报告假绿**。
+    原脚本里 `-Dtest`（glob）、`-pl`、断言白名单是**三份靠人同步的清单**，§39 真实踩到
+    `WorkflowInfraIntegrationIT` 不在任何清单、缺列（42703）仍可能一路绿。现统一由
+    `scripts/gate-it-manifest.sh` 派生：
+
+    - **唯一数据源** = `git ls-files -- '*/src/test/java/*IT.java'` − 显式豁免清单。
+      索引里一个 `*IT` 都没有、或豁免后 RUN 集为空 → `exit 2`（扫描失效，不得当成通过）。
+    - **未跟踪交叉核对**：磁盘有但索引没有的 `*IT` → 违例 `exit 1`，防「新 IT 只活在本地」。
+    - **豁免需带证据**：每条必须附具体理由 + 文件存在 + 类级 `@EnabledIfSystemProperty` 守卫
+      （复用 `check-it-tags.sh` 的类级注解 awk 实现，方法级不计）。当前豁免 3 条：
+      `AuditLogTenantIsolationIT`（tenant）、`KeywordRetrievalWiringIT`、
+      `MultiRetrieveIntegrationIT`（bootstrap）—— 均依赖外部 5433 真库 / `-Dit.pg=true` /
+      外网 embedding key，与门禁「零密钥 + Testcontainers 自带容器」的前提冲突。
+    - **无环境变量旁路**：加豁免只能改脚本源码，`git diff` 即评审记录。
+    - 门禁成员 7 → **9**（新增 `WorkflowInfraIntegrationIT`、`CheckpointIndexIdempotencyIT`）；
+      `-pl` 派生结果与原先手写的 5 个模块完全一致。
+    - **陈旧报告防假绿**：门禁命令不带 clean，上一轮的 `target/surefire-reports/*` 会冒充
+      本轮结果。现跑前按门禁类精确删除其 `.txt/.xml`（实测清理 9 份后仍 `GATE_RC=1`，
+      且非门禁类的 `WorkflowDefinitionControllerTest` 报告未被误删）。
+
+    两处**变异判别力**验证（证明测试不是空转）：把未跟踪核对的 `comm -13` 改成 `comm -23`
+    → 本该红的探针场景变 `MUT1_RC=0`；把清理的 find 路径改成 `surefire-reportsX` → 陈旧报告
+    把门禁骗成 `MUT2_RC=0`「门禁通过」。两者还原后均恢复为红。**均未真跑 Testcontainers**，
+    故「9 类联合绿」仍待首次 CI 触发确认（计划文档 §42 警告 1）。
 
 22. 🟡 **`commands` 用单行 `bash scripts/...` 而非多行块标量**。本仓库唯一验证过的写法是
     `>-` 单行折叠；`|-` 多行块在 Gitee Go 上是否支持无法本地核实。故把 39 行 shell 移入脚本，

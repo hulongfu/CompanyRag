@@ -4911,3 +4911,212 @@ $ for p in /index.html /login.html /admin.html /approval-center.html; do
 - `mvn -pl company-rag-bootstrap package` 假成功（§37 警告 1）不变；本轮另记一条同族成因（建议 2）。
 - DB 抖动时积压 Gauge 退回 0.0（§37 警告 2）不变。
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。
+
+---
+
+## §42 审批域 IT 门禁的单一数据源改造（闭合 §35 警告 1）
+
+日期：2026-11-27。范围：`scripts/gate-it-manifest.sh`（新增）、`scripts/ci-approval-gate-it.sh`
+（改造）、runbook 1.2 / 1.3 / 6.3 第 21 条。**不改任何 Java 代码、不动数据库、不注入密钥、
+不真跑 Testcontainers**。
+
+### 1. 缺陷与裁决
+
+#### 1.1 缺陷（严重，已修）
+
+门禁的「实跑哪些 IT」与「断言哪些 IT 真跑了」是 `ci-approval-gate-it.sh` 里靠人同步的两份清单，
+且 `-Dtest` 用 glob：
+
+- `:48` 旧 `GATE_IT_CLASSES`（7 个类名，喂 `ci-assert-it-ran.sh`）
+- `:72` 旧 `-Dtest='ToolApproval*IT,AgentApproval*IT,...'`（glob + 显式混写，喂 maven）
+- `:71` 旧 `-pl company-rag-agent,company-rag-rag,...`（第三份人工清单）
+
+失败模式是**静默绿**：新增 `*IT` 若不匹配任何 glob、又没被手工加进 `GATE_IT_CLASSES`，
+则既不会被跑、也不会被断言，流水线全绿。§39 真实踩到 —— `WorkflowInfraIntegrationIT`
+不在任何清单，缺 `idempotency_key` 列（42703）仍可能一路绿；`CheckpointIndexIdempotencyIT`
+同样不在任一份清单。§35 警告 1 登记了该风险，§39 记「本轮再次踩到，仍不修」，本轮修。
+
+#### 1.2 附带缺陷（严重，已修）：陈旧报告可冒充本轮结果
+
+门禁命令是 `mvn ... test`，**不带 clean**。若上一轮留下 `target/surefire-reports/*.txt`
+而本轮该类根本没跑（改名 / 被标签排除 / `-Dtest` 未匹配），`ci-assert-it-ran.sh` 只核报告
+存在性与计数、**不核新鲜度**，会拿上一轮的报告判定「跑过了且零失败」。开工时实测本机
+`*/target/surefire-reports/*.txt` 现存 153 份，该风险不是理论。
+
+#### 1.3 裁决（用户逐条确认）
+
+| 决策点 | 裁决 | 理由 |
+|---|---|---|
+| 单一数据源形态 | **(b) 源码扫描主干 + (a) 精确类名生成**，`-pl` 由同一集合派生 | (a) 单独用做不到「新 IT 未登记即红」；(c) 仍需人工同步。只有扫描能构造出 **RUN ≡ ASSERT ≡ 发现集 − 豁免集** 的恒等式 |
+| 自动纳入的两个类 | **接受** `WorkflowInfraIntegrationIT`、`CheckpointIndexIdempotencyIT` 进门禁 | 二者纯 Testcontainers、零外部依赖，正是「该被拦却漏掉」的那两个 |
+| 陈旧报告防假绿 | **跑前删门禁类的 `surefire-reports` 报告** | 比 mtime 新鲜度校验更简单、无时钟依赖；只删门禁类，不动其他测试报告 |
+
+发现口径选 **git 索引（`git ls-files`）** 而非 `find` 工作区：CI checkout 里只有被跟踪文件，
+以索引为准意味着「本地看到的就是 CI 会跑的」；工作区里有、索引里没有的新 IT 单独判为违例
+（见 §42.2 第 2 步），防止「新 IT 只活在本地」把静默漏跑换个入口带回来。
+
+### 2. 实施
+
+新增 `scripts/gate-it-manifest.sh`：唯一数据源 = git 索引里的全部 `*IT.java` − 豁免清单。
+
+1. **发现**：`git ls-files -- '*/src/test/java/*IT.java'`。索引里一个 `*IT` 都没有 →
+   `exit 2`（扫描失效，不得当成通过）。
+2. **未跟踪交叉核对**：`comm -13` 比对 `find` 工作区结果，磁盘有但索引没有 → 违例 `exit 1`。
+3. **豁免校验**：豁免不是橡皮图章 —— 每条必须①在本脚本内附具体理由②文件存在（防清单腐烂）
+   ③类级确有 `@EnabledIfSystemProperty` 跳过守卫（复用 `check-it-tags.sh` 的
+   `class_level_annotation` POSIX awk 实现，方法级注解不计），任一不满足 → 违例 `exit 1`。
+4. **派生**：`--classes` 输出精确类名逗号串（喂 `-Dtest` 与断言，杜绝 glob），
+   `--modules` 输出模块逗号串（喂 `-pl`）。豁免后 RUN 集为空 → `exit 2`（清空门禁等同扫描失效）。
+5. **无旁路**：不提供任何环境变量可加豁免，改豁免只能改本文件，`git diff` 即评审记录。
+
+豁免 3 条（均为 `run-it.sh` 那条外部真库口径，混进门禁只会新增「静默跑 0 个」陷阱面），
+逐条 grep 核实过守卫：
+
+| 类 | 模块 | 守卫 | 豁免理由 |
+|---|---|---|---|
+| `AuditLogTenantIsolationIT` | tenant | `:31 @EnabledIfSystemProperty(it.pg=true)` | 需外部 5433 PG + `-Dit.pg=true` |
+| `KeywordRetrievalWiringIT` | bootstrap | `:42-43 @IntegrationTest` + `@EnabledIfSystemProperty` | 需 `-Dit.pg=true` + 外网 embedding key |
+| `MultiRetrieveIntegrationIT` | bootstrap | `:28-29 @IntegrationTest` + `@EnabledIfSystemProperty` | 需 `-Dit.pg=true` + 外网 embedding key |
+
+改造 `scripts/ci-approval-gate-it.sh`（保留原有三层防假绿与 0/1 退出码语义）：
+
+- `:50-66` 取清单：`--classes` / `--modules` 任一非 0 或产出为空 → 直接 `exit 1`。
+  **刻意不设兜底清单** —— 兜底等于把「两份人工清单」换成「一份人工清单 + 一条静默降级路径」。
+- `:84-97` 跑前清理：按门禁类逐个 `rm -f` 其 `surefire-reports/*.{txt,xml}`。
+- `:104-108` `-pl "$GATE_MODULES"`、`-Dtest="$GATE_IT_CLASSES"`（精确类名），
+  `-Dsurefire.failIfNoSpecifiedTests=false` 保留（`-am` 带入的模块无匹配类，不加会断构建）。
+- `:113` 断言入参与 `-Dtest` 同源，构造上不可能漂移。
+
+门禁成员 7 → 9（新增 `WorkflowInfraIntegrationIT`、`CheckpointIndexIdempotencyIT`），
+模块集与原先手写的 5 个完全一致（派生结果经比对）。
+
+### 3. 验证（窄范围；不含 Testcontainers 全量 IT）
+
+环境限制说明：本机 Git Bash 在密集 fork（子 shell 捕获 + 循环内多次外部命令）时会
+`0xC0000142 fork failed` 卡死，故所有用例改为**逐条串行、单命令**执行；造数改用 write_to_file
+生成纯重定向的仓库外脚本，不用 shell 写文件。
+
+#### 3.1 语法门禁
+
+```
+bash -n scripts/gate-it-manifest.sh     → S1_OK
+bash -n scripts/ci-approval-gate-it.sh  → S2_OK
+bash -n scripts/ci-assert-it-ran.sh     → 通过
+bash -n scripts/check-it-tags.sh        → 通过
+```
+
+#### 3.2 清单正确性
+
+`bash scripts/gate-it-manifest.sh` → `RC=0`，9 个成员 + 3 条豁免，
+`-Dtest` 与 `-pl` 如上；`git ls-files` 口径与 `find` 口径 `diff` 为空（`DIFF_EMPTY_OK`）。
+
+#### 3.3 断言脚本判定（`IT_REPORT_ROOT` 注入假报告，逐条实测）
+
+| 用例 | 构造 | 实际 | 期望 |
+|---|---|---|---|
+| B1 | 9 份全绿报告 | `RC=0`，「全部断言通过：9 个期望 IT 类均已执行且零失败」 | 0 |
+| **B2** | **缺 `WorkflowInfraIntegrationIT` 报告** | **`RC=1`** | 1 |
+| B3 | `JsonGraphWorkflowIT` 报告 `Tests run=0` | `RC=1` | 1 |
+| B4 | `Failures=1` | `RC=1` | 1 |
+| B5 | `Errors=2` | `RC=1` | 1 |
+| B6 | 报告根不存在 | `RC=2`，「扫描失效：报告根不存在」 | 2 |
+| B7 | 根下无任何报告 | `RC=2` | 2 |
+| B8 | 无参数 | `RC=2` | 2 |
+
+B2 失败断言原文（§39 那个真实缺陷的等价场景，本轮被拦下）：
+
+```
+[ci-it] 未通过：WorkflowInfraIntegrationIT 没有 surefire 报告 —— 该类未被执行（改名/移包/被标签排除？）
+[ci-it] 断言失败：存在未真正执行或未通过的集成测试类
+```
+
+B3 原文：`[ci-it] 未通过：JsonGraphWorkflowIT 有报告但 Tests run=0 —— 整类被跳过，等于没测`
+
+#### 3.4 核心不变量：新 IT 未登记 → 门禁必须红
+
+新建 `company-rag-workflow/src/test/java/com/company/rag/workflow/integration/Gate42ProbeIT.java`
+（未 `git add`），跑 `bash scripts/gate-it-manifest.sh`：
+
+```
+[gate-manifest] 违例：company-rag-workflow/.../Gate42ProbeIT.java 存在于工作区但未入 git 索引 —— 新 IT 必须提交后才受门禁保护，未提交本身就要拦红
+[gate-manifest] 失败：1 个登记纪律违例 —— 门禁清单不可信，宁可红
+PROBE_RC=1
+```
+
+`git add` 之后它会直接进 RUN+ASSERT 集（因发现口径就是索引），此时若没真跑过，
+由 §3.3 B2 那条路径转红 —— 两条路径合起来覆盖「登记了但没跑」与「没登记」两种漏法。
+探针已用 `git clean -f -- <该文件>` 精确删除，`git status` 复核无残留。
+
+#### 3.5 陈旧报告防假绿（真实 `target/` 目录）
+
+先按纪律用**完全相同的 find 条件**确认命中面：仅 6 个文件（3 类 × txt/xml），全部是
+`target/` 下未跟踪的可再生产物。再灌入 9 份伪造全绿报告后跑门禁：
+
+```
+[stale-seed] 已灌入 9 份陈旧全绿报告（mtime 为当前，内容伪造为全绿）
+[approval-gate-it] 已清理门禁类陈旧报告 9 份（防上一轮报告冒充本轮结果）
+[approval-gate-it] maven 退出码 = 0
+[ci-it] 未通过：AgentApprovalResumeFallbackGateIT 没有 surefire 报告 —— 该类未被执行（改名/移包/被标签排除？）
+（… 9 个类逐条 …）
+[approval-gate-it] 断言退出码 = 1
+[approval-gate-it] 门禁未通过：maven=0 断言=1
+GATE_RC=1
+```
+
+清理精确性复核：跑完后 `*/target/surefire-reports/` 里门禁类报告为 0，而
+`WorkflowDefinitionControllerTest` 的单测报告（2 个文件）**仍在** —— 只删门禁类，未误伤。
+
+#### 3.6 两次变异判别力验证
+
+**变异 1（破坏修复点本身）**：`gate-it-manifest.sh` 的 `comm -13` → `comm -23`
+（未跟踪交叉核对反向，等于该防线失效）。在同一探针文件存在时：
+
+```
+bash scripts/gate-it-manifest.sh
+（输出 9 个成员 + 3 条豁免，无任何违例）
+MUT1_RC=0        ← 本该 1，变异后 0 ⇒ 该用例对修复点有判别力
+```
+
+还原后重跑：立即回到 `PROBE_RC=1`（同时反向证明修复点本身有效）。
+
+**变异 2（破坏无关相邻逻辑）**：清理步骤的 find 路径 `*/surefire-reports/*` →
+`*/surefire-reportsX/*`（清理命中 0 份）。灌 9 份陈旧全绿报告后：
+
+```
+[approval-gate-it] 已清理门禁类陈旧报告 0 份（防上一轮报告冒充本轮结果）
+[approval-gate-it] 断言退出码 = 0
+[approval-gate-it] 门禁通过：审批域集成测试已实跑且零失败
+MUT2_RC=0        ← 本该 1，被陈旧报告骗成绿 ⇒ 证明清理步骤承重，且 §3.5 用例有判别力
+```
+
+还原后重跑 §3.5 → 回到 `GATE_RC=1`。两处变异均已 `grep` 复核无残留
+（`scripts/check-alert-metrics.sh:57` 的 `comm -23` 是既有无关代码）。
+
+#### 3.7 为什么这套判定骗不过
+
+| 骗法 | 结果 | 依据 |
+|---|---|---|
+| `-DskipTests` | 不产出任何报告 → `find` 命中 0 → `exit 2`（扫描失效），门禁 `exit 1` | §3.3 B7 实测 |
+| `-Dsurefire.failIfNoSpecifiedTests=false` | 只让 maven 退出码失真，不影响独立断言：全未匹配 → 无报告 → 2；部分匹配 → 缺期望类 → 1 | §3.3 B2/B6 + §35 的 `MVN=true` 实测 |
+| 空报告目录 / 报告根不存在 | `exit 2` | §3.3 B6/B7 实测 |
+| 伪造 maven 成功（`MVN=true`） | 清理后无报告 → 断言 1 → 门禁 1 | §3.5 实测 `GATE_RC=1` |
+| 陈旧报告冒充 | 跑前按门禁类精确清理 → 骗不过 | §3.5 + 变异 2 反证 |
+
+### 4. 剩余缺口（v42）
+
+- **警告 1（本轮新增，未修）**：`WorkflowInfraIntegrationIT`、`CheckpointIndexIdempotencyIT`
+  首次被纳入联合门禁，**本轮未真跑 Testcontainers 验证二者与其他 7 类联合绿**。§39 只证过
+  各自单跑（`Tests run: 5` / `Tests run: 3`）。风险是联合跑时的容器/端口/DDL 冲突；
+  首次 CI 触发即会暴露，失败会红不会静默。
+- **警告 2（本轮新增，未修）**：豁免清单的「理由」是给人看的字符串，机器只校验
+  文件存在 + 类级守卫存在。若有人把某类改成外部依赖却**删掉** `@EnabledIfSystemProperty`
+  再塞进豁免，机器不会拦。缓解：豁免只能改脚本源码，diff 即评审点。
+- **建议 1**：`run-it.sh`（`:99` / `:125`）仍是独立的手写 `-Dtest` 口径，本轮刻意**不并入**
+  单一数据源 —— 它连的是外部 5433 真库 + `-Dit.pg=true`，环境语义完全不同，并入只会把
+  「外部依赖类」的静默跑 0 个陷阱引进门禁。
+- **建议 2**：`ci-assert-it-ran.sh` 仍不校验报告新鲜度（mtime）。本轮用「跑前删」替代，
+  对本门禁足够；若将来有第二个不带清理步骤的调用方复用该脚本，陈旧报告风险会回来。
+- §35 警告 1（IT 白名单双处人工同步）→ **本轮闭合**。
+- §40 反射守卫对 `.html` 后缀路由永久绿灯（§41 警告 1）、`/*.html` 根级通配（§41 警告 2）、
+  `/chat` 浏览器端回跳未实测（§41 建议 1）、13a（§40 裁决不修）、§37 警告 1/2 均不变。
+- 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。

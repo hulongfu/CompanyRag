@@ -17,10 +17,18 @@
 #   而它同时让「一个测试都没匹配到」也变成 BUILD SUCCESS。类被改名、移包或被标签
 #   整类排除时构建仍是绿的。故 maven 之后再独立核一遍 surefire 报告。
 #
+# 为什么门禁成员不再手写清单（§42，闭合 §35 警告 1）：
+#   原先 -Dtest 与断言类名是同一文件里靠人同步的两份，且 -Dtest 用 glob。
+#   新增 *IT 不匹配任何模式 → 既不被跑也不被断言 → 静默绿（§39 的
+#   WorkflowInfraIntegrationIT 就是这么漏的）。现改为向 scripts/gate-it-manifest.sh
+#   取唯一数据源（git 索引里的全部 *IT.java − 带理由的豁免清单），
+#   -Dtest / -pl / 断言入参三者同源，构造上不可能再漂移。
+#
 # 为什么不注入密钥：
-#   本门禁的 7 个 IT 实测均不读 DASHSCOPE_API_KEY / SILICONFLOW_API_KEY，真库由
+#   门禁清单里的 IT（现 9 个）实测均不读 DASHSCOPE_API_KEY / SILICONFLOW_API_KEY，真库由
 #   Testcontainers 自带容器提供；runner 上也不存在 .env（已被 .gitignore 忽略）。
-#   零密钥即少一处泄露面。
+#   零密钥即少一处泄露面。需要外部依赖（5433 真库 / -Dit.pg / 外网 key）的 IT 一律走
+#   gate-it-manifest.sh 的豁免清单，不进本门禁。
 #
 # 用法：
 #   scripts/ci-approval-gate-it.sh
@@ -38,9 +46,26 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
 MVN="${MVN:-mvn}"
-GATE_IT_CLASSES="DocumentPublishApprovalPipelineIT,AgentApprovalResumeRealSaverIT,ToolApprovalConcurrencyIT,AgentApprovalResumeFallbackGateIT,JsonGraphWorkflowIT,WorkflowDefinitionDdlIT,TenantAgentIsolationIT"
 
-# ---- 1) Docker 探测：没有可用 daemon 就明确失败，绝不静默跳过 ----
+# ---- 1) 取门禁清单（唯一数据源）：失败即门禁失败，绝不退回到内置兜底清单 ----
+# 兜底清单等于把「两份人工清单」换成「一份人工清单 + 一条静默降级路径」，
+# 正是要消灭的东西，所以这里任何非 0 都直接 exit。
+if ! GATE_IT_CLASSES="$(bash scripts/gate-it-manifest.sh --classes)"; then
+    echo "[approval-gate-it] 失败：门禁清单不可信（见上方 gate-it-manifest 输出），拒绝继续。" >&2
+    exit 1
+fi
+if [ -z "$GATE_IT_CLASSES" ]; then
+    echo "[approval-gate-it] 失败：门禁清单为空（gate-it-manifest 未产出类名），拒绝继续。" >&2
+    exit 1
+fi
+if ! GATE_MODULES="$(bash scripts/gate-it-manifest.sh --modules)"; then
+    echo "[approval-gate-it] 失败：门禁模块集推导失败，拒绝继续。" >&2
+    exit 1
+fi
+echo "[approval-gate-it] 门禁 IT（$(( $(printf '%s' "$GATE_IT_CLASSES" | tr ',' '\n' | grep -c .) )) 个）：$GATE_IT_CLASSES"
+echo "[approval-gate-it] 门禁模块：$GATE_MODULES"
+
+# ---- 2) Docker 探测：没有可用 daemon 就明确失败，绝不静默跳过 ----
 # Testcontainers 起真 PG 依赖 docker daemon。若这里只是 warn 后跳过，流水线会报绿，
 # 而灰度前门禁实际一例未跑 —— 比没有门禁更危险。
 if [ "${SKIP_DOCKER:-0}" = "1" ]; then
@@ -56,19 +81,35 @@ else
     echo "[approval-gate-it] docker daemon 可用：$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
 fi
 
-# ---- 2) 实跑审批域集成测试 ----
-# -pl 显式列出 5 个模块：DocumentPublishApprovalPipelineIT 在 document 模块，
-# 只靠 -am 间接带入会让「该模块是否参与构建」依赖别人的依赖图，一旦依赖调整就静默漏跑。
+# ---- 3) 跑前清掉门禁类的陈旧 surefire 报告（§42 防假绿）----
+# 本脚本不带 clean。若上一次运行留下报告而本次该类根本没跑（改名 / 被标签排除 /
+# -Dtest 没匹配到），ci-assert-it-ran.sh 会拿**上一轮**的报告判定「跑过了且零失败」，
+# 整套断言被陈旧报告骗成绿。只删门禁类的报告，不动其他测试的报告（窄范围，
+# 且都是 target/ 下的可再生构建产物）。
+stale=0
+IFS=',' read -r -a CLS_ARR <<< "$GATE_IT_CLASSES"
+for cls in "${CLS_ARR[@]}"; do
+    while IFS= read -r rep; do
+        [ -n "$rep" ] || continue
+        rm -f "$rep" && stale=$((stale + 1))
+    done < <(find . -type f \( -path "*/surefire-reports/*${cls}.txt" -o -path "*/surefire-reports/*${cls}.xml" \) 2>/dev/null)
+done
+echo "[approval-gate-it] 已清理门禁类陈旧报告 $stale 份（防上一轮报告冒充本轮结果）"
+
+# ---- 4) 实跑审批域集成测试 ----
+# -pl 由门禁清单派生（等价于原先手写的 5 个模块）：手写模块清单本身也是第三份清单，
+# DocumentPublishApprovalPipelineIT 在 document 模块，只靠 -am 间接带入会让「该模块是否
+# 参与构建」依赖别人的依赖图，一旦依赖调整就静默漏跑 —— 派生同样能保证显式列出。
 # 不加 -o：runner 用默认本地仓库，需要联网拉依赖（与 build-and-test 一致）。
 "$MVN" -B -Pintegration-test \
-    -pl company-rag-agent,company-rag-rag,company-rag-web,company-rag-workflow,company-rag-document -am \
-    -Dtest='ToolApproval*IT,AgentApproval*IT,TenantAgentIsolationIT,JsonGraphWorkflowIT,WorkflowDefinitionDdlIT,DocumentPublishApprovalPipelineIT' \
+    -pl "$GATE_MODULES" -am \
+    -Dtest="$GATE_IT_CLASSES" \
     -Dsurefire.failIfNoSpecifiedTests=false \
     test
 MVN_RC=$?
 echo "[approval-gate-it] maven 退出码 = $MVN_RC"
 
-# ---- 3) 独立断言：期望的 IT 类真的执行了且零失败 ----
+# ---- 5) 独立断言：期望的 IT 类真的执行了且零失败 ----
 bash scripts/ci-assert-it-ran.sh "$GATE_IT_CLASSES"
 ASSERT_RC=$?
 echo "[approval-gate-it] 断言退出码 = $ASSERT_RC"
