@@ -140,6 +140,23 @@ if [ -z "$run_files" ]; then
 fi
 
 classes="$(printf '%s' "$run_files" | while IFS= read -r f; do basename "$f" .java; done | sort | paste -sd, -)"
+
+# ---- 简单类名唯一性（§43）----
+# -Dtest 与 ci-assert-it-ran.sh 的入参都只带简单类名（不带包名）。若两个模块各有一个
+# 同名 *IT，-Dtest 会跑两个类，而断言按类名只能认到一份报告 —— 等于「跑了两份、只断言
+# 一份」，其中一份失败也可能被另一份的绿报告盖住（ci-assert-it-ran.sh 取第一个命中）。
+# 这类重名没有正当用途，一律判违例，逼开发者改类名而不是让门禁静默失准。
+dups="$(printf '%s' "$run_files" | while IFS= read -r f; do basename "$f" .java; done | sort | uniq -d)"
+if [ -n "$dups" ]; then
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        echo "[gate-manifest] 违例：简单类名 $d 在多个模块重复 —— -Dtest 与断言只带简单类名，重名会让断言只认到其中一份报告" >&2
+        printf '%s' "$run_files" | grep "/$d.java$" | sed 's/^/[gate-manifest]   /' >&2
+    done <<< "$dups"
+    echo "[gate-manifest] 失败：简单类名重复 —— 门禁清单不可信，宁可红" >&2
+    exit 1
+fi
+
 modules="$(printf '%s' "$run_files" | cut -d/ -f1 | sort -u | paste -sd, -)"
 
 case "$MODE" in

@@ -5120,3 +5120,206 @@ MUT2_RC=0        ← 本该 1，被陈旧报告骗成绿 ⇒ 证明清理步骤�
 - §40 反射守卫对 `.html` 后缀路由永久绿灯（§41 警告 1）、`/*.html` 根级通配（§41 警告 2）、
   `/chat` 浏览器端回跳未实测（§41 建议 1）、13a（§40 裁决不修）、§37 警告 1/2 均不变。
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。
+
+## §43 审批域 IT 门禁断言的口径收紧（闭合 §42 残留：报告名后缀冒充 + 简单类名重名）
+
+日期：2026-11-27。范围：`scripts/ci-assert-it-ran.sh`（判定收紧）、`scripts/gate-it-manifest.sh`
+（新增简单类名唯一性校验）、runbook 1.2 / 1.3 / 6.3。**不改任何 Java 代码、不动数据库、
+不注入密钥、不真跑 Testcontainers**。
+
+### 1. 缺陷与裁决
+
+#### 1.1 开工基线校正（严重，已确认）
+
+任务书给的基线是 `691e564`（§40），实际 `git log` 顶部已有两个提交：
+`8849129`（§41 真机闭合 `/chat`）、`02d9aa1`（§42 门禁单一数据源）。工作区干净
+（`git status --short` 为空），未做任何 stash/checkout/reset。
+
+因此**任务书描述的「双份人工清单」在 §42 已被消除**，本轮不再重复实施。复核确认：
+`ci-approval-gate-it.sh:53` 取 `gate-it-manifest.sh --classes`，`:106` 的 `-Dtest` 与 `:113`
+的断言入参是同一个变量，`:104` 的 `-pl` 走 `--modules`，无 glob、无第二份清单。
+`bash scripts/gate-it-manifest.sh --check` → `RC=0`，9 个成员 + 3 条豁免。
+
+#### 1.2 缺陷 A（严重，本轮修）：报告名后缀匹配 → 相邻类可冒充
+
+`ci-assert-it-ran.sh:56-58` 旧实现：
+
+```bash
+case "$(basename "$r")" in
+    *"$cls".txt) hit="$r"; break ;;
+```
+
+期望 `FooIT` 时，`AgentFooIT` 的报告以 `FooIT.txt` 结尾即被判为命中。实测（假报告目录
+`D:/tmp/probe-suffix/reports`，只放 `AgentToolApprovalConcurrencyIT.txt`，期望
+`ToolApprovalConcurrencyIT`）：
+
+```
+[ci-it] 通过：ToolApprovalConcurrencyIT Tests run=5 Failures=0 Errors=0
+[ci-it] 全部断言通过：1 个期望 IT 类均已执行且零失败
+SUFFIX_RC=0     ← 期望 1
+```
+
+这与 §42 要消灭的「静默绿」同构，只是入口从「清单漏登记」换成「报告名后缀」。
+
+#### 1.3 缺陷 B（严重，本轮修）：简单类名重名 → 跑两份只断言一份
+
+`-Dtest` 与断言入参都只带简单类名。若两个模块各有一个同名 `*IT`，`-Dtest` 会跑两个类，
+而断言按类名取**第一个命中**的报告，另一份（可能失败）被完全忽略。实证
+（`company-rag-agent` 绿 + `company-rag-workflow` `Failures: 5`）：
+
+```
+[ci-it] 通过：ToolApprovalConcurrencyIT Tests run=5 Failures=0 Errors=0
+[ci-it] 全部断言通过：1 个期望 IT 类均已执行且零失败
+DUP_HAZARD_RC=0  （期望 1，实得 0 = 失败那份被同名绿报告盖住）
+```
+
+当前 12 个 `*IT` 文件 `basename` 去重后无重复（`uniq -d` 为空），属「暂时没踩到」。
+
+#### 1.4 裁决
+
+| 决策点 | 裁决 | 理由 |
+|---|---|---|
+| 是否重做单一数据源 | **不做**，§42 已落地且实测有效 | 重复实施等于返工，且会与 §42 的注释/文档冲突 |
+| 断言匹配口径 | **改为「去 `.txt` 后取最后一段 = 期望类名」** | 兼容 surefire 的 FQCN 报告名（实测本机 150 份报告全为 `com.x.YIT.txt`）与简单名两种形态，同时不允许后缀/前缀冒充 |
+| 重名处理 | **清单侧判违例 `exit 1`**，不改成 FQCN 传参 | 传 FQCN 会让 `-Dtest` 依赖包名，包一改就红；重名本身没有正当用途，直接禁掉更简单 |
+| `run-it.sh` / `check-it-tags.sh` 第三、四份口径 | **本轮不并入**（见 §4 警告 1） | 二者是外部真库口径，合并会引入环境语义混淆，且改动面大于本轮范围 |
+
+### 2. 实施
+
+1. `scripts/ci-assert-it-ran.sh:60-72`：命中判定由 `case ... *"$cls".txt` 改为
+
+   ```bash
+   rep_simple="${r##*/}"
+   rep_simple="${rep_simple%.txt}"
+   rep_simple="${rep_simple##*.}"
+   if [ "$rep_simple" = "$cls" ]; then
+   ```
+
+   文件头补 §43 说明段（`:13-17`）。
+
+2. `scripts/gate-it-manifest.sh:144-158`：在 `classes` 派生之后新增简单类名唯一性校验，
+   重复即逐条打印冲突文件路径并 `exit 1`。文件头不变量列表补第 4 条，退出码说明补
+   「简单类名重复」。
+
+退出码语义不变：0 通过 / 1 违例 / 2 扫描失效。
+
+### 3. 验证（窄范围：只跑脚本判定逻辑，不跑 Testcontainers）
+
+造数脚本 `D:/tmp/probe43/assert-cases.sh` 与 `D:/tmp/probe43/dup-hazard.sh` 均在**仓库外**，
+纯重定向写假报告，未触碰仓库文件。
+
+#### 3.1 语法
+
+```
+bash -n scripts/ci-assert-it-ran.sh    → S1_OK
+bash -n scripts/gate-it-manifest.sh    → S2_OK
+bash -n scripts/ci-approval-gate-it.sh → S3_OK
+```
+
+#### 3.2 判定用例（10 条，全绿）
+
+| 用例 | 构造 | 结果 |
+|---|---|---|
+| A1 | 9 份 FQCN 全绿报告 | `RC=0`「全部断言通过：9 个期望 IT 类均已执行且零失败」 |
+| A2 | 缺 `WorkflowInfraIntegrationIT`（§42 回归） | `RC=1` |
+| **A3** | **只有 `AgentToolApprovalConcurrencyIT` 报告，期望 `ToolApprovalConcurrencyIT`** | **`RC=1`**（修复前 `RC=0`） |
+| A4 | 无包名报告 `ToolApprovalConcurrencyIT.txt` | `RC=0`（简单名仍须命中） |
+| A5 | 前缀冒充 `JsonGraphWorkflowITX.txt` | `RC=1` |
+| A6 | `Tests run=0` | `RC=1` |
+| A7 | `Failures=1` | `RC=1` |
+| A8 | 报告根不存在 | `RC=2` |
+| A9 | 空报告目录（`-DskipTests` 等价） | `RC=2` |
+| A10 | 无参数 | `RC=2` |
+
+A3 失败断言原文：
+
+```
+[ci-it] 未通过：ToolApprovalConcurrencyIT 没有 surefire 报告 —— 该类未被执行（改名/移包/被标签排除？）
+[ci-it] 断言失败：存在未真正执行或未通过的集成测试类
+```
+
+#### 3.3 清单重名校验（本地克隆 `D:/tmp/probe43/clone`，不污染本仓库）
+
+在克隆里新建 `company-rag-workflow/.../ToolApprovalConcurrencyIT.java`（与 agent 模块同名）
+并 `git add`，跑 `bash scripts/gate-it-manifest.sh --classes`：
+
+```
+[gate-manifest] 违例：简单类名 ToolApprovalConcurrencyIT 在多个模块重复 —— -Dtest 与断言只带简单类名，重名会让断言只认到其中一份报告
+[gate-manifest]   company-rag-agent/src/test/java/com/company/rag/agent/approve/ToolApprovalConcurrencyIT.java
+[gate-manifest]   company-rag-workflow/src/test/java/com/company/rag/workflow/integration/ToolApprovalConcurrencyIT.java
+[gate-manifest] 失败：简单类名重复 —— 门禁清单不可信，宁可红
+DUP_RC=1
+```
+
+#### 3.4 三次变异判别力验证
+
+**变异 1（破坏修复点本身）**：把精确比对退回后缀匹配
+`case "${r##*/}" in *"$cls".txt) true ;; *) false ;; esac`，重跑 10 条用例：
+
+```
+RESULT A3 RC=0 WANT=1 FAIL      ← 唯一变红的一条，正是缺陷 A 的用例
+（A1/A2/A4/A5/A6/A7/A8/A9/A10 均 PASS）
+```
+
+⇒ A3 对修复点有判别力；且变异只打中 A3，说明其余用例不是靠 A3 的路径顺带通过的。
+
+**变异 2（破坏无关相邻逻辑）**：把 `Tests run=0` 判定改成 `-lt 0`（永不成立），
+精确比对保持修复态，重跑：
+
+```
+RESULT A6 RC=0 WANT=1 FAIL      ← 唯一变红的一条，正是 Tests run=0 的用例
+（A1/A2/A3/A4/A5/A7/A8/A9/A10 均 PASS）
+```
+
+⇒ A6 对「零用例」判定有判别力，且 A6 与 A3 互不替代 —— 证明用例集不是只认单一硬编码路径。
+
+**变异 3（破坏清单侧重名校验）**：`uniq -d` → `uniq -c | awk '$1 > 99 {print $2}'`
+（永不触发），克隆内保留重名探针：
+
+```
+AgentApprovalResumeFallbackGateIT,...,ToolApprovalConcurrencyIT,ToolApprovalConcurrencyIT,...
+MUT3_RC=0        ← 本该 1；且 -Dtest 里出现重复类名，正是重名危害的现场
+```
+
+还原后重跑 §3.3 → 回到 `DUP_RC=1`。
+
+三处变异均已还原，`git diff` 复核磁盘真实状态只剩两处预期改动（`ci-assert-it-ran.sh`
+19 行、`gate-it-manifest.sh` 17 行），无变异残留。
+
+#### 3.5 为什么这套判定骗不过 `-DskipTests` / `failIfNoSpecifiedTests=false` / 空报告目录
+
+| 骗法 | 结果 | 依据 |
+|---|---|---|
+| `-DskipTests` | 不产出任何报告 → `find` 命中 0 → `exit 2` | A9 实测 |
+| `-Dsurefire.failIfNoSpecifiedTests=false` 导致「一个都没匹配到」 | maven 退出码失真，但断言独立跑：全未匹配 → 无报告 → 2；部分匹配 → 缺期望类 → 1 | A2 / A8 / A9 实测 |
+| 空报告目录 / 报告根不存在 | `exit 2`，不得当成通过 | A8 / A9 实测 |
+| 报告名后缀冒充（本轮新增覆盖） | 精确比对 → 缺报告 → 1 | A3 实测 + 变异 1 反证 |
+| 同名类只跑绿的那份 | 清单侧直接 `exit 1`，跑都跑不到断言 | §3.3 实测 + 变异 3 反证 |
+| 陈旧报告冒充 | §42 的跑前按类精确清理仍在，未改动 | §42 §3.5 |
+
+关键点：断言脚本的入参与 `-Dtest` 同源（§42），且断言**不读 maven 退出码**，
+所以任何让 maven「假成功」的开关都不改变断言结论；而任何让报告缺失/缺失命中的情况
+都落在 1 或 2 上，不存在「静默 0」。
+
+### 4. 剩余缺口（v43）
+
+- **警告 1（本轮新增，未修）**：`run-it.sh:99` / `:125` 仍是手写 `-Dtest`
+  （`RlsIsolationTest,AuditLogTenantIsolationIT` 与
+  `MultiRetrieveIntegrationIT,KeywordRetrievalWiringIT`），`check-it-tags.sh:41` 另有
+  一份只含 `AuditLogTenantIsolationIT` 的白名单。新增外部依赖 IT 时，即使正确加进
+  `gate-it-manifest.sh` 的豁免清单，这两处**不会自动跟上** —— 该跑它的地方静默漏跑。
+  与 §39 同构，只是换了文件。建议下一轮让 `gate-it-manifest.sh` 增加 `--exempt`
+  / `--exempt-runner` 输出，二者改为取值而非手抄。
+- **警告 2（本轮新增，未修）**：重名校验只覆盖「门禁成员之间」。若一个门禁成员与一个
+  **豁免类**同名（后者被外部脚本跑），`-Dtest` 仍只跑门禁那份，断言也只认一份，
+  但语义上没漏 —— 暂不处理；若将来豁免类也进同一 `-Dtest` 口径则需扩展校验。
+- **建议 1**：`ci-assert-it-ran.sh` 仍不校验报告新鲜度（mtime），依赖调用方跑前清理。
+  若出现第二个不带清理步骤的调用方，陈旧报告风险会回来（§42 建议 2 不变）。
+- **建议 2**：A3/A5 这类型报告命名冒充用例目前只存在于仓库外的临时脚本里，未固化为
+  可重复执行的测试。若要长期防回归，可考虑把 `assert-cases.sh` 的用例搬进
+  `scripts/` 并接入 `verify.sh`（本轮按最小范围刻意不做）。
+- §42 警告 1（9 类联合首次 CI 触发未验证）、§42 警告 2（豁免理由非机器校验）、
+  §41 警告 1/2、§40 13a、§37 警告 1/2 均不变。
+- §35 警告 1（IT 白名单双处人工同步）→ §42 已闭合，本轮补强断言侧。
+- 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`（另本轮临时目录
+  `D:/tmp/probe43/` 需人工清理，shell 无权删除仓库外目录）。

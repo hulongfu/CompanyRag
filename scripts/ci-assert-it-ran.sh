@@ -10,6 +10,12 @@
 # 所以门禁 job 必须独立于 maven 退出码，再核一遍 surefire 报告：
 # 期望的每个 IT 类都要有报告、Tests run 大于 0、Failures 与 Errors 均为 0。
 #
+# 报告名与期望类名的比对必须是**类名精确相等**（§43，闭合 §42 残留）：
+# surefire 的汇总报告名是 FQCN（com.company.rag.agent.approve.FooIT.txt），
+# 早先实现用 `*"$cls".txt` 后缀匹配，于是期望 FooIT 时，AgentFooIT 的报告
+# 会被当成 FooIT 的报告判绿（实测 SUFFIX_RC=0）。现改为「去掉 .txt 后取最后一段
+# 与期望类名逐字相等」——既兼容 FQCN 与简单名两种报告命名，又不允许后缀冒充。
+#
 # 用法：
 #   scripts/ci-assert-it-ran.sh <简单类名>[,<简单类名>...]
 #   例：scripts/ci-assert-it-ran.sh ToolApprovalConcurrencyIT,JsonGraphWorkflowIT
@@ -53,9 +59,16 @@ for cls in "${EXPECTED[@]}"; do
 
     hit=""
     for r in "${REPORTS[@]}"; do
-        case "$(basename "$r")" in
-            *"$cls".txt) hit="$r"; break ;;
-        esac
+        # 报告名去掉 .txt 后取最后一段：FQCN 报告 …approve.FooIT.txt → FooIT，
+        # 简单名报告 FooIT.txt → FooIT。与期望类名逐字相等才算命中，
+        # 杜绝 AgentFooIT 的报告冒充 FooIT（§43）。
+        rep_simple="${r##*/}"
+        rep_simple="${rep_simple%.txt}"
+        rep_simple="${rep_simple##*.}"
+        if [ "$rep_simple" = "$cls" ]; then
+            hit="$r"
+            break
+        fi
     done
 
     if [ -z "$hit" ]; then
