@@ -7759,3 +7759,196 @@ GATE_RC=0
 - §53.4 的明文口令问题、§52 的联合门禁真跑结论、§51.4 真机复核、§51.5 流程约束、
   §50.4 警告、§49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
   §44 警告 1/2、§43 警告 2、§42 警告 2、§40 13a 均不变。
+
+## §55 门禁 stage 落地路径的决策调研：**多云主机组路径已被账号能力排除，剩「外部真库口径」与「接受常驻红」二选一**
+
+日期：2026-11-28。范围：**纯调研，零代码改动、零流水线改动**（用户已明确要求先裁决再动手）。
+§54 的三个候选（自建 runner / 外部真库口径 / 接受常驻红）在本轮被逐条取证，其中候选 1 的前提
+（Gitee Go 支持自托管 runner）在 §54.8 之后已被推翻为「只有 shell@agent + 主机组」，
+本轮把这个替代前提也验伪了。
+
+### 55.1 A 项：账号是否具备「多云主机组」——**不具备，已排除该路径**
+
+取证环境与登录态判据（严格按本轮约束执行）：
+
+```
+# 判据：同源 cookie 接口返回 code:0 才算登录态成立
+GET https://go-api.gitee.com/LongHuDaoChang/CompanyRag/gitee-go/ipipe/rest/v5/pipelines?ref=main
+  → 200 {"code":0,"data":[{"fileName":"流水线 -202607241741.yml", ...}]}    ✅ 登录态成立
+```
+
+> ⚠️ `https://gitee.com/api/v5/user` 与 `/api/v5/*` 全程返回 401 `code:40001`
+> **即使浏览器已登录**——该前缀走 OAuth access_token，不接受 cookie 会话。
+> 它**不是**登录态判据（§54 及之前若曾用它判登录，结论应作废）。本轮未使用它。
+
+登录态成立后取得的 A 项证据（全部为 `code:0` 或可信 JSON，无一条来自未登录响应）：
+
+| 探针 | 结果 | 判定 |
+|---|---|---|
+| `GET /enterprises/list`（gitee.com 同源 cookie 接口） | `200 {"total_count":0,"data":[]}` | **该账号不属于任何企业** |
+| `GET /enterprise/dashboard`（页面） | 200，但渲染的是**企业版营销落地页**（"请输入你的手机号码 / 企业免费使用"），不是企业工作台 | 无企业工作台可进 |
+| `GET .../rest/v5/host-groups` | `403 {"msg":"您无此操作权限！","code":-1}` | 无主机组权限 |
+| `GET .../rest/v5/hosts`、`/host-groups/list`、`/deploy/host-groups`、`/agent/hosts`、`/agent/groups`、`/host/group`、`/settings/host-groups` | 全部同上 403 | 一致，非单点接口缺失 |
+| `GET .../rest/v5/plugins`（对照探针） | `200 {"code":0,...}` 共 54 个插件 | **同一 token、同一会话下插件接口是通的** |
+
+**结论（A）**：403 的归因现在可以定死了 —— **不是「接口不对外」，而是「账号无企业版能力」**。
+判据是同一会话、同一鉴权下 `plugins` 返回 `code:0` 而全部 `host*` 端点返回 403，
+且 `/enterprises/list` 明确 `total_count:0`。**「企业版 管理 → 功能设置 → 主机管理」页面
+在该账号下根本不存在可进入的入口**（`/enterprise/dashboard` 是营销页，不是工作台）。
+→ **§54.8 候选 1（迁 shell@agent + hostGroupID）在本账号下不可达，排除。**
+不再需要「先开通企业版再评估」这一步：本仓库的 CI 归属是个人账号下的公开仓库，
+换企业版等于换仓库归属，超出本主题范围。
+
+**本轮新增的两条平台事实（与 A 项直接相关，供后来人少走弯路）**：
+
+1. **插件目录不按企业版过滤**。54 个插件里 `Shell 脚本执行`（type `NEW_SHELL`）、
+   `主机部署`（type `GITEE_DEPLOY`）、`基于镜像的脚本执行`（type `MULTI_STEP@v1.0.0`）
+   三个「需要主机组」的插件**都出现在列表里**。所以「插件可选」**不能**当成
+   「主机组可用」的证据 —— 上一轮若曾以「插件列表里有 shell@agent」推断路径可行，
+   该推断不成立。插件可见性是产品目录，主机组是租户能力，两者正交。
+2. **插件元数据里没有参数 schema**。`plugins` 返回的每条只有 `name/description/doc/icon/type`，
+   **没有 params 字段**，因此「hostGroupID 是必填参数」这一条本轮**无法从接口复证**，
+   只能沿用上一轮结论。登记为**未复证项**，不作为本轮任何结论的唯一依据。
+
+### 55.2 B 项：若具备主机组，shell@agent 的代价（**仅作记录，本账号不适用**）
+
+即使用户后续换成企业版账号，这条路仍有 5 项硬成本，逐条列出以便一次性判断：
+
+1. **一台常驻 Linux 主机**（非按需）：装 agent、保持在线、开 22/出网；
+2. **主机侧环境自备**：JDK 17 + Maven 3.9.9 + Docker daemon + 该主机能拉 `postgres:16-alpine`
+   与 `pgvector/pgvector:pg16` 两个镜像（门禁 9 个 IT 里 8 个要起容器）；
+3. **门禁 stage 必须从 `build@maven` 迁到 `NEW_SHELL`**：`build@maven` 的
+   `PLUGIN_JDK_VERSION` / `PLUGIN_MAVEN_VERSION` 是平台镜像内预置的，换插件即失效，
+   脚本里的 `mvn` 必须靠主机自备（`MVN` 环境变量已支持覆盖，`ci-approval-gate-it.sh` 无需改）；
+4. **YAML 写法未知**：平台把 `build@maven` 解析成 `maven-build@v1.0.0`（本轮实证，见 55.5），
+   而插件列表里 Shell 的 type 是 `NEW_SHELL`。YAML 里该写 `shell@agent` 还是 `NEW_SHELL`，
+   **无法本地核实，只能推一次试**——§54 已经踩过一次「YAML 写了但平台不加载」的坑；
+5. **安全面**：主机上要放仓库读权限 + 镜像仓库口令，比托管 runner 多一处常驻凭据落脚点。
+
+### 55.3 C 项：「不依赖 docker」的外部真库口径 —— 可行，但改动量与口径风险都实打实
+
+**先说事实基线（本轮逐文件核查，非估算）**：
+
+| 门禁 IT | 容器 | 需要的库能力 | 私有 schema |
+|---|---|---|---|
+| AgentApprovalResumeFallbackGateIT | `postgres:16-alpine` | `CREATE ROLE` | `tenant_gate_it` |
+| AgentApprovalResumeRealSaverIT | `postgres:16-alpine` | `CREATE ROLE` | `tenant_appr_saver_it` |
+| ToolApprovalConcurrencyIT | `postgres:16-alpine` | `CREATE ROLE` | `tenant_appr_it` |
+| JsonGraphWorkflowIT | `postgres:16-alpine` | `CREATE ROLE` | `tenant_json_it` |
+| WorkflowDefinitionDdlIT | `postgres:16-alpine` | `CREATE ROLE` | `tenant_it1` + `tenant_it_legacy` |
+| CheckpointIndexIdempotencyIT | `postgres:16-alpine` | — | `tenant_cp` |
+| WorkflowInfraIntegrationIT | `postgres:16-alpine` | — | `tenant_1` + `tenant_2` |
+| DocumentPublishApprovalPipelineIT | `pgvector/pgvector:pg16` | **`CREATE EXTENSION vector`** | `tenant_7` |
+| TenantAgentIsolationIT | **无容器**（最小 Spring 上下文 + fake mapper） | 不需要数据库 | — |
+
+- **无 Redis 依赖**：9 个文件里 `redis` 只出现在注释（"避免 Redis 等外部依赖"），零实际连接。
+  §54.8 里「装 PG/Redis/docker」的 Redis 部分是多余的，可去掉。
+- **改动面**：8 个文件、36 处 `pg.start()/pg.getJdbcUrl()/pg.getUsername()/pg.getPassword()/pg.stop()`。
+  **仓库没有 test-jar、没有任何共享测试基类**，8 份容器启动代码是各自复制的。
+  抽公共基类需要新增 test-jar 配置（跨 5 个模块），否则就是改 8 遍同样的分支逻辑。
+- **权限要求**：4 个 IT 要 `CREATE ROLE`、1 个要 `CREATE EXTENSION`，**外部库必须给超级用户**。
+  这与生产「应用角色最小权限」正好相反，等于在 CI 里养一个超管连接串。
+- **隔离性**：8 个 IT 的 schema 名互不重叠（上表），所以共用一个库**不会互相踩**；
+  但会**残留** schema/角色，需要清理策略，否则第二次运行会被上一次的残留影响
+  （现有 IT 用 `CREATE SCHEMA IF NOT EXISTS` + 部分 `DROP`，在一次性容器里无所谓，
+  在长期库里就是状态累积）。
+
+**口径一致性风险（这是 C 项的核心问题，不是附带问题）**：
+
+1. **验证对象变了**。Testcontainers 口径验证的是「给定镜像 + 干净库 + 每次新建」下的行为；
+   外部库口径验证的是「某个长期存在的库 + 累积状态 + 超管身份」下的行为。
+   后者能放过「依赖干净初始状态」的缺陷（例如 DDL 幂等、checkpoint 表首次创建路径），
+   也能制造「残留导致」的假红。**两者不是同一个闸**。
+2. **密钥前提被打破**。`ci-approval-gate-it.sh` 现有设计的卖点之一是**零密钥**
+   （脚本头注释第 22-27 行明确写了「零密钥即少一处泄露面」）。走外部库必须注入
+   `POSTGRES_HOST/PORT/DB/USER/PASSWORD`，且按 iron-rule R5 不得硬编码 →
+   必须进平台「通用变量」（页面确有该 tab，本轮在流水线页见到）。
+   这等于把门禁从「无凭据」降级为「有凭据」，是**安全面上的净损失**，必须显式承认。
+3. **双口径的代价**。若保留「本地 Testcontainers / CI 外部库」，则：
+   - 本地绿 **不再能推出** CI 绿（环境不同），门禁的「本地预演」价值打折；
+   - 需要两套脚本分支 + 两套文档 + 两套排障经验；
+   - §54.7 那次「本机真跑全绿」的证据力被削弱（它证明的是 Testcontainers 口径）。
+   若不保留双口径（全面改外部库），则**本地开发也必须先起一个 pgvector 库**，
+   `mvn -Pintegration-test` 的开箱即用性丢失，违反「默认零外部依赖」的既有约定。
+4. **仍然需要一台常驻服务**。C 项不需要主机组（这是它相对 B 的唯一优势），
+   但需要一个**网络可达的托管 PG（含 pgvector）+ 超级用户**。托管 runner 出网是否允许
+   连外部 5432 端口，**本轮未验证**（没有可用实例可测），属**未复证项**。
+
+### 55.4 三条路对比与推荐（交用户裁决）
+
+| 维度 | B：shell@agent + 主机组 | C：外部真库口径 | D：接受常驻红 + verify.sh + runbook |
+|---|---|---|---|
+| 可行性 | ❌ **本账号不可达**（无企业版，55.1 已定死） | ⚠️ 技术可行，但依赖「托管 pgvector + 超管 + 出网」三件套，均未验证 | ✅ 立即可行，零改动 |
+| 改动量 | 大：1 台主机 + agent + 环境 + YAML 插件类型试错 | 中：8 文件 36 处 + 清理策略 + 密钥注入（或抽 test-jar 基类则更大） | **零** |
+| 口径风险 | 低（仍是 Testcontainers，验证对象不变） | **高**（验证对象变、密钥前提破、需决定是否双口径） | 中（门禁不自动跑，靠人） |
+| 是否付费/企业版 | **需要**（企业版 + 主机） | 需要托管库（付费或自建），不需要企业版 | 不需要 |
+| 门禁强度 | 保持现状（真跑 9 类） | 保持现状但口径漂移 | **降级为人工**，必须配 runbook |
+| 是否掩盖新失败 | 否 | 否（但可能假红/假绿） | **是主要风险**，见下 |
+
+**推荐：D 为当前落点，C 作为用户愿意承担托管库成本时的升级项；B 明确排除。**
+
+理由（按权重）：
+1. B 已被账号能力排除，不是「代价高」而是「做不到」，无需再权衡；
+2. C 的收益是「门禁自动绿」，但代价是**改变验证对象**（55.3 第 1 条）与**引入超管凭据**
+   （第 2 条）。门禁的价值来自「它验证的东西和上线的东西是同一个」，口径一换，
+   绿的意义就打折——这比「常驻红但语义诚实」更危险；
+3. D 的红是**有信息量的红**：`ci-approval-gate-it.sh` 在 docker 探测失败时第一行就打印
+   「runner 未提供 docker 命令，集成测试无法执行」，与「IT 真失败」的日志**天然可区分**
+   （后者会出现 `Tests run: ... Failures: N`）。所以「常驻红掩盖新失败」这个担心，
+   在本脚本的现有设计下**不成立**——前提是有人看日志。
+
+**若用户裁决走 D，落地要点（本轮不改，仅登记）**：
+
+- **不要**改脚本把 docker 缺失降级成 warn + exit 0（用户已明确禁止，且那会让门禁变假绿）；
+- **不要**改 YAML 去吞掉该 stage 的失败。本轮实证：平台解析出的 stage 策略字段只有
+  `blocked / failFast / retry / timeout / triggerMode`（见 55.5），**没有 `allowFailure` /
+  `continueOnError` 之类的「已知红」标记位**。也就是说 Gitee Go **在机制上无法**把某个
+  stage 标注为「允许失败」——想让下游继续，只能删 stage 或让它 exit 0，两者都不可接受。
+  → **「标注为已知红」在平台上无实现路径**，只能靠文档 + 人工判读日志。
+- 兜底闭环由三件事组成，缺一不可：
+  1. `scripts/verify.sh`（本地全量预检，已存在）；
+  2. 本机 `bash scripts/ci-approval-gate-it.sh`（§54.7 已验证可绿，46 个方法）；
+  3. `docs/deployment/agent-tool-approval-gray-release.md` 的 runbook 里**显式写明**：
+     灰度前必须在有 docker 的机器上跑一次门禁脚本并留存 `GATE_RC=0` 输出，
+     CI 上该 stage 的红是**已知红**，判据是日志含「runner 未提供 docker 命令」。
+- 若要进一步降低「忘跑」风险，可考虑给该 stage 配 `notify`（当前 YAML `notify: []` 为空），
+  让每次红都推一条通知——但这是新增噪音，需用户另行裁决，本轮不建议。
+
+### 55.5 本轮顺带取得的平台事实（与决策相关，单独登记避免漂移）
+
+- 平台**实际解析**出的 job type 是带版本号的：`build@maven` → `maven-build@v1.0.0`，
+  `build@docker` → `image-build@v1.0.0`。参数被展开成
+  `PLUGIN_JDK_VERSION` / `PLUGIN_MAVEN_VERSION` / `COMMAND` / `PLUGIN_ARTIFACT_BUILD_PATH`。
+  → 这解释了为什么 §54 的 YAML 能直接生效：别名 `build@maven` 被平台映射到 `maven-build@v1.0.0`。
+  → 也说明**换插件不能靠猜别名**，必须拿到真实 type 名（B 项风险 4 的来源）。
+- 门禁 stage 在平台侧的 `identifier` 是 `approval-gate-it`，`type` 是 `maven-build@v1.0.0`，
+  `COMMAND` 值为 `bash scripts/ci-approval-gate-it.sh`——与仓库 YAML **逐字一致**，
+  再次确认「平台加载的就是这一份」。
+
+### 55.6 本轮未做的事（明确边界）
+
+- **未改**任何代码、脚本、流水线 YAML（用户要求先裁决）；
+- **未复证**「hostGroupID 必填」（插件元数据无 params，55.1 第 2 条）；
+- **未验证**托管 runner 能否连外部 5432（无可用实例，55.3 第 4 条）；
+- **未评估**托管 PG 的具体报价（属采购信息，不在工程调研范围）；
+- 未触碰 §53.4 的明文镜像仓库口令（用户已裁决不处理）。
+
+### 55.7 代码审阅意见（按严重/警告/建议分级）
+
+**严重**：无。本轮零改动，不存在引入缺陷的路径。
+
+**警告**：
+1. `docs/superpowers/plans/...-hip.md` §54.8 正文仍写着「Gitee Go 支持自托管 runner」，
+   该表述已被 §54.8 之后的调研与 §55.1 推翻。**未修改原文**（避免改动历史结论），
+   以本节为准；若后续要出对外文档，必须先订正这句。
+2. `scripts/ci-approval-gate-it.sh` 头注释第 4 行仍写「由 `.gitee/workflows/ci.yml` 的
+   approval-gate-it stage 调用」，而该文件已在 §54 被 `git rm`。属文档漂移，非功能缺陷；
+   本轮按「不改代码」约束未动，登记待办。
+
+**建议**：
+1. 若用户裁决走 D，把 55.4 的三件事兜底闭环写进 `agent-tool-approval-gray-release.md`，
+   并在该文档里附上「已知红的判据字符串」原文，避免后来人把已知红当新失败排查；
+2. 若用户裁决走 C，**必须先决定双口径还是单口径**（55.3 第 3 条），
+   这个决定比改 8 个文件本身更重要，且应在动手前写进 spec；
+3. 无论走哪条，`TenantAgentIsolationIT` 是 9 个里唯一不需要容器的，若走 C，
+   它应留在门禁里（不受口径切换影响），可作为「口径切换后仍真实有效」的对照项。
