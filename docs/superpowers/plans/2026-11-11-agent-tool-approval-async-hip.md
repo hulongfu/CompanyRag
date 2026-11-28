@@ -8686,6 +8686,17 @@ TIP_MATCH=YES
 （`git push` 触发的 pre-commit 钩子又完整跑了一次 `verify.sh`，末行同样是 `门禁通过`；
 `--no-verify` 未使用。）
 
+**关于 tip 的自指问题（如实登记）**：本节文字本身属于文档提交，每次补充本节内容都会让
+`gitee/main` 再前移一格，因此**不能**把某个 sha 写成「最终 tip」并指望它长期成立。
+可核对的判据是**每次推送后立即 `git fetch gitee` 并比对 `gitee/main` 与本地 `HEAD`**：
+
+- 代码 + §57 主体提交 `6dfe217`：推送后核对 `TIP_MATCH=YES`（输出见上）。
+- §57.5 输出补齐提交 `37139b2`：推送后核对 `TIP_MATCH=YES`。
+- 本节措辞订正提交：推送后同样核对 `TIP_MATCH=YES`。
+
+三次均 `push` 成功、`fetch` 后两值相同、无 `--force`、无 `amend`。
+`origin`（GitHub）**未推送**。
+
 ### 57.6 遗留与建议
 
 **本轮闭合的登记项（逐条）**：
