@@ -7575,6 +7575,26 @@ $ git fetch gitee && git log --oneline -1 gitee/main
 67ff542 test(agent): ExecuteToolTest 三例改用 JVM 探针，门禁 stage 接入平台实际加载的流水线
 ```
 
+**upstream 纠偏（本轮踩到的真实坑，已修）**
+
+`main` 原先 track 的是 `origin/main`（GitHub），而实际推送目标是 `gitee`，导致本地 main
+落后 upstream 84 个提交。后果不是「显示难看」，而是 `verify.sh` 的 `changed_modules()`
+在无 `VERIFY_BASE` 时退回 `@{upstream}`，三点 diff 退化成全仓改动 → 触发全模块 install +
+全量测试 → 超时/失败，看起来像「门禁挂了」，实则基线错。已改为：
+
+```
+$ git branch --set-upstream-to=gitee/main main
+* main  d7403531 [gitee/main] docs(plan): 登记 §54 —— ...
+$ bash scripts/verify.sh
+[verify] 无 Java 模块改动，跳过编译与测试
+[verify] 门禁通过
+VERIFY_RC=0
+```
+
+⚠️ 注意 `git branch -vv` 里其它分支（`feat/deploy-hardening` 等）track 的是 `gitee/...`，
+只有 `main` 被设成了 `origin/main` —— 属长期潜伏配置错误，本轮才暴露。
+**不要**用 `git remote set-head` 或改 `origin` 去「绕过」，正确做法就是把 main 的 upstream 指对。
+
 ### 54.3 平台取证（登录态、接口 `code:0`；未登录的 401 一律不作结论）
 
 **取证通道纠偏**：上一轮用的 `…/CompanyRag/go/pipelines` 会 404，正确地址是
@@ -7664,16 +7684,72 @@ job message（`.../pipelines/builds/7844066` 内）：
   stage SUCCESS 意味着该 step 退出码为 0，但**这不等同于我亲眼看到了那行 `Tests run`**，二者不混用。
 - 未登录态的 401 / 403 / 404 响应全部弃用，未参与任何结论。
 
-### 54.6 遗留与下一步（需要用户裁决，本轮不自行选定）
+### 54.7 本地真跑门禁脚本：绿（把「红在基础设施」与「红在门禁逻辑」彻底分开）
+
+§54.4 只证明「runner 无 docker → 脚本按设计 exit 1」。但**这不能证明门禁逻辑本身是对的** ——
+也可能脚本在「有 docker 的环境」下同样跑不通。故在本机（docker 28.5.1 可用）真跑了一次门禁脚本。
+
+环境前提（实测）：
+
+```
+$ docker version --format '{{.Server.Version}}'
+28.5.1
+$ docker ps --format '{{.Names}}\t{{.Status}}\t{{.Ports}}'
+docker-pgvector-1  Up 8 hours (healthy)  0.0.0.0:5433->5432/tcp
+docker-redis-1     Up 8 hours (healthy)  0.0.0.0:6379->6379/tcp
+```
+
+⚠️ 注意容器实名是 `docker-pgvector-1` / `docker-redis-1`（compose 项目名 `docker` 前缀），
+不是 `pgvector-1` / `redis-1`；按短名去 `docker exec` 会 `No such container`。
+
+原样命令与结果：
+
+```
+$ cd /d/tmp/CompanyRag && bash scripts/ci-approval-gate-it.sh
+[approval-gate-it] 门禁 IT（9 个）：AgentApprovalResumeFallbackGateIT,...,WorkflowInfraIntegrationIT
+[approval-gate-it] 门禁模块：company-rag-agent,company-rag-document,company-rag-rag,company-rag-web,company-rag-workflow
+[approval-gate-it] docker daemon 可用：28.5.1
+[approval-gate-it] 已清理门禁类陈旧报告 0 份（防上一轮报告冒充本轮结果）
+[INFO] BUILD SUCCESS
+[INFO] Total time:  01:30 min
+[approval-gate-it] maven 退出码 = 0
+[ci-it] 通过：AgentApprovalResumeFallbackGateIT Tests run=2 Failures=0 Errors=0
+[ci-it] 通过：AgentApprovalResumeRealSaverIT Tests run=6 Failures=0 Errors=0
+[ci-it] 通过：CheckpointIndexIdempotencyIT Tests run=3 Failures=0 Errors=0
+[ci-it] 通过：DocumentPublishApprovalPipelineIT Tests run=8 Failures=0 Errors=0
+[ci-it] 通过：JsonGraphWorkflowIT Tests run=4 Failures=0 Errors=0
+[ci-it] 通过：TenantAgentIsolationIT Tests run=4 Failures=0 Errors=0
+[ci-it] 通过：ToolApprovalConcurrencyIT Tests run=10 Failures=0 Errors=0
+[ci-it] 通过：WorkflowDefinitionDdlIT Tests run=4 Failures=0 Errors=0
+[ci-it] 通过：WorkflowInfraIntegrationIT Tests run=5 Failures=0 Errors=0
+[ci-it] 全部断言通过：9 个期望 IT 类均已执行且零失败
+[approval-gate-it] 断言退出码 = 0
+[approval-gate-it] 门禁通过：审批域集成测试已实跑且零失败
+GATE_RC=0
+```
+
+**这个结果的意义（关键区分）**：
+
+- ✅ 门禁脚本、清单同源、防假绿断言、9 个 IT 在**有 docker 的环境**下全部可跑通、零失败
+  （合计 46 个测试方法）。**门禁逻辑无缺陷。**
+- ✅ 因此 §54.4 的红**唯一归因于托管 runner 缺 docker**，不是脚本 bug、不是 IT 本身不稳、
+  不是清单漂移。两类原因被彻底分开，不是靠推理，是靠同一脚本在两种环境下各跑一次。
+- ⚠️ 本次是 **Testcontainers 口径**（`-Pintegration-test`、零密钥），**不是**外部真库口径
+  （`-Dit.pg=true` + 5433/6379）。两个容器在跑只是满足 docker daemon 可用这一前提，
+  门禁里 9 个 IT 用的仍是 Testcontainers 自带的临时容器，**没有**连 5433/6379。
+  两条口径未混用。
+
+### 54.8 遗留与下一步（需要用户裁决，本轮不自行选定）
 
 - 🔴 **门禁 stage 在托管 runner 上不可能变绿**，除非该 stage 具备 docker。三个方向：
   1. **自建 runner**（Gitee Go 支持自托管 runner，装 docker daemon 后该 stage 指过去）——
-     这是唯一既保住 Docker 探测、又让 9 个 IT 真跑的路；
+     这是唯一既保住 Docker 探测、又让 9 个 IT 真跑的路。§54.7 已证明这条路走得通
+     （本机就是「有 docker 的机器」，脚本一次跑通）；
   2. 门禁 IT 改走**外部真库**口径（`scripts/run-it.sh` + 在跑的 5433/6379 + `-Dit.pg=true` +
      显式 `-DexcludedGroups=`）—— ⚠️ 这与 CI 门禁口径（Testcontainers + 零密钥 + `-Pintegration-test`）
      是**两条不可混用的口径**，切换等于换验证对象，需明确裁决；
-  3. 暂时接受门禁 stage 常驻红（它现在忠实地表达「本机无法验证」），仅靠 `verify.sh` +
-     人工跑 runbook 兜底。
+  3. 暂时接受门禁 stage 常驻红（它现在忠实地表达「托管 runner 无法验证」），仅靠 `verify.sh` +
+     本机 `ci-approval-gate-it.sh`（§54.7 已验证可绿）+ 人工 runbook 兜底。
 - `.workflow/` YAML 里 `build@docker` 的明文镜像仓库口令属**独立事项**，§53.4 已登记，
   用户已决定本轮不清理、不轮换，本轮未触碰。
 - §53.5 的三个候选里，本轮执行了候选 1（接入平台实际加载的流水线），候选 2（新建流水线指向
