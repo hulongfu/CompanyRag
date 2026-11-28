@@ -251,6 +251,13 @@ Checking /proc/self/fd/0
 > 而 `check-alert-metrics.sh` 要等应用起来才拦得住的那一类缺陷，现已在单测层前置。
 > 放开前仍须补跑上面的 `check-alert-metrics.sh`（脚本剥离规则**不含** `_total`，
 > 故该名字会被原样对账，不会被误剥成不存在的家族）。
+>
+> **§47 结项（2026-11-28）**：该补跑**已执行且通过**（`EXIT_CODE=0`），上述「9 个引用名」
+> 按脚本的家族名口径实为 **7 个**（`decisions_total` / `pending` 各被两条规则引用两次，
+> `wait_duration_seconds` 与 `resume_attempts` 各拆成 `_sum`/`_count` 两个字面名），
+> 7 个家族全部在端点命中。红路径亦实跑：exit=2（端点不可达）、exit=3（注入
+> `agent_approval_converge_failures_TYPO`）。原样文本行、退出码与真 Prometheus 的
+> `min(rate())` 求值结果见计划 §47.2 / §47.3 / §47.4；脚本不校验标签选择器这一新盲区见 §47.5。
 
 ---
 
@@ -348,10 +355,19 @@ Checking /proc/self/fd/0
   L-7 新增 counter 告警后本轮复跑为 `SUCCESS: 12 rules found`，含审批域 6 条；
   §46 新增 `CompanyRagApprovalBacklogUnknown` 后再复跑为 `SUCCESS: 13 rules found`，含审批域 7 条，
   见 1.4 的命令与输出）。
-  **但其盲区未闭合**：1.4 红框里的 `scripts/check-alert-metrics.sh` 仍需对着运行中的
-  应用补跑一次（本轮应用未启动，脚本返回 exit=2）。指标名写错 promtool 查不出来
-  （§46 新引用的 `agent_approval_converge_failures_total` 同样落在该盲区内，
-  仅靠 promtool 通过不代表端点真暴露了它）。
+  ~~**但其盲区未闭合**：1.4 红框里的 `scripts/check-alert-metrics.sh` 仍需对着运行中的
+  应用补跑一次（本轮应用未启动，脚本返回 exit=2）~~ → **§47 已闭合（2026-11-28）**：
+  起真机实例（`bash scripts/walkthrough-run-app.sh`，§45 新鲜度门禁 rc=0）后实跑
+  `bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus`
+  → **`EXIT_CODE=0`**，9 个字面引用名（家族名口径 7 个）全部命中；
+  `agent_approval_converge_failures_total{application="company-rag"} 0.0` 在零流量下即为
+  0 值序列，并由真 Prometheus v2.53.1 抓真端点确认 `min(rate(...) [10m]) * 60` 返回
+  **0 值序列而非空向量**。命令、退出码与端点原样文本行见计划 §47.2。
+  脚本自身的两条红路径也实跑过（exit=2 端点不可达 / exit=3 指标名写错），见 §47.3。
+  **仍存的盲区（建议级）**：脚本只比对家族名，**不校验标签选择器** —— 把
+  `decision="timeout"` 写成 `decision="approve"` 时脚本给绿灯（§47.5 实测 exit=0），
+  该形态下 `increase()` 恒空、告警永不触发。放开前请按 §47.4 的清单人工核对一遍
+  审批域 5 处标签选择器在端点上均有序列。
 - 多实例下 `agent_approval_pending` 聚合口径未确认（见 4.1）。
 - 若环境里存在**放开前遗留的 PENDING 审批单**，必须人工清理或决策掉，理由见 5.2 节。
 
@@ -706,6 +722,26 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     **未采纳 NaN**（候选语义 (b)）：Java 侧 `PrometheusMeterRegistry` 对 NaN Gauge 的序列化未实测。
     详见计划文档 §46。
     这**再次**印证第 6.3 节 §43 建议 1：断言脚本不校验报告新鲜度，任何误触发都会销毁现场证据。
+
+27. ✅ **§47（2026-11-28）：审批告警的指标引用名已对真实端点实测闭合 —— 闭合 §46 警告 2**。
+    此前那 9 个 `agent_approval_*` 引用名只过过两道**都不看端点**的检查：`promtool check rules`
+    （不连数据源，本轮再次复现：引用不存在的 `agent_approval_converge_failures_TYPO` 仍
+    `SUCCESS: 1 rules found`、`EXIT_CODE=0`）与 `ToolApprovalMetricsPrometheusTest`
+    （注册器级，看不见 bean 未装配 / actuator 未暴露 / registry 未进 composite 这四种形态）。
+    **本轮实测**：`bash scripts/walkthrough-run-app.sh` 起真机（§45 门禁 rc=0，未绕过；
+    顺带用 `--vs-source` 抓到 §46 那两个文件当时根本不在 boot jar 里，落后 1514s）→
+    `bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus` →
+    **`EXIT_CODE=0`**；两条红路径亦实跑（exit=2 端点不可达 / exit=3 注入 TYPO 名）。
+    零流量下端点原样文本行 `agent_approval_converge_failures_total{application="company-rag"} 0.0`
+    连续两次采样一致，且这个 0 是**统计出来的真值**（8 个租户、56 次 countPending、
+    收敛器零 WARN/ERROR），不是「从未跑过」。另起真 Prometheus v2.53.1 抓真端点确认
+    `min(rate(agent_approval_converge_failures_total[10m])) * 60` 返回 **0 值序列而非空向量**
+    —— 这是 §46 里「新实例不干扰 `min()`」那段推理的实测落点。**口径更正**：按脚本实际
+    对账的家族名口径是 **7 个**（9 是去重前字面引用数），7 个全部命中。
+    🔴 **本轮新暴露盲区（建议级，未修）**：脚本只比对家族名、**丢掉标签选择器** ——
+    规则写成 `agent_approval_decisions_total{decision="approve"}`（家族名对、标签值错）时
+    脚本 `EXIT_CODE=0`，而该表达式在真端点上 `SERIES=0` ⇒ `increase()` 恒空 ⇒ 告警永不触发。
+    放开前请按 §47.4 清单人工核对审批域 5 处标签选择器均有序列。详见计划文档 §47。
 
 22. 🟡 **`commands` 用单行 `bash scripts/...` 而非多行块标量**。本仓库唯一验证过的写法是
     `>-` 单行折叠；`|-` 多行块在 Gitee Go 上是否支持无法本地核实。故把 39 行 shell 移入脚本，

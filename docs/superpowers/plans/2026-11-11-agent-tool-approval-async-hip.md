@@ -5955,3 +5955,229 @@ convergeTenant_expiredPending_usesConditionalUpdateNotUpdateById
 - §45 建议 1/2/3、§44 警告 1/2、§43 警告 2、§42 警告 1/2、§41 警告 1/2、§40 13a 均不变。
 - **§37 警告 2 → 本轮闭合**（路径 A 由失败计数器 + `BacklogUnknown` 变成有声告警；
   路径 B 由「不发布不完整值」直接消除）。
+
+---
+
+## §47 审批告警的 9 个指标引用名 **对真实端点全部闭合**（闭合 §46 警告 2）
+
+日期：2026-11-28。范围：**零代码改动**。起真机实例 → 跑 `scripts/check-alert-metrics.sh` →
+再用真 Prometheus 抓真端点，把「规则引用的指标名端点到底有没有」这件事从静态对账/注册器级断言
+升级为**端到端实测**。同步更新 runbook 4.2 的对应待办状态。
+
+### 47.0 为什么这条是审批放开的硬前置
+
+`prometheus-rules.yml` 里 9 个 `agent_approval_*` 引用名此前只过过两道**都不看端点**的检查：
+
+1. `promtool check rules` —— 不连数据源，指标名写错一律 SUCCESS（47.3 又复现了一次）；
+2. `ToolApprovalMetricsPrometheusTest` —— 用真 `PrometheusMeterRegistry` 但只是**注册器层**，
+   证明的是「这个 bean 会把这个名字写出去」，证明不了「应用真跑起来后 actuator 端点上有它」
+   （bean 未装配、`management.endpoints` 未暴露、审批总开关导致 bean 不创建、
+   `PrometheusMeterRegistry` 未进 composite registry —— 四种形态该测试全都看不见）。
+
+审批告警唯一会**静默永久失效**的形态就落在这个缝隙里，故必须实跑。
+
+### 47.1 起实例（走 §45 门禁，未绕过）
+
+`cwd = D:/tmp/CompanyRag`，环境按要求注入，命令与输出全为原样：
+
+```bash
+export JAVA_HOME="D:\\programFile\\java\\jdk-17"
+export MAVEN_OPTS="-Dmaven.repo.local=D:/programFile/ai-repository"
+export MAVEN_REPO_LOCAL="D:/programFile/ai-repository"
+bash scripts/walkthrough-run-app.sh
+```
+
+（实际经仓库外探针 `D:/tmp/probe47/start-app.sh` 后台化，日志落 `D:/tmp/probe47/app.log`；
+脚本本体、参数、判据均未改，也没有置 `WALKTHROUGH_PACKAGE=0` 之类的降级开关。）
+
+```
+[walkthrough] 端口 8080 无监听实例，无需停
+[walkthrough] 停实例后重打 boot jar：mvn -o -pl company-rag-bootstrap -am clean package -DskipTests -Dmaven.repo.local=D:/programFile/ai-repository
+[INFO] BUILD SUCCESS
+[INFO] Total time:  46.960 s
+[jar-fresh] 模式 --expect-epoch：期望所有嵌套模块 jar 与 BOOT-INF/classes 均 ≥ 2026-11-28 11:19:55  [1795835995]（构建开始 2026-11-28 11:19:59 减余量 4s）
+[jar-fresh] 通过：9 个嵌套模块 jar 与 BOOT-INF/classes 均满足新鲜度判据
+[walkthrough] boot jar 已刷新，可安全起实例
+...
+2026-11-28 11:21:31.735 [main] INFO  c.c.r.b.CompanyRagApplication - Started CompanyRagApplication in 29.528 seconds (process running for 30.962)
+```
+
+端口 `8080`（业务）与 `9081`（管理）均由 PID 13232 监听；
+`curl http://localhost:9081/actuator/health/readiness` → `HTTP 200` / `{"status":"UP"}`。
+
+**门禁在本轮又抓到一次真实陈旧（顺带证明 §45 不是纸面门禁）**：起实例前先手工跑了
+`--vs-source` 判据，`rc=1`，命中项正是 `company-rag-agent`：
+
+```
+[jar-fresh]   实际 陈旧 BOOT-INF/lib/company-rag-agent-1.0.0-SNAPSHOT.jar -> 2026-11-28 10:18:34  [1795832314]（落后 1514s，期望 ≥ 2026-11-28 10:43:48 [1795833828]）
+RC=1
+[jar-fresh] STALE：1 个条目陈旧
+```
+
+被比对的源文件是 `ToolApprovalConverger.java`（10:43）与 `ToolApprovalMetrics.java`（10:39）
+—— **即 §46 刚提交的两个文件根本不在当时那个 boot jar 里**。§46 的结论靠的是 `mvn test`
+而非走查，故不受影响；但这正是 §37 警告 1 的原始形态在下一轮重现，门禁在起实例前就把它拦住了。
+
+### 47.2 核心命令：`check-alert-metrics.sh` 对真端点 exit=0
+
+```
+$ bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus
+[check-alert] 通过：所有规则引用的指标家族均已在 http://localhost:9081/actuator/prometheus 暴露
+EXIT_CODE=0
+```
+
+脚本按家族名对账的 9 个引用名（复算口径：剔除注释 → 抽 `agent_approval_[a-zA-Z0-9_]+`
+→ 剥 `_bucket/_count/_sum/_max`，**不剥 `_total`**）：
+
+```
+1 agent_approval_converge_failures_total      ← §46 新增，本轮重点
+2 agent_approval_decisions_total
+3 agent_approval_pending
+4 agent_approval_resume_attempts              （由 _count/_sum 归一）
+5 agent_approval_resume_outcome_total
+6 agent_approval_toolcall_id_missing_total
+7 agent_approval_wait_duration_seconds        （由 _sum/_count 归一）
+```
+
+> 口径更正（建议级）：§46/runbook 1.4 写的「9 个引用名」是**去重前的字面引用数**
+> （`decisions_total`/`pending` 各被两条规则引用两次，`wait_duration_seconds` 与
+> `resume_attempts` 各拆成 `_sum`/`_count` 两个字面名）。按脚本实际对账的**家族名**口径是
+> **7 个**，全部命中。数字口径以本节为准。
+
+**`agent_approval_converge_failures_total` 在端点上的原样文本行**（零流量，11:23 与 11:24:53
+两次采样完全一致，非闪现序列）：
+
+```
+# TYPE agent_approval_converge_failures_total counter
+agent_approval_converge_failures_total{application="company-rag"} 0.0
+```
+
+即 `rate()` 依赖的 0 基线**在应用侧真实成立**，不只是注册器里的构造期预注册。
+
+**这个 0 是「统计出来的真值」而非「从未跑过」**（否则 0 基线的论证就站不住）：
+
+- 应用日志 `[APPROVAL] 超时收敛器启动：超时阈值 120s`（11:21:26）；
+- `SELECT COUNT(*) AS total FROM tool_approval_request WHERE (status = ?)` 共 **56** 次，
+  覆盖 `tenant_id` ∈ {1,3,4,5,6,7,8,16} **8 个租户**；反查 `sys_tenant` 的 SQL **97** 次；
+- 按 `converger|approval|schemata` 过滤 `WARN|ERROR` **为空** → §46 的两条退 0 路径都没触发，
+  失败计数为 0 与 `pending = 0.0` 是同一轮成功收敛的一致结果。
+- 说明一处**看似异常实为预期**的现象：`grep -c information_schema.schemata app.log` = 0。
+  该枚举走 `JdbcTemplate`（`ToolApprovalConverger.java:145`），不经 MyBatis 拦截器，
+  因此不在 SQL 日志里；而它下游 8 个租户的 SQL 全部出现，反证枚举成功。
+  **别把这个 0 当成「枚举没跑」的证据。**
+
+### 47.3 脚本自身的判别力（两条红路径都实跑过）
+
+绿灯单独不构成证据 —— 一个恒返回 0 的脚本也是绿灯。
+
+| # | 命令 | 期望 | 实测 |
+|---|---|---|---|
+| T-A | `bash scripts/check-alert-metrics.sh http://localhost:9999/actuator/prometheus` | exit=2 | `抓取失败：HTTP 000 @ …（端点不可达或需鉴权）` → **EXIT_CODE=2** |
+| T-B | `RULES_FILE=/d/tmp/probe47/rules-typo.yml bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus`（规则里写 `agent_approval_converge_failures_TYPO`） | exit=3 | `规则引用了但端点未暴露的指标家族：\n  - agent_approval_converge_failures_TYPO` → **EXIT_CODE=3** |
+
+同一份 TYPO 规则喂给 promtool 的对照（本轮复现 §46/runbook 1.4 的结论）：
+
+```
+$ cat /d/tmp/probe47/rules-typo.yml | docker run -i --entrypoint promtool prom/prometheus:v2.53.1 check rules /dev/stdin
+Checking /proc/self/fd/0
+  SUCCESS: 1 rules found
+EXIT_CODE=0        ← 指标名根本不存在，promtool 仍然 SUCCESS
+```
+
+仓库规则文件的基线未变：
+
+```
+$ cat prometheus-rules.yml | docker run -i --entrypoint promtool prom/prometheus:v2.53.1 check rules /dev/stdin
+Checking /proc/self/fd/0
+  SUCCESS: 13 rules found
+EXIT_CODE=0
+```
+
+T-B 是本轮**唯一**能区分「名字对」与「名字不存在」的检查，且它必须应用在线 —— 与 47.0 的定责一致。
+
+### 47.4 再进一层：真 Prometheus v2.53.1 抓真端点（补脚本的第二层盲区）
+
+脚本只回答「家族名在不在」，回答不了「规则表达式在真序列上算不算得出东西」。
+故起一个真 Prometheus 直接抓 9081（探针配置 `D:/tmp/probe47/prometheus.yml`，
+挂载**仓库内未改动的** `prometheus-rules.yml`）：
+
+```
+MSYS_NO_PATHCONV=1 docker run -d --name probe47-prom \
+  --add-host=host.docker.internal:host-gateway -p 127.0.0.1:9082:9090 \
+  -v /d/tmp/probe47/prometheus.yml:/etc/prometheus/prometheus.yml:ro \
+  -v /d/tmp/CompanyRag/prometheus-rules.yml:/etc/prometheus/rules/prometheus-rules.yml:ro \
+  prom/prometheus:v2.53.1
+```
+
+| 断言 | 实测 |
+|---|---|
+| 抓取健康 | `"health":"up"`，`"lastError":""` |
+| 序列存在 | `GET /api/v1/series?match[]=agent_approval_converge_failures_total` → `{"__name__":"agent_approval_converge_failures_total","application":"company-rag","instance":"host.docker.internal:9081","job":"company-rag"}` |
+| **`min(rate(…))` 有结果** | `min(rate(agent_approval_converge_failures_total[10m])) * 60` → `{"result":[{"metric":{},"value":[1795836370.157,"0"]}]}` —— 是 **0 值序列，不是空向量** |
+| `max(pending)` 有结果 | `max(agent_approval_pending)` → `… "0"` |
+| 规则加载 | 13 条告警全在；审批组 7 条 `health` 均 `ok`、`lastError` 均空 |
+
+「`min(rate())` 返回 0 而非空」这条是 46.3 那段推理的实测落点：Counter 构造期即暴露 0 值 →
+新实例不会因缺样本而让 `min()` 失去求值对象，`for: 2m` 的累计不会被"无数据"打断。
+
+**规则里的标签选择器也逐个真查过**（脚本与 promtool 都不校验标签）：
+
+```
+agent_approval_decisions_total{decision="timeout"}      SERIES=2  ['0','0']
+agent_approval_resume_outcome_total{outcome="failed"}   SERIES=1  ['0']
+agent_approval_wait_duration_seconds_sum                SERIES=3  ['0','0','0']
+agent_approval_resume_attempts_sum                      SERIES=1  ['0']
+agent_approval_toolcall_id_missing_total                SERIES=1  ['0']
+```
+
+反向对照：`agent_approval_decisions_total{decision="approve"}` → `SERIES=0`
+（标签值写错 ⇒ 静默无数据，`increase()` 恒空 ⇒ 告警永不触发）。
+
+### 47.5 本轮新暴露的盲区（建议级，未修）
+
+把上面那条反向对照做成规则喂给脚本：
+
+```
+$ RULES_FILE=/d/tmp/probe47/rules-badlabel.yml bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus
+[check-alert] 通过：所有规则引用的指标家族均已在 http://localhost:9081/actuator/prometheus 暴露
+EXIT_CODE=0        ← 家族名对、标签值错，脚本给绿灯
+```
+
+`extract_referenced()` 用 `grep -oE '(rag|agent_approval)_[a-zA-Z0-9_]+'` 只抽家族名，
+**标签选择器整段被丢掉**。因此「家族名对、标签值/标签名写错」这一类（例如把
+`decision="timeout"` 写成 `"approve"`、把 `outcome="failed"` 写成 `"failure"`）
+是 §46 警告 2 闭合之后**离审批告警静默失效最近**的形态，且当前两道检查都拦不住。
+本轮刻意不扩脚本（超出任务范围，且改动会连带影响 `verify.sh` 的既有调用口径）；
+闭合方向见 47.6 建议 1。
+
+### 47.6 剩余缺口（v47）
+
+- **警告（本轮新增，未修）**：47.5 的标签级盲区。当前只能靠 47.4 这类一次性人工核对兜住。
+- **建议 1**：让 `check-alert-metrics.sh` 增出第二层对账 —— 从规则里抽
+  `metric{label="value"}` 形式的标签选择器，与端点上该家族的**标签值集合**比对；
+  端点已预注册全部标签组合（47.4 的 `SERIES` 计数即证据），故该比对在零流量下也成立。
+  需同步给 `verify.sh` 的调用点加说明。
+- **建议 2**：`--vs-source` 在 §47 又抓到真实陈旧（47.1），但**只有手工执行**才看得见 ——
+  默认路径走的是 `--expect-epoch`。若把 `--vs-source` 也叠在重打后的校验里，
+  可顺带抓住「源码 mtime 晚于构建」这类漏打（本轮即此形态）。按最小范围未改。
+- **建议 3**：`information_schema.schemata` 的枚举 SQL 不经 MyBatis 日志（47.2 末），
+  排查时容易误判成「收敛器没枚举」。给该查询补一条 debug 级日志即可消除误读，本轮未改。
+- **事故登记**：本轮 `clean package` 再次清空各模块 `target/`。§46 的 2 份 surefire 报告
+  （`ToolApprovalConvergerTest` 20 例 / `ToolApprovalMetricsPrometheusTest` 5 例，
+  11:03 生成，均 0 失败）已先抄到仓库外 `D:/tmp/probe47/surefire-backup-section46.txt`。
+  与 §45 事故登记同源，属脚本设计内代价。
+- **待清理（仓库外，需手工执行，shell 工具不允许 rm）**：
+  - `D:/tmp/probe47/`（`start-app.sh` / `app.log` / `rules-typo.yml` / `rules-badlabel.yml`
+    / `prometheus.yml` / `surefire-backup-section46.txt`）
+  - 已停止但**未删除**的容器 `probe47-prom`（`docker stop` 已执行 rc=0；
+    删除需 `docker rm probe47-prom`，请手工执行）
+  - **走查实例仍在运行**：PID 13232 监听 8080/9081。本轮结束后未停，便于你自行复核端点；
+    要停用 `WALKTHROUGH_STOP_ONLY=1 bash scripts/walkthrough-run-app.sh`。
+- **本轮零代码改动**：`git status --short` 仅计划文档与 runbook 两个 M；
+  未改 `prometheus-rules.yml`、未改任何 Java/脚本，故无需单测与变异判别力验证
+  （纪律 4 针对代码改动；本轮全部结论由真机命令的真实退出码与原样输出支撑）。
+- §46 警告 1、建议 1，§45 建议 1/2/3，§44 警告 1/2，§43 警告 2，§42 警告 1/2，
+  §41 警告 1/2，§40 13a 均不变。
+- **§46 警告 2 → 本轮闭合**（9 个字面引用名 / 7 个家族名已对真实 `/actuator/prometheus`
+  端点实测暴露，`check-alert-metrics.sh` exit=0，且 `agent_approval_converge_failures_total`
+  的 0 基线在端点文本、Prometheus series API、`min(rate())` 三层均得到确认）。
