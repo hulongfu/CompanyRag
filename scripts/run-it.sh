@@ -4,8 +4,10 @@
 #
 # 作用：
 #   检测已在运行的 docker PG(5433)/Redis(6379)，幂等灌入 IT 种子数据，
-#   然后以 -Dit.pg=true 运行真实数据库集成测试（RlsIsolationTest + AuditLogTenantIsolationIT
-#   + MultiRetrieveIntegrationIT）。后端 MultiRetrieve 强依赖外网 embedding，不稳定，
+#   然后以 -Dit.pg=true 运行真实数据库集成测试。要跑哪些类**不在本文件手抄**：
+#   由 scripts/gate-it-manifest.sh --external <组> 取值（tenant 组 = 租户隔离口径，
+#   bootstrap 组 = --all 全链路口径），新增豁免类时自动跟上（§44，闭合 §43 警告 1）。
+#   后端 MultiRetrieve 强依赖外网 embedding，不稳定，
 #   仅在 --all 且提供 DASHSCOPE_API_KEY / SILICONFLOW_API_KEY 时运行。
 #
 # 用法：
@@ -54,6 +56,26 @@ info()  { echo -e "${GREEN}[run-it]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[run-it]${NC} $*"; }
 fail()  { echo -e "${RED}[run-it] 错误:${NC} $*" >&2; exit 1; }
 
+# ---- 取外部真库口径的类清单（§44：唯一数据源，取不到就直接失败）----
+# 这两条 -Dtest 以前是手抄的，新增依赖外部真库的 IT 时不会自动跟上（§43 警告 1）。
+# 现在向 gate-it-manifest.sh 按组取值：tenant 组喂租户隔离口径，bootstrap 组喂 --all 口径。
+# 刻意不提供任何硬编码兜底：兜底等于把「一份手抄 + 一条静默降级」重新请回来。
+# 放在 docker 探测之前：清单不可信时，无论环境如何都不该继续（跑不了 = 判不出回归）。
+if ! TENANT_IT_CLASSES="$(bash "$ROOT_DIR/scripts/gate-it-manifest.sh" --external tenant)"; then
+  fail "外部口径取值失败（gate-it-manifest.sh --external tenant），拒绝继续。清单不可信时跑 IT 没有意义"
+fi
+if [ -z "$TENANT_IT_CLASSES" ]; then
+  fail "外部口径取值为空（--external tenant），拒绝继续"
+fi
+if ! BOOTSTRAP_IT_CLASSES="$(bash "$ROOT_DIR/scripts/gate-it-manifest.sh" --external bootstrap)"; then
+  fail "外部口径取值失败（gate-it-manifest.sh --external bootstrap），拒绝继续。清单不可信时跑 IT 没有意义"
+fi
+if [ -z "$BOOTSTRAP_IT_CLASSES" ]; then
+  fail "外部口径取值为空（--external bootstrap），拒绝继续"
+fi
+info "租户隔离口径 IT：$TENANT_IT_CLASSES"
+info "bootstrap 全链路口径 IT：$BOOTSTRAP_IT_CLASSES"
+
 # ---- 0) 检测 docker ----
 command -v docker >/dev/null 2>&1 || fail "未找到 docker 命令"
 
@@ -96,7 +118,7 @@ if [ "$PG_RUNNING" = true ]; then
   # 结果是一个测试都没跑仍报成功（静默假绿）。
   mvn -q -pl company-rag-tenant -am test \
       -Dit.pg=true \
-      -Dtest='RlsIsolationTest,AuditLogTenantIsolationIT' \
+      -Dtest="$TENANT_IT_CLASSES" \
       -DexcludedGroups= \
       -Dsurefire.failIfNoSpecifiedTests=false
   RC=$?
@@ -122,7 +144,7 @@ if [ "$DO_ALL" = true ]; then
     JWT_SECRET="${JWT_SECRET:-$(openssl rand -base64 32)}"
     mvn -q -pl company-rag-bootstrap -am test \
         -Dit.pg=true \
-        -Dtest='MultiRetrieveIntegrationIT,KeywordRetrievalWiringIT' \
+        -Dtest="$BOOTSTRAP_IT_CLASSES" \
         -DexcludedGroups= \
         -Dsurefire.failIfNoSpecifiedTests=false \
         -DargLine="-Djdk.attach.allowAttachSelf=true" \

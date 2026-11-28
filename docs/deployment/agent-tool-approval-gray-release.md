@@ -40,6 +40,14 @@ docker info >/dev/null && echo "docker OK" || echo "Docker 未运行 —— 门�
 > 都从它派生，因此下面的命令**刻意写成从脚本取值**，手抄等于重新引入 §42 消灭的那份副本。
 > 想知道本轮到底会跑哪 9 个类：`bash scripts/gate-it-manifest.sh`。
 
+> **§44 之后（2026-11-28）**：**外部真库口径**（依赖已在运行的 5433 PG / `-Dit.pg=true`，
+> 由 `scripts/run-it.sh` 人工执行的那条链路）也收进了同一个数据源。以前 `run-it.sh` 的两条
+> `-Dtest` 是手抄的，新增依赖真库的 IT 即使正确登记进豁免清单也不会被跑到。现按组取值：
+> `bash scripts/gate-it-manifest.sh --external tenant`（租户隔离口径）、
+> `--external bootstrap`（`--all` 全链路口径）。组由**所在模块**推导，所以新增豁免类会自动
+> 落组，无需第二处登记；组名写错或组被清空一律 `exit 2`（取值失效），**不返回空串**。
+> `run-it.sh` 取值失败即直接失败退出，**没有任何硬编码兜底**。
+
 **必须执行的命令（审批域限定版，已实跑通过）**：
 
 ```bash
@@ -620,8 +628,45 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     （退回后缀匹配 → 仅冒充用例红；停用 `Tests run=0` → 仅零用例红；停用唯一性校验 →
     `-Dtest` 出现重复类名且 `RC=0`）。**均未真跑 Testcontainers**，用例造数全在仓库外。
 
-    残留（计划文档 §43 警告 1）：`run-it.sh:99` / `:125` 与 `check-it-tags.sh:41` 仍是手写
-    `-Dtest` / 白名单口径，新增外部依赖 IT 时不会自动跟上，下一轮改为从 manifest 取值。
+    ~~残留（计划文档 §43 警告 1）：`run-it.sh:99` / `:125` 与 `check-it-tags.sh:41` 仍是手写
+    `-Dtest` / 白名单口径，新增外部依赖 IT 时不会自动跟上，下一轮改为从 manifest 取值。~~
+    → **§44 已闭合（2026-11-28），见第 25 条。**
+
+25. ✅ **§44（2026-11-28）：外部真库口径收进同一数据源 —— 闭合 §43 警告 1**。
+    §42/§43 只覆盖了 CI 那半条链路，依赖 5433 真库 / `-Dit.pg=true` 的那半条一直靠手抄。
+    实测手抄点**五处**（任务书只列了三处，`check-it-tags.sh` 的同一份白名单其实硬编码了三次）：
+    `run-it.sh:99` / `:125` 两条 `-Dtest`、`check-it-tags.sh:41`（路径→守卫 ERE）、
+    `:49`（路径→注解名）、`:117`（腐烂检查里第三次写死同一路径）。
+
+    - **manifest 新增按组出口**：`--external <组>`，组成员 = 该组模块的豁免条目 + 显式登记的
+      「非 `*IT` 附加类」。组由**所在模块**推导（tenant / bootstrap），因此新增豁免类自动落组。
+      为什么必须分组：run-it 两条 mvn 的 `-pl` 与前提不同（bootstrap 那条还带 `-DargLine` /
+      `-DREDIS_PASSWORD` / `-DJWT_SECRET`），扁平清单会逼其中一条命令带上不属于它的环境变量。
+    - **`RlsIsolationTest` 坑**：它叫 `*Test`，`git ls-files -- '*/src/test/java/*IT.java'`
+      永远抓不到。裁决是在 manifest 加**附加类登记位**而不是把类名硬编码回 run-it ——
+      登记后可复用同一套机器校验（文件存在 / 在 git 索引 / 不得冒充 `*IT` / 类级确有
+      `@EnabledIfSystemProperty`）。配套把 `class_level_annotation` 写死的 `*IT` 类名边界参数化，
+      否则会扫到文件末尾把**方法级**注解当数、误判「有守卫」。
+    - **两份白名单刻意不合并**：manifest 豁免（3 条，语义「不进 CI 门禁」）与
+      `check-it-tags.sh` 白名单（1 条，语义「无 `@Tag` 但有跳过守卫」）是**交叉而非包含** ——
+      `KeywordRetrievalWiringIT` / `MultiRetrieveIntegrationIT` 都带 `@IntegrationTest`，
+      本就不需要标签白名单。若从豁免派生白名单，任何新豁免类自动免掉标签纪律，
+      `check-it-tags.sh` 判别力归零。本轮只做该脚本**内部三合一**（一张 `allowlist_entries` 表）。
+    - **失败语义（关键）**：豁免落在未登记组的模块 → `exit 1`；组名写错或组被清空 → `exit 2`
+      **且不返回空串**；`run-it.sh` 取值失败（含 git 不可用）直接失败退出且**不调 maven**，
+      **零硬编码兜底**。放在 docker 探测之前 —— 清单不可信时无论环境如何都不该继续。
+
+    实测：`--external tenant` → `AuditLogTenantIsolationIT,RlsIsolationTest`；
+    `--external bootstrap` → `KeywordRetrievalWiringIT,MultiRetrieveIntegrationIT`（与改动前
+    手抄值逐字一致，口径未漂移）；`--external nope` → `RC=2`。用 stub 顶掉 docker/mvn 验证
+    两条命令的 `-pl` 与 `-Dtest` 均正确，**未真跑任何 Testcontainers**。
+    判别力：六条用例基线全绿，五处变异各自只打红一条（组推导 / run-it 兜底 / 白名单派生+腐烂
+    检查停用 / 附加类登记位腐烂 / 豁免落到无组模块）。详见计划文档 §44。
+
+    🔴 **同轮事故登记**：验证收尾时**误执行** `scripts/ci-approval-gate-it.sh`（会真起 maven +
+    Testcontainers，属本轮禁止项），已定位进程树并强制终止。副作用是该脚本按 §42 设计跑前
+    删除了 9 个门禁类的陈旧 surefire 报告（构建产物，可再生；源码与 git 状态无损）。
+    这**再次**印证第 6.3 节 §43 建议 1：断言脚本不校验报告新鲜度，任何误触发都会销毁现场证据。
 
 22. 🟡 **`commands` 用单行 `bash scripts/...` 而非多行块标量**。本仓库唯一验证过的写法是
     `>-` 单行折叠；`|-` 多行块在 Gitee Go 上是否支持无法本地核实。故把 39 行 shell 移入脚本，

@@ -35,21 +35,42 @@ if [ ! -d "$SCAN_ROOT" ]; then
     exit 2
 fi
 
-# 白名单：仓库相对路径 -> 必须出现的跳过守卫（ERE，用 [(] 表示字面左括号，避免 awk -v 处理反斜杠）
-allowlist_guard() {
-    case "$1" in
-        company-rag-tenant/src/test/java/com/company/rag/tenant/AuditLogTenantIsolationIT.java)
-            echo "@EnabledIfSystemProperty([^A-Za-z0-9_\$]|$)" ;;
-        *) echo "" ;;
-    esac
+# 白名单（唯一一处定义，§44）：每行「仓库相对路径<TAB>必须出现的跳过守卫（ERE，
+# 用 [(] 表示字面左括号，避免 awk -v 处理反斜杠）」。守卫文本同时是提示里的注解名
+# （由 allowlist_guard_label 截取），因此新增条目只需在这里加一行 —— 以前 guard、
+# label、腐烂检查三处各抄一遍同一路径，改一处漏两处就让白名单自己失真。
+#
+# 语义边界（刻意与 gate-it-manifest.sh 的豁免清单分开，不要合并）：
+#   本白名单 = 「没有 @Tag/@IntegrationTest，但类级有跳过守卫，故放行标签纪律」；
+#   manifest 豁免 = 「不进 CI 门禁，因为依赖本门禁不提供的环境」。
+# 两者是交叉而非包含：KeywordRetrievalWiringIT / MultiRetrieveIntegrationIT 在 manifest
+# 里被豁免，但都带 @IntegrationTest，本就不需要出现在这里。若从豁免清单派生本白名单，
+# 任何新豁免类都会自动免掉标签纪律，本脚本的判别力归零。
+allowlist_entries() {
+    printf '%s\t%s\n' \
+        company-rag-tenant/src/test/java/com/company/rag/tenant/AuditLogTenantIsolationIT.java \
+        '@EnabledIfSystemProperty([^A-Za-z0-9_$]|$)'
 }
 
+allowlist_guard() {
+    local entry path
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        path="${entry%%$'\t'*}"
+        [ "$path" = "$1" ] || continue
+        printf '%s\n' "${entry#"$path"$'\t'}"
+        return 0
+    done < <(allowlist_entries)
+    echo ""
+}
+
+# 从守卫 ERE 里截注解名用于人读提示：去掉前导 @ 后取到第一个非标识符字符为止。
 allowlist_guard_label() {
-    case "$1" in
-        company-rag-tenant/src/test/java/com/company/rag/tenant/AuditLogTenantIsolationIT.java)
-            echo "@EnabledIfSystemProperty" ;;
-        *) echo "" ;;
-    esac
+    local guard
+    guard="$(allowlist_guard "$1")"
+    [ -n "$guard" ] || { echo ""; return 0; }
+    guard="${guard#@}"
+    printf '@%s\n' "${guard%%[^A-Za-z0-9_$]*}"
 }
 
 # 只认「类声明之前」的注解。四个易错点，均已在样本上验证过：
@@ -112,14 +133,17 @@ while IFS= read -r file; do
     violations=$((violations + 1))
 done <<< "$files"
 
-# 白名单腐烂检查：仅在扫描真实仓库根时做（IT_SCAN_ROOT 指向样本目录时不适用）
+# 白名单腐烂检查：仅在扫描真实仓库根时做（IT_SCAN_ROOT 指向样本目录时不适用）。
+# 条目直接来自 allowlist_entries，不再另抄一遍路径（§44）。
 if [ "$SCAN_ROOT" = "$ROOT_DIR" ]; then
-    for stale in "company-rag-tenant/src/test/java/com/company/rag/tenant/AuditLogTenantIsolationIT.java"; do
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        stale="${entry%%$'\t'*}"
         if [ ! -f "$ROOT_DIR/$stale" ]; then
             echo "[it-tag] 违例：白名单条目已不存在，须同步清理白名单：$stale" >&2
             violations=$((violations + 1))
         fi
-    done
+    done < <(allowlist_entries)
 fi
 
 echo "[it-tag] 已校验 $count 个 *IT.java"

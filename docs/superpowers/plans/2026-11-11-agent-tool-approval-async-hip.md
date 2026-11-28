@@ -5323,3 +5323,228 @@ MUT3_RC=0        ← 本该 1；且 -Dtest 里出现重复类名，正是重名�
 - §35 警告 1（IT 白名单双处人工同步）→ §42 已闭合，本轮补强断言侧。
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`（另本轮临时目录
   `D:/tmp/probe43/` 需人工清理，shell 无权删除仓库外目录）。
+
+## §44 外部真库口径收进单一数据源（闭合 §43 警告 1：run-it.sh / check-it-tags.sh 的手抄清单）
+
+日期：2026-11-28。范围：`scripts/gate-it-manifest.sh`（新增外部口径组出口 + 附加类登记位）、
+`scripts/run-it.sh`（两处 `-Dtest` 改为取值）、`scripts/check-it-tags.sh`（白名单三处副本合一张表）、
+runbook 1.2 / 6.3。**不改任何 Java 代码、不动数据库、不注入密钥、不真跑 Testcontainers**。
+
+### 1. 缺陷与裁决
+
+#### 1.1 缺陷（严重，本轮修）：§42 的「单一数据源」只覆盖了 CI 那半条链路
+
+§42 把 CI 门禁的 `-Dtest` / `-pl` / 断言入参折叠成一份推导规则，但**外部真库口径**
+（依赖已在运行的 5433 PG / `-Dit.pg=true`，由 `run-it.sh` 人工执行的那条链路）始终游离在外，
+实测共**五处**手抄（任务书只列了 `run-it.sh` 两处 + `check-it-tags.sh` 一处，实测后一类有三处）：
+
+| 位置（改动前） | 手抄内容 |
+|---|---|
+| `run-it.sh:99` | `-Dtest='RlsIsolationTest,AuditLogTenantIsolationIT'` |
+| `run-it.sh:125` | `-Dtest='MultiRetrieveIntegrationIT,KeywordRetrievalWiringIT'` |
+| `check-it-tags.sh:41` | `allowlist_guard`：路径 → 守卫 ERE |
+| `check-it-tags.sh:49` | `allowlist_guard_label`：路径 → 注解名（同一白名单第二次硬编码） |
+| `check-it-tags.sh:117` | 腐烂检查 `for stale in "<同一个路径>"`：第三次硬编码 |
+
+⇒ 删掉任一条白名单条目都要同时改三处，漏改任意一处即出现「白名单说有条目但文件已不存在」
+或反之的自相矛盾状态。
+
+危害与 §39/§42 同构，只是换了文件：新增一个依赖外部真库的 IT，即使**正确**登记进
+`gate-it-manifest.sh` 的豁免清单，`run-it.sh` 也**不会**跑它 —— 豁免的语义是「交给
+run-it.sh 那条口径跑」，两边不同步就等于谁都不跑，且全程没有任何红灯。
+
+#### 1.2 坑 1：`RlsIsolationTest` 不叫 `*IT`，IT 发现规则天然抓不到
+
+发现规则是 `git ls-files -- '*/src/test/java/*IT.java'`，而 `RlsIsolationTest`
+（tenant 模块，纯 JDBC 直连 5433 验 RLS，类级 `@EnabledIfSystemProperty(named="it.pg",
+matches="true")`，见 `RlsIsolationTest.java:33`）是 `*Test` 命名，**永远进不了发现结果**。
+
+裁决：**在 manifest 增加显式「非 `*IT` 附加类」登记位**（`external_extra_classes`），
+而不是把类名硬编码留在 `run-it.sh`。理由：硬编码等于把「新增外部口径类静默漏跑」原样
+留在 run-it 里，且这类文件享受不到任何机器校验；登记后可与豁免同等核对四项 ——
+文件存在、已在 git 索引、不得是 `*IT` 命名（否则同一类既被门禁 RUN/ASSERT 又被 run-it 跑，
+还绕过豁免守卫语义）、类级确有 `@EnabledIfSystemProperty`。
+
+配套改动：`class_level_annotation` 的类名边界原先写死 `[A-Za-z0-9_$]*IT`，直接校验
+`RlsIsolationTest` 会匹配不上类声明行 → 一路扫到文件末尾 → 把**方法级**注解当数、误判
+「有守卫」。已把类名正则参数化为第 3 参（默认值保持 `*IT`，行为不变）。
+
+#### 1.3 坑 2：两份白名单语义不同，**刻意不合并**
+
+| | manifest 豁免（3 条） | `check-it-tags.sh` 白名单（1 条） |
+|---|---|---|
+| 语义 | 不进 CI 门禁（依赖本门禁刻意不提供的环境） | 无 `@Tag` 但类级有跳过守卫 |
+| 成员 | tenant `AuditLogTenantIsolationIT`、bootstrap `KeywordRetrievalWiringIT` / `MultiRetrieveIntegrationIT` | 仅 `AuditLogTenantIsolationIT` |
+
+实测二者是**交叉而非包含**：`KeywordRetrievalWiringIT.java:42`、`MultiRetrieveIntegrationIT.java:28`
+都带 `@IntegrationTest`，本就不需要标签白名单。若让白名单从豁免清单派生，任何新豁免类都会
+**自动免掉标签纪律**，`check-it-tags.sh` 的判别力直接归零。故本轮只做**内部去重**：
+三处硬编码折叠成一张 `allowlist_entries` 表（每行「路径<TAB>守卫 ERE」），
+`allowlist_guard` / `allowlist_guard_label` / 腐烂检查三者同源；label 用 bash 参数展开
+（`${guard#@}` + `${guard%%[^A-Za-z0-9_$]*}`）从 ERE 截注解名，不再第二处硬编码。
+脚本头注释显式写明「刻意不从 manifest 豁免派生」的边界，防止后人「顺手统一」。
+
+#### 1.4 坑 3：run-it 两条命令分属不同模块与前提，不能给一个扁平清单
+
+`run-it.sh` 的 tenant 命令只带 `-Dit.pg=true`；bootstrap 命令还带 `-DargLine` /
+`-DREDIS_PASSWORD` / `-DJWT_SECRET`，且 `-pl` 模块不同。裁决：manifest 新增**按组出口**
+`--external <组>`，组由**所在模块**推导（`external_group_of_module`：
+`company-rag-tenant`→`tenant`、`company-rag-bootstrap`→`bootstrap`）。这样新增豁免类会
+自动落进它所在模块对应的组，无需任何第二处登记。
+
+配套的失败语义（关键，避免「空串被当成该组没有成员」）：
+- 豁免条目所在模块**没有**登记组 → 判违例 `exit 1`（门禁不跑、run-it 也不跑 = 彻底静默漏跑）；
+- 未知组名 / 组内成员为空 → `exit 2`（取值失效），**绝不返回空串**；
+- 附加类登记到未知组 → 判违例 `exit 1`。
+
+#### 1.5 裁决汇总
+
+| 决策点 | 裁决 | 理由 |
+|---|---|---|
+| 非 `*IT` 命名的真库类怎么办 | manifest 加附加类登记位 + 四项机器校验 | 硬编码进 run-it 等于缺陷原地不动 |
+| 两份白名单是否合并 | **不合并**，只做 check-it-tags 内部三合一 | 语义交叉，合并即免掉标签纪律 |
+| 外部口径出口形态 | 按组出口 `--external <组>`，组由模块推导 | 两条 mvn 前提不同；组由模块推导 = 零第二处登记 |
+| 取值失败时 run-it 的行为 | **直接 `fail` 退出，零硬编码兜底** | 兜底等于把「一份手抄 + 一条静默降级」请回来 |
+| 取值块放在哪 | docker 探测**之前** | 清单不可信时无论环境如何都不该继续 |
+| 退出码语义 | 保持 0 通过 / 1 违例 / 2 扫描失效 | 与 `check-it-tags.sh` / `ci-assert-it-ran.sh` 同构 |
+
+### 2. 实施
+
+1. `scripts/gate-it-manifest.sh`（174 → 334 行）：
+   - 头注释补「外部真库口径的取值出口（§44）」段与用法/退出码；
+   - `--external <组>` 参数解析（`:63-70`，缺参即 `exit 2`）；
+   - `external_group_of_module`（`:93`）、`external_extra_classes`（`:106`，唯一条目
+     `tenant<TAB>company-rag-tenant/.../RlsIsolationTest.java`）；
+   - `class_level_annotation` 第 3 参 `name_pattern`（`:115`，awk `-v` 拼 `decl`）；
+   - 豁免归组校验（`:180-185`）、附加类四项校验（`:234-257`）、组内简单类名唯一性
+     （`:262-272`，§43 同构）、`external_group_names` / `external_group_classes`（`:200` / `:215`）；
+   - `--check` 尾部补打每个组的 `--external g ← classes` 明细。
+2. `scripts/run-it.sh`（151 → 172 行）：`:59-77` 新增取值块（docker 探测之前，两组各查
+   退出码**与**空串，任一不合规即 `fail`），`:121` / `:147` 的 `-Dtest` 换成变量；
+   头注释与小节编号同步。
+3. `scripts/check-it-tags.sh`（134 → 157 行）：`allowlist_entries`（`:49`）为唯一表，
+   `allowlist_guard`（`:55`）按路径查守卫，`allowlist_guard_label`（`:68`）参数展开截名，
+   腐烂检查改为遍历该表（`:141-147`）。
+
+### 3. 验证
+
+#### 3.1 语法与出口（真仓库，实跑）
+
+```
+bash -n 三个脚本 → 全部 SYNTAX_OK；grep '^[a-z_]*() {' | sort | uniq -d → 无重复函数定义
+
+--classes            → 9 个门禁类                                   RC=0
+--modules            → company-rag-agent,company-rag-document,company-rag-rag,
+                       company-rag-web,company-rag-workflow          RC=0
+--external tenant    → AuditLogTenantIsolationIT,RlsIsolationTest     RC=0
+--external bootstrap → KeywordRetrievalWiringIT,MultiRetrieveIntegrationIT  RC=0
+--external nope      → [gate-manifest] 扫描失效：未知的外部口径组「nope」（可用组：bootstrap tenant ）  RC=2
+--external（缺参）    → [gate-manifest] 未知参数: --external 缺少组名（组名见 external_group_of_module）  RC=2
+bash scripts/check-it-tags.sh → 已校验 12 个 *IT.java / 通过        TAGS_RC=0
+```
+
+#### 3.2 run-it 正常路径（真仓库 + stub，实跑，**不真跑 IT**）
+
+用 `D:/tmp/probe44/stub/{docker,mvn}` 顶到 `PATH` 前面：`docker` 只打印固定容器名，
+`mvn` 只回显 `-pl` / `-Dtest` 后 `exit 0`，绝不发起真实构建。
+
+```
+[run-it] 租户隔离口径 IT：AuditLogTenantIsolationIT,RlsIsolationTest
+[run-it] bootstrap 全链路口径 IT：KeywordRetrievalWiringIT,MultiRetrieveIntegrationIT
+STUB-MVN pl=company-rag-tenant  -Dtest=AuditLogTenantIsolationIT,RlsIsolationTest
+（--all 时另有）STUB-MVN pl=company-rag-bootstrap  -Dtest=KeywordRetrievalWiringIT,MultiRetrieveIntegrationIT
+```
+
+⇒ 两条命令的类清单与模块都与改动前手抄值**逐字一致**（口径未漂移），且现在来自 manifest。
+
+#### 3.3 取值源失效时 run-it 必须拒绝继续（实跑）
+
+不改脚本，用 `GIT_DIR` 指向不存在的路径让依赖 git 的 manifest 合法失败：
+
+```
+GIT_DIR=D:/tmp/probe44/no-such bash scripts/gate-it-manifest.sh --external tenant
+  → [gate-manifest] 扫描失效：git ls-files 执行失败，无法建立门禁清单        RC=2
+GIT_DIR=... PATH=stub bash scripts/run-it.sh
+  → [run-it] 错误: 外部口径取值失败（gate-it-manifest.sh --external tenant），
+     拒绝继续。清单不可信时跑 IT 没有意义                              RUN_IT_RC=1
+  且 stub/mvn 无任何输出 ⇒ 一次 maven 都没调用
+```
+
+#### 3.4 用例集与变异判别力（克隆 `D:/tmp/probe44/clone`，不动真仓库）
+
+`cases.sh` 六条：C0（`--classes`/`--modules` 出口）、C1（`--external` 三态：两组内容 +
+未知组必须 2）、C2（`GIT_DIR` 破坏取值 → run-it 必须 `rc=1` **且**未调 mvn **且**失败原因是
+tenant 那条）、C3a（真仓库 `check-it-tags` 绿）、C3b1（新增白名单条目必须同时被
+`allowlist_guard` 与 `allowlist_guard_label` 读到）、C3b2（幽灵条目必须报腐烂）。
+
+```
+基线克隆：SUMMARY pass=6 fail=0      基线真仓库（C0/C1/C2/C3a）：pass=4 fail=0
+
+MUT1 manifest 组推导被改坏   → 仅 C1 红：tenant=[RlsIsolationTest/0] bootstrap=[RlsIsolationTest/0]
+                                     pass=5 fail=1
+MUT2 run-it tenant 兜底被改坏 → 仅 C2 红：出现「--external bootstrap」的失败消息，
+                                     证明 tenant 那处被绕过        pass=5 fail=1
+MUT3 check-it-tags 白名单改成从 manifest 派生 / 停用腐烂检查
+                             → 仅 C3b2 红：ghost_rot_lines=0 WANT=1  pass=5 fail=1
+MUT4 附加类登记位加一条不存在的文件
+                             → [gate-manifest] 违例：附加类文件不存在（登记位腐烂，须同步删除条目）：
+                               company-rag-tenant/.../Ghost99Test.java        RC=1
+MUT5 把 company-rag-tenant 从 external_group_of_module 摘掉（豁免落到无组模块）
+                             → [gate-manifest] 违例：...AuditLogTenantIsolationIT.java 被豁免但其模块
+                               没有登记外部真库口径组（external_group_of_module）—— 门禁不跑、
+                               run-it.sh 也不会跑，等于彻底静默漏跑            RC=1
+```
+
+五处变异各自只打红一条用例（MUT4/MUT5 是新增校验，用 `--check` 单独验），未出现
+「一条变异让多条变红」或「全部仍绿」。MUT2 第一版**判别力不足**：改坏 tenant 兜底后
+run-it 仍 `rc=1`（被 bootstrap 那处的 `fail` 掩盖），断言看不出差异 —— 遂把 C2 加强为
+「失败消息必须来自 tenant 那次取值」，重跑即正确 FAIL。⇒ 断言不能只看退出码，还要断言
+**失败原因**与**是否调用了 mvn**。三处克隆侧变异均已还原（`git checkout -- scripts` +
+重新 `git apply`），还原后克隆再次 `pass=6 fail=0`。
+
+#### 3.5 为什么这套改动骗不过「静默漏跑」
+
+| 骗法 | 结果 | 依据 |
+|---|---|---|
+| 新增豁免 IT 但 run-it 不认 | 不可能：组成员由「所在模块」自动推导，无第二处登记 | `--external` 实测 |
+| 新豁免落在没登记组的模块 | `exit 1`（门禁不跑、run-it 也不跑被显式判违例） | MUT5 实测 |
+| 新增非 `*IT` 真库类忘记登记 | 登记位腐烂（文件不存在/未入索引/缺守卫/冒充 `*IT`）任一即 `exit 1` | MUT4 实测 + 校验链 |
+| 组名手抄错 | `exit 2`（扫描失效），不返回空串 | `--external nope` 实测 |
+| 组被清空 | `exit 2`（「成员为空」按取值失效） | 校验链 |
+| manifest 本身不可用（git 坏了） | run-it `exit 1` 且**不调 maven** | §3.3 实测 |
+| 试图给 run-it 加硬编码兜底 | C2 立即变红（断言失败原因必须来自 manifest 取值） | MUT2 实测 |
+
+### 4. 事故登记（严重，必须记录）
+
+验证收尾时**误执行**了 `bash scripts/ci-approval-gate-it.sh`（该脚本会真起 maven +
+Testcontainers，属本轮明确禁止项）。发现 300s 超时后排查进程树确认它已启动真实构建
+（PID 13264，jdk-17 + plexus-classworlds，`-Pintegration-test -pl <5 个门禁模块> -am`），
+已 `Stop-Process -Force` 终止（IDE 自身的两个 java 进程未受影响）。后果：
+
+- 该脚本按 §42 设计**跑前删除门禁类的陈旧 surefire 报告**，因此 9 个门禁类的
+  `target/surefire-reports/*.txt` 已被删除（实测 `find … *<类名>.txt | wc -l` 全为 0），
+  非门禁类报告未受影响（agent 29 / rag 37 / web 24 份仍在）。
+- 属**可再生的构建产物**，源码与 git 状态无损（`git status --short` 仍只有三个脚本为 M）。
+- 但它意味着「本机曾有的门禁绿报告」这一现场证据消失，且**再次**印证 §42 建议 2 /
+  §43 建议 1：断言脚本不校验报告新鲜度，依赖调用方跑前清理 —— 任何误触发都会销毁现场。
+
+### 5. 剩余缺口（v44）
+
+- **警告 1（本轮新增，未修）**：`--external` 的组成员仍**不含**「同一模块里的非豁免、
+  非 `*IT` 真库类」的自动发现 —— 这类类只能靠人工登记到 `external_extra_classes`。
+  登记位本身有四项机器校验，但「忘记登记」这个动作本身无从静态发现（`*Test` 命名与
+  普通单测无法区分）。若要闭合，需要给真库测试引入统一标记注解再按注解发现。
+- **警告 2（本轮新增，未修）**：`check-it-tags.sh` 的白名单与 manifest 豁免**刻意**不同源，
+  因此新增一个「无 `@Tag` 且依赖外部真库」的 IT 仍需改两处（豁免 + 白名单）。这是
+  判别力的代价，已双向写在两个脚本的头注释里；若将来豁免类都带 `@IntegrationTest`，
+  白名单可自然清空。
+- **建议 1**：`run-it.sh` 的两组组名（`tenant` / `bootstrap`）仍是调用方字面量。若出现第三个
+  外部口径模块，考虑让 run-it 遍历 `--external-groups` 出口并按组携带各自 mvn 前提。
+- **建议 2**：本轮六条用例 + 五处变异全在仓库外 `D:/tmp/probe44/`，未固化为可重复执行的
+  回归测试（与 §43 建议 2 同源，按最小范围刻意不做）。
+- **建议 3**：`D:/tmp/probe43/`、`D:/tmp/probe44/` 两个探针目录需人工清理（shell 无权删除
+  仓库外目录）。
+- §43 警告 2（重名只覆盖门禁成员之间）、§42 警告 1（9 类联合首次 CI 触发未验证）、
+  §42 警告 2、§41 警告 1/2、§40 13a、§37 警告 1/2 均不变。
+- §43 警告 1（run-it / check-it-tags 手抄口径）→ **本轮闭合**。
+- 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。
