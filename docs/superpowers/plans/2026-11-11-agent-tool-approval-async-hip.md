@@ -7487,6 +7487,199 @@ tag: latest
 - §51.4 真机复核、§51.5 流程约束、§50.4 警告（断言消息不可省 / 跨模块变异生效条件）、
   §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
   §44 警告 1/2、§43 警告 2、§42 警告 2、§40 13a 均不变。
-- §51.4 真机复核、§51.5 流程约束、§50.4 警告（断言消息不可省 / 跨模块变异生效条件）、
-  §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
+
+---
+
+## §54 修 Linux 必红的 4 例单测 + 门禁 stage 接入平台真正加载的那份 YAML：**门禁首次被真实执行，红在 runner 无 docker**
+
+提交：`67ff542`（已推 `gitee/main`，`git log --oneline -1 gitee/main` 复核一致）。
+日期：2026-11-28。范围：测试代码 1 个文件 + `.workflow/` YAML 插 1 个 stage + 删除从未被加载的
+`.gitee/workflows/ci.yml`。**`scripts/ci-approval-gate-it.sh` / `gate-it-manifest.sh` /
+`ci-assert-it-ran.sh` 三个脚本零改动**，Docker 探测、清单同源、防假绿断言全部原样保留。
+
+### 54.1 改了什么、为什么
+
+**(a) `ExecuteToolTest` 三例（`largeOutput_returnsTruncatedHead_notTimeout` /
+`smallOutput_returnedVerbatim_withNoMarker` / `nonZeroExit_keepsFailurePrefix`）**
+
+#273 的 4 例红全部是这三例 + (b)，红因是测试辅助方法 `runCmd` 写死 `cmd.exe /c`，
+Linux runner 上 `processBuilder.start()` 抛 IOException，被 `runWithTimeout` 兜成
+「命令执行失败：Cannot run program "cmd.exe"」，测试断言随之失败。**产品代码无缺陷**
+（`runWithTimeout` 的异常兜底正是它该有的行为），是测试自己选了 Windows 命令。
+
+现改为用当前 JDK 的**单文件源码模式**起子进程（`java --source 17 <临时 .java> <mode>`，
+探针源码内联在测试里，`java.home` 取可执行文件路径）：
+
+- 与被调命令解耦——这三例测的是 `runWithTimeout` 的输出读取 / 截断 / 退出码文案；
+- `large` 模式输出 400 行 × 201 字符 ≈ 80KB，**仍能真实撑满管道**，覆盖注释里
+  「Windows 约 64KB」缓冲区场景与 32KB 保留上限两条路径；
+- `small` 模式用 `System.out.print`（无结尾换行），规避平台换行差异，
+  保住「未超限输出逐字节不变」这条断言的原有语义。
+
+**三条断言契约一字未放宽**：截断标记子串仍是 `字节，仅返回前`；失败前缀仍是
+`命令执行失败（退出码=3）`；逐字节不变仍是 `assertEquals("hello-world", out)`。
+
+**(b) `testResolveWorkingDirectory_AgentSkillsForm` 加 `@EnabledOnOs(OS.WINDOWS)`**
+
+这一例依赖本机真实仓库布局（`D:/tmp/CompanyRag/agent_skills` 必须存在），属
+「依赖特定 OS 的真实资源」，Linux runner 上该路径根本不存在。**没有**改成临时目录：
+`resolveWorkingDirectory` 走 `toRealPath()` + `isWithinAny`，Windows 临时目录常带
+8.3 短名，换路径会引入新的不确定性，而它测的正是真实布局下的解析结果。
+
+⚠️ **与 P-5 红线的边界（本轮没有越界）**：OS 守卫**只**用于 (b) 这种依赖特定 OS 真实资源的用例。
+(a) 三例**明确不加** `@EnabledOnOs(WINDOWS)` —— 那等于让 Linux（生产部署平台）上
+「大输出不得假超时」「未超限输出逐字节不变」「非零退出码文案」三条契约永久裸奔。
+
+**(c) 门禁 stage 接入 `.workflow/流水线 -202607241741.yml`**
+
+§53 的结论是「`.gitee/workflows/ci.yml` 从未被平台加载，门禁 stage 一次都没跑过」。
+本轮按 §53.5 候选 1 执行：在「Maven 构建与测试」与「Docker 镜像构建」之间插入 stage，
+复用 #273 已证明可用的 `build@maven` 写法（`jdkVersion: "17"` / `mavenVersion: 3.9.9`），
+`commands` 只一行 `bash scripts/ci-approval-gate-it.sh`。
+stage 严格串行、上游失败不触发下游，所以顺序本身就是「先过单测、再跑门禁 IT、最后才允许打镜像」。
+
+**(d) 删除 `.gitee/workflows/ci.yml`（已经用户确认后 `git rm`）**
+
+Gitee Go 只加载 `.workflow/` 下的 YAML，该文件从未被读取；两套定义并存正是 §53
+静默失效的直接来源，留着会误导后来人。
+
+### 54.2 本地窄验证（原样命令 + 原样输出 + 退出码）
+
+改动类的窄验证（只跑这一个类，未跑全仓/多模块套件）：
+
+```
+$ export MAVEN_REPO_LOCAL="D:/programFile/ai-repository"
+$ mvn -o -pl company-rag-agent test -Dtest=ExecuteToolTest -Dsurefire.failIfNoSpecifiedTests=false
+[INFO] Tests run: 34, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 6.011 s -- in com.company.rag.agent.tool.ExecuteToolTest
+[INFO] Results:
+[INFO] Tests run: 34, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+MVN_RC=0
+```
+
+提交前本地门禁（`pre-push` 也已随推送自动再跑一遍，同样通过）：
+
+```
+$ export MAVEN_REPO_LOCAL="D:/programFile/ai-repository" && bash scripts/verify.sh
+[verify] 门禁通过
+VERIFY_RC=0
+```
+
+推送与复核：
+
+```
+$ git push gitee main:main
+   bf89c77..67ff542  main -> main
+PUSH_RC=0        （未使用 --no-verify，pre-push 内 verify.sh 已实跑）
+$ git fetch gitee && git log --oneline -1 gitee/main
+67ff542 test(agent): ExecuteToolTest 三例改用 JVM 探针，门禁 stage 接入平台实际加载的流水线
+```
+
+### 54.3 平台取证（登录态、接口 `code:0`；未登录的 401 一律不作结论）
+
+**取证通道纠偏**：上一轮用的 `…/CompanyRag/go/pipelines` 会 404，正确地址是
+`https://gitee.com/LongHuDaoChang/CompanyRag/gitee_go/pipelines?codeRef=main&codeType=branch`。
+首次尝试时新建的浏览器实例没有登录态，`pipelines?ref=main` 返回
+`{"code":401,"msg":"请先登录!"}` —— 按 §53 的教训，该响应**没有**被当作任何结论。
+登录后的全部取证均为 `code:0`。
+
+**门禁 stage 确实进了平台加载的那条流水线**（`GET .../ipipe/rest/v5/pipelines?ref=main`，`code:0`）：
+
+```
+fileName: "流水线 -202607241741.yml"
+stages:
+  [0] "Maven 构建与测试"     / maven-build           / maven-build@v1.0.0
+  [1] "审批域集成测试门禁"   / approval-gate-it      / maven-build@v1.0.0
+      PLUGIN_JDK_VERSION = 17, PLUGIN_MAVEN_VERSION = 3.9.9
+      COMMAND = "bash scripts/ci-approval-gate-it.sh"
+  [2] "Docker 镜像构建"      / build-docker-example  / image-build@v1.0.0
+```
+
+对比 §53 的同接口响应（当时只有 2 个 stage、`rawHasGate:false`）—— §53 的「写了但没生效」已闭合。
+
+**#273 之后的构建历史**（`GET .../ipipe/rest/v5/pipelines/builds/history?ref=main`，`code:0`）：
+
+| 构建 | id | 提交 | 结果 |
+|------|-----|------|------|
+| #274 | 7843271 | `bf89c77` | FAILED（仍是 §53 那 4 例，未修前） |
+| #275 | 7844066 | `67ff542`（本轮） | **FAILED** |
+
+**#275 各 stage 结局**（`GET .../pipelines/builds/7844066`，`code:0`）：
+
+```
+stages[0] "Maven 构建与测试"   -> SUCCESS
+stages[1] "审批域集成测试门禁" -> FAILED      ← 门禁历史上第一次被真实执行
+stages[2] "Docker 镜像构建"    -> INIT（上游失败，未触发）
+```
+
+即：**4 例修复生效**（stage[0] 从 #273/#274 的 FAILED 变 SUCCESS），
+门禁 stage 从「不存在」变「被执行」，并按设计拦住了镜像构建。
+
+### 54.4 门禁 stage 的红因：runner 未提供 docker（日志原文，非推断）
+
+`GET .../log-server/v1/logs?recordUuid=7d73d12c012a495ca4ed709fe3c84100&stepUuid=main-d90d6ad9847f41a1a7eadc2c00bd66c3&startTime=0&qt=path`（`code:200`，27 行，全文末尾原样）：
+
+```
+image: ccr-57qb48sp-vpc.cnc.su.baidubce.com/saas-gitee-go/ubuntu:plugin-24, cpu: 2, memory: 4Gi
+2026-11-28 15:54:40 The task resource is CPU[2000m] and Memory[4096Mi]
+2026-11-28 15:54:40 The task image's version is plugin-24
+2026-11-28 15:54:40 OpenJDK 17 configured in 9ms
+2026-11-28 15:54:40 Maven 3.9.9 configured in 8ms
+2026-11-28 15:54:40 ################################# start exec user define command #################################################
+2026-11-28 15:54:40 + bash scripts/ci-approval-gate-it.sh
+2026-11-28 15:54:40 [approval-gate-it] 门禁 IT（9 个）：AgentApprovalResumeFallbackGateIT,AgentApprovalResumeRealSaverIT,CheckpointIndexIdempotencyIT,DocumentPublishApprovalPipelineIT,JsonGraphWorkflowIT,TenantAgentIsolationIT,ToolApprovalConcurrencyIT,WorkflowDefinitionDdlIT,WorkflowInfraIntegrationIT
+2026-11-28 15:54:40 [approval-gate-it] 门禁模块：company-rag-agent,company-rag-document,company-rag-rag,company-rag-web,company-rag-workflow
+2026-11-28 15:54:40 [approval-gate-it] 失败：runner 未提供 docker 命令，集成测试无法执行。
+2026-11-28 15:54:40 [approval-gate-it] 请改用具备 Docker 的 runner，或把该 stage 迁到自建 runner。
+2026-11-28 15:54:40 fail to run command, exit code: 1
+```
+
+job message（`.../pipelines/builds/7844066` 内）：
+`"step-main-d90d6ad9847f41a1a7eadc2c00bd66c3" exited with code 1: Error`
+
+**这条日志一次性闭合两件事**：
+
+1. 🔴→✅ **runbook 6.3 第 19 条那个「runner 有无 docker daemon」的未证实前提，现在有答案了：
+   托管 runner 的 `maven-build` 插件容器（`ubuntu:plugin-24`，2C4G）里连 `docker` 命令都没有**，
+   不是「有命令但访问不到 daemon」，是 `command -v docker` 直接失败。
+   探测代码路径被真实执行，脚本按设计 `exit 1`，**没有静默跳过、没有 warn 后放行**。
+2. ✅ 门禁清单同源逻辑在 runner 上也正确：9 个 IT、5 个模块，与 `gate-it-manifest.sh` 一致，
+   且是在 maven 之前就拿到的（说明取清单这一步不依赖任何 runner 特有能力）。
+
+**没有做的事（红线，逐条声明）**：
+
+- **没有**去掉 `ci-approval-gate-it.sh` 的 Docker 探测；
+- **没有**把它改成 warn 后跳过；
+- **没有**把门禁 IT 挪到外部真库（5433/6379 + `-Dit.pg=true`）来绕过托管 runner；
+- **没有**改 `gate-it-manifest.sh` 的豁免清单来凑绿灯；
+- 门禁 stage 的红**如实保留**。托管 runner 无 docker 是基础设施事实，
+  把它「修绿」的唯一正确方式是换有 docker 的执行环境，不是放宽门禁。
+
+### 54.5 取证不完整之处（如实登记，不冒充）
+
+- #275 的 `maven-build` step 只取到「代码克隆」子日志（`stepUuid=792002533a484d23b53f72a9475292f8`，88 行），
+  带 `Tests run:` 的「任务执行」子日志**没有取到**（页面 tab 未展开、`main-` 前缀变体返回空数组、
+  直查 job 接口 403）。因此「4 例在 Linux 上真绿」的**直接文字证据缺失**，
+  本轮的依据是 stage 状态 `SUCCESS`（`code:0`）+ 本地窄验证 `Tests run: 34, Failures: 0`。
+  stage SUCCESS 意味着该 step 退出码为 0，但**这不等同于我亲眼看到了那行 `Tests run`**，二者不混用。
+- 未登录态的 401 / 403 / 404 响应全部弃用，未参与任何结论。
+
+### 54.6 遗留与下一步（需要用户裁决，本轮不自行选定）
+
+- 🔴 **门禁 stage 在托管 runner 上不可能变绿**，除非该 stage 具备 docker。三个方向：
+  1. **自建 runner**（Gitee Go 支持自托管 runner，装 docker daemon 后该 stage 指过去）——
+     这是唯一既保住 Docker 探测、又让 9 个 IT 真跑的路；
+  2. 门禁 IT 改走**外部真库**口径（`scripts/run-it.sh` + 在跑的 5433/6379 + `-Dit.pg=true` +
+     显式 `-DexcludedGroups=`）—— ⚠️ 这与 CI 门禁口径（Testcontainers + 零密钥 + `-Pintegration-test`）
+     是**两条不可混用的口径**，切换等于换验证对象，需明确裁决；
+  3. 暂时接受门禁 stage 常驻红（它现在忠实地表达「本机无法验证」），仅靠 `verify.sh` +
+     人工跑 runbook 兜底。
+- `.workflow/` YAML 里 `build@docker` 的明文镜像仓库口令属**独立事项**，§53.4 已登记，
+  用户已决定本轮不清理、不轮换，本轮未触碰。
+- §53.5 的三个候选里，本轮执行了候选 1（接入平台实际加载的流水线），候选 2（新建流水线指向
+  `.gitee/workflows/ci.yml`）随该文件删除而**作废**，候选 3（迁自建 runner）升级为 §54.6 的主选项。
+- §53 的「P-3 已落地」订正**在本轮之后才算真正闭合**：门禁现在不只是写在 YAML 里，
+  而是被平台调度、真实执行、并按设计阻断下游。
+- §53.4 的明文口令问题、§52 的联合门禁真跑结论、§51.4 真机复核、§51.5 流程约束、
+  §50.4 警告、§49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
   §44 警告 1/2、§43 警告 2、§42 警告 2、§40 13a 均不变。
