@@ -198,9 +198,20 @@ Checking /proc/self/fd/0
   SUCCESS: 12 rules found
 ```
 
-12 条 = 可用性 2 + 性能 2 + 容量 2 + **审批域 6**（`prometheus-rules.yml`，v28 时为 11 条/审批域 5，
-本轮为 L-7 退化分支新增 `CompanyRagApprovalToolCallIdMissing` 后复跑），
-即审批域 6 条告警的 PromQL 语法、`for` 时长格式、annotation 模板函数全部通过校验。
+13 条 = 可用性 2 + 性能 2 + 容量 2 + **审批域 7**（`prometheus-rules.yml`，v28 时为 11 条/审批域 5，
+本轮为 L-7 退化分支新增 `CompanyRagApprovalToolCallIdMissing` 后复跑；
+§46 为「积压测不到」新增 `CompanyRagApprovalBacklogUnknown` 后复跑），
+即审批域 7 条告警的 PromQL 语法、`for` 时长格式、annotation 模板函数全部通过校验。
+
+```bash
+# §46 复跑（容器化，无需起 Prometheus；管道方式，仓库文件零改动）
+cat prometheus-rules.yml | docker run -i --entrypoint promtool prom/prometheus:v2.53.1 check rules /dev/stdin
+```
+
+```
+Checking /proc/self/fd/0
+  SUCCESS: 13 rules found
+```
 
 **判别力已验证**（对规则文件做临时变异、经管道送容器，仓库文件零改动）：
 
@@ -232,6 +243,14 @@ Checking /proc/self/fd/0
 > 的 `_seconds_sum/_count`、`_sum/_count` 后缀；新 counter 为
 > `agent.approval.toolcall.id.missing` → `agent_approval_toolcall_id_missing_total`）逐一对上，
 > 无缺失。新 counter 在 `ToolApprovalMetrics` 构造期预注册且该 bean 无开关条件，端点必然暴露。
+>
+> **§46 复算：9 个**（新增 `agent_approval_converge_failures_total`，注册名
+> `agent.approval.converge.failures` → counter 自动加 `_total`）。该序列的存在性**不再只靠静态对账**：
+> `ToolApprovalMetricsPrometheusTest` 用真 `PrometheusMeterRegistry` 断言端点文本里
+> 零流量即存在 0 值序列、且 `recordConvergeFailure()` 能把它推到 1 —— 这是 promtool 查不出、
+> 而 `check-alert-metrics.sh` 要等应用起来才拦得住的那一类缺陷，现已在单测层前置。
+> 放开前仍须补跑上面的 `check-alert-metrics.sh`（脚本剥离规则**不含** `_total`，
+> 故该名字会被原样对账，不会被误剥成不存在的家族）。
 
 ---
 
@@ -295,7 +314,8 @@ Checking /proc/self/fd/0
 | --- | --- | --- | --- |
 | `agent_approval_requests_created_total{mode}` | 待审批单创建数（按通道） | 随流量平稳增长 | `mode="graph"` 恒 0 → 高危工具集合为空，检查 `high-risk-tools` 配置与工具 `requiresApproval()`；陡增 → 模型在反复重试同一工具，先查执行失败原因（§19 技能脚本路径类问题就表现为审批单增殖） |
 | `agent_approval_decisions_total{decision}` | 生效决策数 | `approved`/`rejected` 为主 | `decision="timeout"` 占比 > 0.5（告警 `CompanyRagApprovalTimeoutRateHigh`）→ 审批基本没人看，链路形同虚设，先解决值班而非调参 |
-| `agent_approval_pending` | 当前 PENDING 总数，收敛器每 30s 刷新 | < 10 | > 10 持续 5m（`CompanyRagApprovalBacklogHigh`）→ 审批积压，120s 后会被自动拒绝 |
+| `agent_approval_pending` | 当前 PENDING 总数，收敛器每 30s 刷新。**存在统计缺口时保留上一次可信值**（§46），故该值必须与下条 `converge_failures` 同屏看 | < 10 | > 10 持续 5m（`CompanyRagApprovalBacklogHigh`）→ 审批积压，120s 后会被自动拒绝。**此刻若下条计数器在涨，则该数字（含 0）不可用于判断有无积压** |
+| `agent_approval_converge_failures_total` | 审批收敛轮次失败次数（schema 枚举失败 / 单租户积压统计失败 / schema 在 `sys_tenant` 无对应记录）。§46 新增，是「积压测不到」的唯一有声信号 | **恒 0** | `min(rate(...[10m])) * 60 >= 1` 持续 2m（`CompanyRagApprovalBacklogUnknown`）→ **所有实例**都在持续收敛失败，`agent_approval_pending` 已停在陈旧值；按 DB → `sys_tenant` → Redis 顺序排查，日志关键字 `[APPROVAL]`。**用 `min()` 是刻意的**：只要还有一个实例收敛成功，`max(agent_approval_pending)` 就是它的真值、积压告警仍有效，此时不该另开告警 |
 | `agent_approval_wait_duration_seconds_{sum,count}{mode}` | PENDING 落单 → 决策落地均时（**只有带 `mode` 标签的序列**，全局曲线须 `sum()` 聚合） | 均值 < 60s | 均值 > 60（`CompanyRagApprovalWaitTooLong`）→ 等待已被超时截断，等价于「审批没人及时看」 |
 | `agent_approval_resume_attempts_{sum,count}` | 续跑尝试次数分布（已按 `resume_epoch` 划断） | 均值 ≈ 1 | 均值 > 2（`CompanyRagApprovalResumeAttemptsHigh`）→ 同一轮真在反复失败，查 checkpoint 与工具执行日志 |
 | `agent_approval_resume_outcome_total{outcome}` | 续跑结果 | `success` 为主 | `failed` 10m 内 ≥ 3（critical）→ 用户侧表现为「批了但没执行」，**立即回滚** |
@@ -325,9 +345,13 @@ Checking /proc/self/fd/0
 
 - ~~`promtool check rules prometheus-rules.yml` 未执行~~ → **已执行并通过**（v28，见 1.4：
   当时 `SUCCESS: 11 rules found`，含审批域 5 条；判别力已用 5 组变异验证。
-  L-7 新增 counter 告警后本轮复跑为 `SUCCESS: 12 rules found`，含审批域 6 条）。
+  L-7 新增 counter 告警后本轮复跑为 `SUCCESS: 12 rules found`，含审批域 6 条；
+  §46 新增 `CompanyRagApprovalBacklogUnknown` 后再复跑为 `SUCCESS: 13 rules found`，含审批域 7 条，
+  见 1.4 的命令与输出）。
   **但其盲区未闭合**：1.4 红框里的 `scripts/check-alert-metrics.sh` 仍需对着运行中的
-  应用补跑一次（本轮应用未启动，脚本返回 exit=2）。指标名写错 promtool 查不出来。
+  应用补跑一次（本轮应用未启动，脚本返回 exit=2）。指标名写错 promtool 查不出来
+  （§46 新引用的 `agent_approval_converge_failures_total` 同样落在该盲区内，
+  仅靠 promtool 通过不代表端点真暴露了它）。
 - 多实例下 `agent_approval_pending` 聚合口径未确认（见 4.1）。
 - 若环境里存在**放开前遗留的 PENDING 审批单**，必须人工清理或决策掉，理由见 5.2 节。
 
@@ -666,6 +690,21 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     🔴 **同轮事故登记**：验证收尾时**误执行** `scripts/ci-approval-gate-it.sh`（会真起 maven +
     Testcontainers，属本轮禁止项），已定位进程树并强制终止。副作用是该脚本按 §42 设计跑前
     删除了 9 个门禁类的陈旧 surefire 报告（构建产物，可再生；源码与 git 状态无损）。
+
+26. ✅ **§46（2026-11-28）：DB 抖动时积压 Gauge 退回 0 的语义已裁决并修复 —— 闭合 §37 警告 2**。
+    原缺陷有**两条**路径（§37 只登记了第一条）：① `information_schema` 枚举失败时直接 `return`，
+    Gauge 停在构造期初值 `0.0`；② **更危险且此前未登记** —— 枚举成功但单租户统计失败时，
+    末尾**无条件** `setPendingBacklog(局部总数)`，全部租户失败即**精确写 0**，把上一次真值主动覆盖掉。
+    由于 `CompanyRagApprovalBacklogHigh` 是 `max(agent_approval_pending) > 10` + `for: 5m`，
+    写 0 不只是不告警，还会**打断已累计的 `for: 5m`**，真实积压（120s 后被批量自动 DENIED）期间完全静默。
+    **修法**：只有全部 schema 统计成功才发布积压值，否则保留上一次可信值并记一次
+    `agent_approval_converge_failures_total`；「收敛动作失败」与「统计失败」分开兜底（Redis 抖动
+    不再连带把积压清零，未收敛的超时单仍是 PENDING，统计值只偏高不偏低）；新增告警
+    `CompanyRagApprovalBacklogUnknown`（`min(rate(...[10m])) * 60 >= 1`，`for: 2m`）。
+    **运维补偿检查**：该计数器与 `agent_approval_pending` 必须同屏；一旦计数器在涨，
+    积压面板上的数字（含 0）一律不可信，直接查 DB / `sys_tenant` / Redis。
+    **未采纳 NaN**（候选语义 (b)）：Java 侧 `PrometheusMeterRegistry` 对 NaN Gauge 的序列化未实测。
+    详见计划文档 §46。
     这**再次**印证第 6.3 节 §43 建议 1：断言脚本不校验报告新鲜度，任何误触发都会销毁现场证据。
 
 22. 🟡 **`commands` 用单行 `bash scripts/...` 而非多行块标量**。本仓库唯一验证过的写法是

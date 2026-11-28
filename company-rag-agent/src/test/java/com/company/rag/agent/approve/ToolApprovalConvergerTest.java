@@ -190,13 +190,17 @@ class ToolApprovalConvergerTest {
     }
 
     @Test
-    void converge_schemaEnumerationFails_skipsRoundWithoutTouchingMapper() {
+    void converge_schemaEnumerationFails_keepsGaugeAndCountsConvergeFailure() {
         when(jdbcTemplate.queryForList(anyString(), eq(String.class)))
                 .thenThrow(new RuntimeException("DB 不可用"));
 
         converger.converge();
 
         verify(mapper, never()).selectList(any());
+        // §46：这条路径过去对 Gauge 零断言。此刻 Gauge 停在构造期初值 0.0，与「真无积压」同形，
+        // 唯一能把它和真 0 区分开的就是收敛失败计数；漏记一次，BacklogUnknown 就永远不会响。
+        assertEquals(0.0, backlogGauge(), "枚举失败不得改写 Gauge（不得写 0 覆盖真值）");
+        assertEquals(1.0, convergeFailures(), "枚举失败必须记一次收敛失败");
     }
 
     @Test
@@ -208,6 +212,8 @@ class ToolApprovalConvergerTest {
 
         verify(mapper, never()).selectList(any());
         verify(redissonClient, never()).getLock(anyString());
+        // 该 schema 的 PENDING 完全不在求和里，本轮总数必然偏低 → 按不可信处理
+        assertEquals(1.0, convergeFailures());
     }
 
     // ---------- 超时不跑续跑流（§6.6-1 / §7-4） ----------
@@ -278,7 +284,7 @@ class ToolApprovalConvergerTest {
     }
 
     @Test
-    void converge_whenTenantFails_backlogStillRefreshedForRemainingTenants() {
+    void converge_whenTenantLookupFails_doesNotPublishPartialBacklog() {
         when(jdbcTemplate.queryForList(anyString(), eq(String.class)))
                 .thenReturn(List.of("tenant_bad", "tenant_good"));
         when(tenantMapper.selectOne(any()))
@@ -289,7 +295,49 @@ class ToolApprovalConvergerTest {
 
         converger.converge();
 
-        assertEquals(5.0, meterRegistry.get(ToolApprovalMetrics.PENDING_BACKLOG).gauge().value());
+        // §46 语义变更（原断言为 5.0，刻意改掉）：tenant_bad 的 PENDING 完全不在求和里，
+        // 5 是**必然偏低**的局部总数。旧实现照发它，DB 抖动时等价于把真积压压成 0 并打断
+        // BacklogHigh 已累计的 for: 5m。现在保留上一次可信值（此处为构造期初值 0.0）并记失败。
+        assertEquals(0.0, backlogGauge(), "存在统计缺口时不得发布局部总数");
+        assertEquals(1.0, convergeFailures(), "反查失败必须记一次收敛失败");
+    }
+
+    @Test
+    void converge_whenBacklogCountFails_keepsLastKnownGoodValue() {
+        when(jdbcTemplate.queryForList(anyString(), eq(String.class))).thenReturn(List.of("tenant_acme"));
+        when(tenantMapper.selectOne(any())).thenReturn(tenant(1001L, "tenant_acme"));
+        when(mapper.selectList(any())).thenReturn(List.of());
+        when(mapper.selectCount(any())).thenReturn(7L)
+                .thenThrow(new RuntimeException("模拟 DB 抖动：selectCount 失败"));
+
+        converger.converge();
+        assertEquals(7.0, backlogGauge(), "首轮全成功应发布真值 7");
+        assertEquals(0.0, convergeFailures(), "健康的轮次不该产生失败计数");
+
+        converger.converge();
+
+        // 这是 §37 警告 2 的核心漏报面：旧实现第二轮会无条件写 0，把刚发布的真值 7 主动覆盖掉。
+        assertEquals(7.0, backlogGauge(), "统计失败时须保留上一次可信值，不得写 0");
+        assertEquals(1.0, convergeFailures(), "统计失败必须记一次收敛失败");
+    }
+
+    @Test
+    void converge_whenConvergeActionFails_backlogStillPublishedWithoutFailureCount()
+            throws InterruptedException {
+        when(jdbcTemplate.queryForList(anyString(), eq(String.class))).thenReturn(List.of("tenant_acme"));
+        when(tenantMapper.selectOne(any())).thenReturn(tenant(1001L, "tenant_acme"));
+        // Redis 抖动：拿锁抛异常，收敛动作做不了
+        when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class)))
+                .thenThrow(new RuntimeException("模拟 Redis 抖动"));
+        when(mapper.selectCount(any())).thenReturn(6L);
+
+        converger.converge();
+
+        // §46 登记的宽触发面：旧实现里收敛与统计共用一个 try，一次 Redis 抖动就会连带把积压打成 0
+        // —— 而 DB 完全健康、积压真实存在。未收敛的超时单仍是 PENDING，统计值只偏高不偏低，
+        // 因此收敛失败不该影响统计，更不该让积压指标变成不可信。
+        assertEquals(6.0, backlogGauge(), "收敛动作失败不得影响积压统计");
+        assertEquals(0.0, convergeFailures(), "收敛动作失败不代表积压测不到，不得计入失败");
     }
 
     // ---------- 开关 ----------
@@ -348,6 +396,17 @@ class ToolApprovalConvergerTest {
     /** 读积压 Gauge 当前值。 */
     private double backlogGauge() {
         return meterRegistry.get(ToolApprovalMetrics.PENDING_BACKLOG).gauge().value();
+    }
+
+    /**
+     * 读收敛失败累计次数。
+     *
+     * <p>必须走 {@code find} 再求和而不是 {@code get}：计数器由构造器注册，但若某天注册被误删，
+     * {@code get} 会抛「Unable to find a meter」把断言变成错误，掩盖真实缺陷。
+     */
+    private double convergeFailures() {
+        return meterRegistry.find(ToolApprovalMetrics.CONVERGE_FAILURES).counters().stream()
+                .mapToDouble(io.micrometer.core.instrument.Counter::count).sum();
     }
 
     /**

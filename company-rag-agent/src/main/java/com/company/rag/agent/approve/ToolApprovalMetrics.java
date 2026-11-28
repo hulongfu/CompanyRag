@@ -60,6 +60,20 @@ public class ToolApprovalMetrics {
      */
     static final String TOOLCALL_ID_MISSING = "agent.approval.toolcall.id.missing";
 
+    /**
+     * 审批收敛轮次失败次数，Prometheus 名 {@code agent_approval_converge_failures_total}。
+     *
+     * <p>存在的唯一理由是把「积压指标测不到」从静默变成有声：{@code agent.approval.pending} 在
+     * 收敛失败时**刻意保留上一次值**（见 {@code ToolApprovalConverger#converge}），于是它的 0 有两种含义
+     * （真无积压 / 从未成功收敛过），单看该序列无法区分，{@code max(...) > 10} 会把「测不到」读成「无积压」。
+     * 本计数器非 0 增长即表示当前积压值不可信，由 {@code CompanyRagApprovalBacklogUnknown} 单独成条告警。
+     *
+     * <p>用 Counter 而非「成功/失败」Gauge：Gauge 需要为「审批总开关关闭、收敛器根本不跑」再表达一个
+     * 第三态（NaN 或未注册），前者 Java 侧序列化语义未实测、后者会让规则引用的序列时有时无；
+     * Counter 在关闭与健康的两种部署上都恒为 0，天然不误报。
+     */
+    static final String CONVERGE_FAILURES = "agent.approval.converge.failures";
+
     static final String DECISION_APPROVED = "approved";
     static final String DECISION_REJECTED = "rejected";
     static final String DECISION_TIMEOUT = "timeout";
@@ -89,6 +103,9 @@ public class ToolApprovalMetrics {
 
     /** GRAPH 放行缺 toolCallId → 退化为按工具名匹配的次数（放行精度降级信号） */
     private final Counter toolCallIdMissing;
+
+    /** 收敛轮次失败次数（积压值不可信的有声信号） */
+    private final Counter convergeFailures;
 
     private final DistributionSummary resumeAttempts;
 
@@ -131,6 +148,12 @@ public class ToolApprovalMetrics {
         // 无标签 Counter：退化只有一个口径（缺 toolCallId），加标签只会稀释曲线
         this.toolCallIdMissing = Counter.builder(TOOLCALL_ID_MISSING)
                 .description("GRAPH 放行缺少 toolCallId、退化为按工具名匹配的次数（放行精度降级）")
+                .register(meterRegistry);
+
+        // 同样无标签、构造期预注册：告警要在「第一次收敛就失败」的实例上立刻可算，
+        // 不能等序列出现后才开始累计（increase 对不存在的序列拿不到 0 基线）。
+        this.convergeFailures = Counter.builder(CONVERGE_FAILURES)
+                .description("审批超时收敛轮次失败次数（期间 agent_approval_pending 为上一次可信值，不可用于判断无积压）")
                 .register(meterRegistry);
 
         // Gauge 绑定对象是弱引用且同 MeterId 重复注册会被忽略，故绑定本单例常驻字段、只在构造期注册一次
@@ -218,6 +241,17 @@ public class ToolApprovalMetrics {
     /** 每轮收敛后刷新积压值（各租户 PENDING 数累加）。 */
     public void setPendingBacklog(double count) {
         this.pendingBacklog = count;
+    }
+
+    /**
+     * 记一次收敛轮次失败：本轮没有产出可信的积压值，{@link #setPendingBacklog} 未被调用，
+     * 端点上看到的仍是上一次可信值（或构造期初值 0.0）。
+     *
+     * <p>调用方是 {@code ToolApprovalConverger} 的三处兜底分支（schema 枚举失败、
+     * 单租户统计失败、租户在 sys_tenant 无对应记录）。指标不得反向影响收敛主流程，故本方法不抛异常。
+     */
+    public void recordConvergeFailure() {
+        convergeFailures.increment();
     }
 
     public double getPendingBacklog() {

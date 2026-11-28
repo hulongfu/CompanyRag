@@ -109,4 +109,38 @@ class ToolApprovalMetricsPrometheusTest {
         }
         return total;
     }
+
+    // ---------- 积压可信性信号（§46） ----------
+
+    @Test
+    void convergeFailures_exposesZeroValuedSeriesOnPrometheusEndpointBeforeAnyFailure() {
+        // prometheus-rules.yml 的 CompanyRagApprovalBacklogUnknown 直接引用该名字，且靠 rate() 求值。
+        // promtool check rules 查不出「指标名写错 / 序列压根没暴露」，只有端点文本能证明它对得上。
+        // 必须是**零流量就存在**的 0 值序列：Counter 若等第一次失败才注册，rate() 在故障初期拿不到
+        // 0 基线，恰恰在最需要告警的时刻算不出结果。
+        assertTrue(exposedConvergeFailures().stream()
+                        .anyMatch(l -> l.contains(APPLICATION_TAG) && l.endsWith(" 0.0")),
+                "收敛失败计数序列未在零流量时暴露为 0，端点实际内容=" + exposedConvergeFailures());
+    }
+
+    @Test
+    void recordConvergeFailure_incrementsTheSameExposedSeries() {
+        metrics.recordConvergeFailure();
+
+        // 断言的是端点文本而不是内存对象：规则读的是文本，只有文本转 1 才说明规则真能看到增长
+        assertTrue(exposedConvergeFailures().stream()
+                        .anyMatch(l -> l.contains(APPLICATION_TAG) && l.endsWith(" 1.0")),
+                "recordConvergeFailure 未反映到端点文本，实际内容=" + exposedConvergeFailures());
+    }
+
+    /**
+     * 抓端点文本，返回 {@code agent_approval_converge_failures_total} 家族的样本行。
+     *
+     * <p>客户端输出的数值形态是 {@code 0.0} / {@code 1.0}（带小数点），断言时必须按该形态匹配。
+     */
+    private List<String> exposedConvergeFailures() {
+        return registry.scrape().lines()
+                .filter(line -> line.startsWith("agent_approval_converge_failures_total"))
+                .collect(Collectors.toList());
+    }
 }

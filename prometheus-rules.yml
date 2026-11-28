@@ -14,7 +14,8 @@
 #   - agent_approval_resume_attempts_{count,sum,max}
 #   - agent_approval_wait_duration_seconds_{count,sum}（**只有带 mode 标签的序列**，
 #     全局曲线靠 sum() 聚合；无标签同名 meter 会因 Prometheus 标签集一致性约束被整体丢弃）
-#   - agent_approval_pending（Gauge，由超时收敛器每 30s 刷新）
+#   - agent_approval_pending（Gauge，由超时收敛器每 30s 刷新；收敛失败时保留上一次值，见下条）
+#   - agent_approval_converge_failures_total（收敛轮次失败次数；> 0 表示上面的 pending 当前不可信）
 #   - agent_approval_toolcall_id_missing_total（GRAPH 放行缺 toolCallId、退化为按工具名匹配的次数）
 groups:
   - name: company-rag-availability
@@ -106,6 +107,26 @@ groups:
         annotations:
           summary: "工具审批待决策积压过高"
           description: "当前有 {{ $value }} 张待决策审批单，超过 120s 未决策将被自动拒绝，请检查审批中心是否有人处理。"
+
+      # 审批积压「测不到」告警（计划 §46，闭合 §37 警告 2）
+      # 为什么必须单独成条：pending 在收敛失败时**刻意保留上一次可信值**（不再写 0），
+      # 于是它自身的 0 有两种含义（真无积压 / 从未成功收敛），`max(pending) > 10` 会把「测不到」
+      # 读成「无积压」，且会把 BacklogHigh 已累计中的 for: 5m 打回 —— 真实积压场景下这是纯漏报。
+      # 用 min() 而非 max()：每个实例都上报**全局** PENDING 总数（§34 实测），只要还有一个实例
+      # 收敛成功，max(pending) 就是可信真值 → 部分实例故障不该另开告警。min() 读作「所有实例的
+      # 失败率都 ≥ 1 次/分钟」，与「pending 已不可信」同真同假（promtool 实测混合场景见 §46 验证）。
+      # 用 rate 阈值而非「increase > 0」：一次自愈的抖动（1 轮 / 30s）不该 page；
+      # 阈值「每分钟至少失败 1 次」在 30s 节奏下等价于「该实例半数以上轮次失败」，即持续故障。
+      # 审批总开关关闭时收敛器根本不跑，本序列恒 0 → 该告警在关闭审批的部署上不会误报。
+      - alert: CompanyRagApprovalBacklogUnknown
+        expr: min(rate(agent_approval_converge_failures_total[10m])) * 60 >= 1
+        for: 2m
+        labels:
+          severity: warning
+          app: company-rag
+        annotations:
+          summary: "工具审批积压指标当前不可信（收敛持续失败）"
+          description: "近 10 分钟审批收敛持续失败，agent_approval_pending 停在最后一次可信值，此刻的数值（含 0）不能用来判断有无积压。请按 DB / sys_tenant / Redis 顺序排查收敛器日志（关键字 [APPROVAL]）。"
 
       # 审批超时率：超时决策占全部生效决策的比例
       # 分母用 or vector(0) 兜底，避免完全没有决策时整条表达式无序列、告警静默失效

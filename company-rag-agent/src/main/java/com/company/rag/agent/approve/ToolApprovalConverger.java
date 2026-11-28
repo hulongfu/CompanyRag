@@ -118,41 +118,91 @@ public class ToolApprovalConverger {
     }
 
     /**
-     * 遍历所有租户 schema，把超时的 PENDING 单置为 DENIED。
+     * 遍历所有租户 schema，把超时的 PENDING 单置为 DENIED，并刷新积压 Gauge。
      * 每个 schema：先经 public.sys_tenant 反查 tenantId（在未 set 上下文时查询，命中 public），
      * 再 setSchema + setTenantId 双上下文使 Mapper 命中正确租户 schema，finally clear。
      * <p>单个租户异常只跳过该租户，不影响其余租户（否则一个坏 schema 会让全部租户的审批永不收敛）。
+     *
+     * <p><b>积压值的可信性语义（§46，闭合 §37 警告 2）</b>：积压是「各租户求和」，只要有一个租户
+     * 没统计上，本轮算出的就是**必然偏低**的局部总数。旧实现在这种情况下仍照发该局部总数，
+     * DB / sys_tenant 抖动时会把真积压压成 0（甚至精确写 0），
+     * {@code max(agent_approval_pending) > 10} 于是把「测不到」读成「无积压」，
+     * 还会打断 {@code CompanyRagApprovalBacklogHigh} 已累计中的 {@code for: 5m}。现在：
+     * <ul>
+     *   <li>只有**全部** schema 都统计成功才发布积压值；否则保留上一次可信值，
+     *       并记一次 {@code agent_approval_converge_failures_total}，由
+     *       {@code CompanyRagApprovalBacklogUnknown} 把「测不到」变成有声告警；</li>
+     *   <li>「收敛动作失败」与「统计失败」分开兜底：收敛（拿锁 / 条件更新）失败**不**影响统计，
+     *       未收敛的超时单仍是 PENDING，统计值只偏高不偏低，属安全方向；</li>
+     *   <li>反查不到租户（无记录或反查异常）同样按不可信处理：该 schema 的 PENDING 完全不在求和里。</li>
+     * </ul>
+     * 保留上次值的代价是 DB 长时间不可用时面板会显示陈旧数字，因此该计数器必须与积压看板同屏看。
      */
     void converge() {
         List<String> schemaNames;
-        long pendingBacklog = 0L;
         try {
             schemaNames = jdbcTemplate.queryForList(
                     "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'tenant_%'",
                     String.class);
         } catch (Exception e) {
             log.warn("[APPROVAL] 枚举租户 schema 失败（跳过本次收敛）：{}", e.getMessage());
+            metrics.recordConvergeFailure();
             return;
         }
 
+        long pendingBacklog = 0L;
+        boolean backlogComplete = true;
         for (String schema : schemaNames) {
+            Long tenantId = lookupTenantId(schema);
+            if (tenantId == null) {
+                backlogComplete = false;
+                metrics.recordConvergeFailure();
+                continue;
+            }
             try {
-                // 反查必须在未 set 上下文（public）时进行：sys_tenant 被 ignoreTable 豁免，不加 tenant 条件
-                Tenant tenant = tenantMapper.selectOne(
-                        new LambdaQueryWrapper<Tenant>().eq(Tenant::getSchemaName, schema));
-                if (tenant == null || tenant.getId() == null) {
-                    log.warn("[APPROVAL] schema {} 在 sys_tenant 无对应租户，跳过", schema);
-                    continue;
-                }
-                convergeWithLock(schema, tenant.getId());
-                // 积压统计独立于收敛锁：只读计数，无需互斥，也不该因为别的实例持锁就漏统计该租户
-                pendingBacklog += countPending(schema, tenant.getId());
+                convergeWithLock(schema, tenantId);
             } catch (Exception e) {
                 log.warn("[APPROVAL] schema {} 收敛异常（跳过，不影响下次）：{}", schema, e.getMessage());
                 TenantContext.clear(); // 确保上下文清理
             }
+            // 积压统计独立于收敛动作：只读计数，无需互斥，也不该因为别的实例持锁 / 收敛报错就漏统计该租户
+            try {
+                pendingBacklog += countPending(schema, tenantId);
+            } catch (Exception e) {
+                log.warn("[APPROVAL] schema {} 积压统计失败（本轮积压不可信）：{}", schema, e.getMessage());
+                backlogComplete = false;
+                metrics.recordConvergeFailure();
+            }
         }
-        metrics.setPendingBacklog(pendingBacklog);
+        if (backlogComplete) {
+            metrics.setPendingBacklog(pendingBacklog);
+        } else {
+            log.warn("[APPROVAL] 本轮存在统计失败的租户，保留上一次积压值、不发布局部总数（本轮仅统计到 {}）",
+                    pendingBacklog);
+        }
+    }
+
+    /**
+     * 由 schema 名反查 tenantId。
+     *
+     * @return 反查到的租户 ID；{@code null} 表示该 schema 的租户无法确定（无对应记录或反查异常），
+     *         调用方须按「该 schema 的积压不可知」处理，不能当成 0
+     */
+    private Long lookupTenantId(String schema) {
+        try {
+            // 反查必须在未 set 上下文（public）时进行：sys_tenant 被 ignoreTable 豁免，不加 tenant 条件
+            Tenant tenant = tenantMapper.selectOne(
+                    new LambdaQueryWrapper<Tenant>().eq(Tenant::getSchemaName, schema));
+            if (tenant == null || tenant.getId() == null) {
+                log.warn("[APPROVAL] schema {} 在 sys_tenant 无对应租户，跳过", schema);
+                return null;
+            }
+            return tenant.getId();
+        } catch (Exception e) {
+            log.warn("[APPROVAL] schema {} 反查租户失败（跳过，不影响下次）：{}", schema, e.getMessage());
+            TenantContext.clear();
+            return null;
+        }
     }
 
     /**

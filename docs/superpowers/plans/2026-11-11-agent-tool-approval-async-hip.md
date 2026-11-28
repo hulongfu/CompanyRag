@@ -5750,3 +5750,205 @@ MAVEN_REPO_LOCAL="D:/programFile/ai-repository" WALKTHROUGH_PACKAGE_ONLY=1 \
   STALE / PROBE_FAILED 均拒绝启动，且已无跳过校验的开关）。
 - §37 警告 2 不变。
 - 遗留待清理项：`D:/tmp/wt-doc.md`、`push-github-retry.sh`、新增 `D:/tmp/probe45/`。
+
+---
+
+## §46 审批积压 Gauge 的「测不到」不再伪装成「没有积压」（闭合 §37 警告 2）
+
+### 46.0 触发点与本轮范围
+
+§37 警告 2 登记：`ToolApprovalConverger` 在 `information_schema.schemata` 枚举失败时
+`log.warn` 后直接 `return`，`agent_approval_pending` 停在构造期初值 `0.0`。DB 抖动期间
+「有积压」与「测不到」在指标上完全同形，而 `CompanyRagApprovalBacklogHigh` 是
+`max(agent_approval_pending) > 10`，0 不触发。本轮裁决该语义并实施修复。
+
+**排查中发现第二条退 0 路径，比 §37 登记的更危险，此前完全未登记**（见 46.1 路径 B），
+这是本轮真正的严重项。
+
+### 46.1 两条退 0 路径（必须分开，修法不同）
+
+`ToolApprovalConverger.converge()` 每 30s 一轮：枚举全部 `tenant_%` schema → 逐 schema
+反查 `sys_tenant` 拿 tenantId → `convergeWithLock` 收敛超时单 → `countPending` 累加 →
+末尾 `setPendingBacklog(总数)`。
+
+- **路径 A（§37 警告 2 原文所指）**：schema 枚举抛异常 → `log.warn` + `return`。
+  Gauge 保持**上一次值**；若进程启动以来从未成功过，则保持构造期初值 `0.0`。
+  这是「陈旧值」问题，不是「主动写错」。
+- **路径 B（本轮新发现，严重）**：schema 枚举成功，但某个租户在 `countPending`
+  （或反查 tenantId）时抛异常。旧实现该 schema 只是 `continue` 跳过累加，**末尾仍然
+  无条件** `metrics.setPendingBacklog(pendingBacklog)`，于是发布的是**必然偏低的局部总数**。
+  极端情况：全部租户统计失败 → **精确写 0**，把上一次真值主动覆盖掉。
+
+路径 B 比路径 A 危险的原因：`CompanyRagApprovalBacklogHigh` 带 `for: 5m`。陈旧值只是
+「不新增告警」，而**主动写 0 会打断已经在累计的 `for: 5m`**，把一轮即将触发的告警撤回。
+真实积压（120s 后被收敛器批量自动 `DENIED`，用户侧表现为「审批被系统吞掉」）期间，
+告警从「可能不报」变成「确定不报且刚被撤销」。
+
+**附带发现（Redis 抖动放大面）**：旧实现 `countPending` 与 `convergeWithLock` 共用同一个
+`try`。Redisson 加锁异常会连带跳过该租户的统计 —— 即「DB 完全健康、只是 Redis 抖一下」
+也能触发路径 B 写 0。收敛动作失败与积压统计是两件事，不该互相污染。
+
+### 46.2 语义裁决（三种候选 + 实验数据）
+
+| 候选 | 语义 | 裁决 |
+| --- | --- | --- |
+| (a) 陈旧值 + 失败计数器 | 统计有缺口时不发布，保留上一次可信值；另记一次失败，用独立告警把「不可信」喊出来 | **采纳** |
+| (b) 发布 NaN | 失败即 `setPendingBacklog(Double.NaN)`，让 `max()` 结果为 NaN | **不采纳**（见下） |
+| (c) 维持现状 | 继续写 0 / 局部值 | **不采纳**（等于把「测不到」编码成「健康」） |
+
+**候选 (b) 用真 Prometheus v2.53.1 实测后否决**（容器 `prom/prometheus:v2.53.1`；
+remote_write 无法在容器内直连宿主机，改为容器内起 Prometheus + 本地喂样本）：
+
+| 样本 | `max(agent_approval_pending)` | `max(...) > 10` |
+| --- | --- | --- |
+| N1=NaN, N2=12 | `12` | 触发，值 12 |
+| N1=NaN（单实例） | `NaN` | **nil（不告警）** |
+| N1=N2=NaN | `NaN` | **nil（不告警）** |
+| 真值 0 | `0` | nil |
+
+关键结论：`max()` **会忽略 NaN**（`NaN + 12 → 12`），所以「多实例部分失败」场景下 NaN
+既不会让 `BacklogHigh` 变红、也不会让它变响 —— 它只在**全部实例都失败**时把序列变成 NaN，
+而 NaN 让 `> 10` 返回空结果集，**依旧不告警**。即 NaN 相对 (a) 没有任何告警增益，
+只是把「静默 0」换成「静默 NaN」。叠加一层未验证风险：Java 侧 `PrometheusMeterRegistry`
+把 NaN Gauge 序列化成什么文本（`NaN` 是被客户端拒绝、原样写出，还是整条丢弃）**未实测**，
+故不作为本轮方案。
+
+**采纳 (a) 的完整语义**：
+1. schema 枚举失败 → 记一次收敛失败，**不**更新 Gauge。
+2. 单租户反查 `sys_tenant` 失败或 `countPending` 失败 → 标记本轮积压**不完整**，记一次失败，
+   **不**发布局部总数。
+3. 「收敛动作失败」（Redis 锁等）与「积压统计失败」解耦：收敛失败只跳过收敛，统计照做。
+   未收敛的超时单仍是 `PENDING`，统计值只偏高不偏低 —— **偏高的陈旧值比偏低的假健康安全**。
+4. 只有全部 schema 统计成功才 `setPendingBacklog()`。
+
+`sys_tenant` 里查不到对应行的 schema（例如手工建的孤儿 schema）按「不完整」处理：
+它确实代表一块统计盲区，不能默默当成 0。
+
+### 46.3 实施
+
+| 文件 | 改动 |
+| --- | --- |
+| `ToolApprovalMetrics.java` | 新增 `agent.approval.converge.failures` Counter（Prometheus 名 `agent_approval_converge_failures_total`），构造期注册 + `recordConvergeFailure()`。**不加任何标签**（无 tenantId / userId / 工具名），遵守铁律 R5/R9 与基数约束 |
+| `ToolApprovalConverger.java` | 枚举失败记失败并 return；抽出 `lookupTenantId(schema)`（失败返回 `null`）；`convergeWithLock` 与 `countPending` 拆成两个独立 `try`；`backlogComplete` 标志位守卫末尾发布 |
+| `prometheus-rules.yml` | 新增 `CompanyRagApprovalBacklogUnknown`：`min(rate(agent_approval_converge_failures_total[10m])) * 60 >= 1`，`for: 2m`，warning |
+| `ToolApprovalConvergerTest.java` | 新增 2 例 + 重写 1 例（见 46.4） |
+| `ToolApprovalMetricsPrometheusTest.java` | 新增 2 例：端点文本零流量即有 0 值序列、`recordConvergeFailure()` 能推到 1 |
+| runbook | 1.4 条数 12→13 + 复跑命令；1.4 红框静态对账 8→9 个引用名；4.1 两行指标语义；4.2 待办；6.2 第 26 条 |
+
+**`min()` 而非 `max()` 的选择（本轮实测过对照）**：`min()` 的语义是「**所有**实例都在失败」，
+这恰好等于「`max(agent_approval_pending)` 已不可信」的充要条件 —— 只要还有一个实例收敛成功，
+`max()` 拿到的就是它的真值，积压告警仍然有效，此时不该另开一条告警。
+反过来 `max(rate(...))` 会在**任一**实例单次抖动时告警，而那恰恰是 `BacklogHigh` 完全健康的时刻，
+属纯噪声。新实例也不干扰该判据：Counter 构造期即暴露 0 值，只有真失败才增长，且 `rate()` 在
+拿到第二个样本前不产生结果（该实例暂不参与 `min()` 求值）。因此新实例只有两种落点 ——
+收敛成功（`rate`=0，同时它就是 `max(pending)` 的真值来源）或持续失败（`rate`>0，被其他
+健康实例的 0 压住，而压住它的那个实例正提供真值）。两种落点下「不告警」都与
+「`max(pending)` 可信」同真同假，不存在「`min()`=0 但无任何真值」的第三种状态。
+容器实测两种写法在故障场景都能触发（`min(...)*60>=1` 得 `2E+00`，`max(...)*60>=1` 同），
+差异只在「部分实例失败时是否告警」，而该场景按上述推理**本就不该告警**。
+
+### 46.4 测试语义变更（一条旧断言被推翻）
+
+`ToolApprovalConvergerTest` 18 → 20 例：
+
+- **重写** `converge_whenTenantFails_backlogStillRefreshedForRemainingTenants`
+  → `converge_whenTenantLookupFails_doesNotPublishPartialBacklog`。
+  旧断言要求部分总数 `5.0` 被发布，**这正是路径 B 的缺陷行为**，新语义下必须不发布。
+- **加强** `converge_schemaEnumerationFails_skipsRoundWithoutTouchingMapper`
+  → `..._keepsGaugeAndCountsConvergeFailure`。路径 A 过去对 Gauge **零断言**，
+  而此刻 Gauge 停在构造期初值 `0.0`、与「真无积压」同形 —— 唯一能区分两者的就是失败计数，
+  漏记一次 `BacklogUnknown` 就永远不会响。
+- 新增 `converge_whenBacklogCountFails_keepsLastKnownGoodValue`：先跑一轮成功拿到 `7.0`，
+  再让 `selectCount` 抛异常，断言 Gauge 仍是 `7.0` 而不是 `0.0`。这是路径 B 的核心漏报面。
+- 新增 `converge_whenConvergeActionFails_backlogStillPublishedWithoutFailureCount`：
+  用 `lock.tryLock` 抛异常模拟 Redis 抖动，断言积压仍发布 `6.0` 且失败计数为 `0`
+  —— 锁住 46.1 末尾登记的「收敛与统计共用 try」放大面。
+- `ToolApprovalMetricsPrometheusTest` 3 → 5 例，新增
+  `convergeFailures_exposesZeroValuedSeriesOnPrometheusEndpointBeforeAnyFailure`：
+  用真 `PrometheusMeterRegistry` 抓端点文本。Counter 若等第一次失败才注册，`rate()` 在
+  故障初期拿不到 0 基线，恰好在最需要告警的时刻算不出结果。断言的是**端点文本**而非内存对象，
+  与该测试类既有两例的立场一致（§38 引入该类就是为了拦「SimpleMeterRegistry 结构上不可能发现」的注册缺陷）。
+
+### 46.5 验证
+
+**窄范围单测**（cwd `D:/tmp/CompanyRag`）：
+
+```bash
+export JAVA_HOME="D:\\programFile\\java\\jdk-17"
+export MAVEN_OPTS="-Dmaven.repo.local=D:/programFile/ai-repository"
+mvn -o -pl company-rag-agent test "-Dtest=ToolApprovalConvergerTest,ToolApprovalMetricsPrometheusTest"
+```
+
+```
+[INFO] Tests run: 20, Failures: 0, Errors: 0, Skipped: 0 -- in ...ToolApprovalConvergerTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- in ...ToolApprovalMetricsPrometheusTest
+[INFO] Tests run: 25, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+（未跑全量套件：本轮改动全在 `company-rag-agent` 审批域 + 规则 YAML，按最窄范围原则只跑这两个类。）
+
+**规则校验**（容器化，管道方式，仓库文件零改动）：
+
+```bash
+cat prometheus-rules.yml | docker run -i --entrypoint promtool prom/prometheus:v2.53.1 check rules /dev/stdin
+```
+
+```
+Checking /proc/self/fd/0
+  SUCCESS: 13 rules found
+```
+
+**判别力验证（两次变异，只打红目标断言）**：
+
+变异 1 —— 破坏修复点本身：把末尾发布改回无条件 `metrics.setPendingBacklog(pendingBacklog)`。
+`Tests run: 20, Failures: 2`：
+
+```
+converge_whenBacklogCountFails_keepsLastKnownGoodValue
+  org.opentest4j.AssertionFailedError: 统计失败时须保留上一次可信值，不得写 0
+  ==> expected: <7.0> but was: <0.0>
+converge_whenTenantLookupFails_doesNotPublishPartialBacklog
+  org.opentest4j.AssertionFailedError: 存在统计缺口时不得发布局部总数
+  ==> expected: <0.0> but was: <5.0>
+```
+
+变异 2 —— 破坏相邻但无关的逻辑（`timeoutMessage` 的超时阈值文案）：`Tests run: 20, Failures: 1`：
+
+```
+convergeTenant_expiredPending_usesConditionalUpdateNotUpdateById
+  org.opentest4j.AssertionFailedError: 文案须带超时阈值，实际=审批超时，已自动拒绝
+  ==> expected: <true> but was: <false>
+```
+
+变异 2 没有连带打红 46.4 的两条新断言 → 新断言定位精确，不是「怎么改都红」。两次变异均已还原。
+
+**PromQL 语义实验**（容器内 Prometheus v2.53.1，探针在仓库外 `D:/tmp/probe46/`）：
+除 46.2 的 NaN 表格外，另验证收敛健康指标 `max(agent_approval_converge_success) == 0`
+在全 0 时有序列、混合或全 NaN 时返回 nil（不误报），以及新 Counter 规则在故障样本下确实触发。
+
+### 46.6 剩余缺口
+
+- **警告 1**：`min(rate(...))` 不覆盖「**部分**实例持续失败」，理由是此时 `max(agent_approval_pending)`
+  仍由健康实例提供真值、`BacklogHigh` 不受影响（推理见 46.3）。**但该场景并非完全无损**：
+  失败的那个实例上，收敛动作同样没执行 —— 它本实例创建的审批单不会被它自己收敛，
+  只是被其他实例兜住（收敛器枚举全部 schema，与实例归属无关）。真正没有任何信号的是
+  「某实例长期只失败、但集群整体健康」这种**局部退化**：它不影响积压正确性，
+  却会掩盖该实例自身的 DB / Redis 连接问题。若要覆盖，需另配一条
+  `sum(rate(...)) > 0` 的低优先级告警或看板曲线，本轮刻意不加（噪声特性与现有 13 条不一致）。
+- **警告 2**：`agent_approval_converge_failures_total` 的**端点暴露性**目前只有
+  `ToolApprovalMetricsPrometheusTest` 的注册器级断言。`promtool check rules` 对指标名写错
+  一律 SUCCESS（runbook 1.4 红框已实测），`scripts/check-alert-metrics.sh` 能拦但需应用在线
+  （本轮应用未启动）。放开前必须补跑该脚本，见 runbook 4.2。
+  已核对脚本的家族名剥离规则**不含** `_total`，故该引用名会被原样对账，不会被误剥成
+  不存在的家族。
+- **建议 1**：路径 A 的「进程启动以来从未成功」窗口内 Gauge 仍是 `0.0`。`convergeOnceOnReady()`
+  （§37）已把该窗口从 ~30s 压到 ~1s，且现在这条路径会记失败计数，故已被 `BacklogUnknown`
+  覆盖 —— 但只要失败发生在 readiness 之前，首个样本仍是 0。彻底做法是给 Gauge 加「未知」
+  哨兵值，但那需要 Prometheus 侧配套表达，成本高于收益。
+- **建议 2**：本轮 PromQL 实验探针全在仓库外 `D:/tmp/probe46/`（`rules.yml` / `t1~t4.yml`），
+  未固化为可重复执行的回归（与 §43/§44/§45 建议同源，按最小范围刻意不做）。
+  **待清理：`D:/tmp/probe46/`。**
+- §45 建议 1/2/3、§44 警告 1/2、§43 警告 2、§42 警告 1/2、§41 警告 1/2、§40 13a 均不变。
+- **§37 警告 2 → 本轮闭合**（路径 A 由失败计数器 + `BacklogUnknown` 变成有声告警；
+  路径 B 由「不发布不完整值」直接消除）。
