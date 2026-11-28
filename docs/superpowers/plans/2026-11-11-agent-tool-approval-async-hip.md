@@ -6602,4 +6602,60 @@ $ mvn -o -pl company-rag-workflow test
   但 `D:/programFile/ai-repository` 里那份 tenant jar 是**回滚后**重新装的，与源码一致，无需处理。
 - §48 警告、建议 1/2/3，§47 建议 1/2/3，§46 警告 1，§45 建议 1/2，§44 警告 1/2，
   §43 警告 2，§42 警告 1/2，§41 警告 1/2，§40 13a 均不变。
-- **本轮零主代码改动**：仅重写 1 个测试文件（1 例 → 3 例）+ 计划/runbook 文档。
+- **本轮主代码零改动**：仅重写 1 个测试文件（1 例 → 3 例）+ 计划/runbook 文档。
+
+### 49.5 推送结果（含一个「门禁绿但仍推不上」的假线索）
+
+修完门禁后按授权依次推送，**未反复重试**。过程中撞到两个与代码无关的环境性阻断：
+
+**阻断 A：走查实例锁住 boot jar ⇒ 门禁「依赖模块安装」失败**
+
+```
+[ERROR] Failed to execute goal spring-boot-maven-plugin:3.4.4:repackage on project company-rag-bootstrap:
+        Unable to rename '...company-rag-bootstrap-1.0.0-SNAPSHOT.jar' to '...jar.original'
+[verify] ✗ 依赖模块安装 失败
+```
+
+成因是 §48 为验证 Prometheus 端点常驻的走查实例（PID 13232）持有该 jar 的文件句柄，
+Windows 下 `repackage` 无法 rename。**门禁红的是环境，不是代码** —— 这类红最容易误导人去
+「修代码」，先 `tasklist` + `netstat` 确认占用者、再用
+`WALKTHROUGH_STOP_ONLY=1 bash scripts/walkthrough-run-app.sh` 停实例即可，
+随后 `verify.sh` → `REAL_VERIFY_RC=0`。
+⚠️ 停实例会连带丢掉该进程内未落盘的审批状态，故只在端点验证完成后执行；本轮 §48 验证已闭合。
+
+**阻断 B：GitHub 网络**
+
+```
+$ git push origin main
+[verify] 门禁通过
+error: RPC failed; curl 56 Recv failure: Connection was reset
+send-pack: unexpected disconnect while reading sideband packet
+fatal: the remote end hung up unexpectedly
+Everything up-to-date
+ORIGIN_RC=1
+```
+
+注意末尾那句 `Everything up-to-date` 与前面的 `RPC failed` **同时出现**：前者是 git 在
+sideband 断开后回落到本地 ref 比对的结论，**不可信**，判推送成败只能看退出码
+（`ORIGIN_RC=1` ⇒ 未成功）。按约定不重试。
+
+**gitee 侧成功**（共 3 次，第 1 次是误推、第 2/3 次才更新 main；分 2 次是因为第 2 次推的是 §48 的
+`1f76c3d`，§49 的修复当时还在工作区）：
+
+```
+$ git push gitee main:gitee    # ① 误推：新建了远端 gitee 分支（见下方流程教训）
+ * [new branch]      main -> gitee
+$ git push gitee main:main     # ②
+   9767279..1f76c3d  main -> main       # §37～§48，15 个提交，fast-forward
+$ git push gitee main:main     # ③ 提交 §49 后
+   1f76c3d..a96bee7  main -> main       # 门禁 REAL_VERIFY_RC=0
+```
+
+⇒ **§39 之后这段「本机是唯一副本」的历史已在 gitee 落地**，§49 的修复也已落地。
+GitHub 侧仍落后，风险未完全解除；后续以 gitee 为准。
+
+**顺带一个流程教训**：第一次 gitee 推的是 `main:gitee`（新建分支）而非 `main:main`，
+因为本地 `gitee` remote 与远端 `gitee` 分支同名，直觉写成了 `main:gitee`。
+`git push gitee main:gitee` 会**新建**远端 `gitee` 分支而不是更新 `main` ——
+推送后必须 `git log --oneline -1 gitee/main` 复核 tip，光看 `GITEE_RC=0` 会误判已更新 main。
+本轮靠这句复核发现并补推。
