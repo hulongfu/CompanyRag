@@ -542,6 +542,14 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     框架那份 DDL 从此不再被执行；两条建表通道互为幂等重放。冗余无前缀索引已按 §39 记录的
     `pg_stat_user_indexes` 前置检查后在 `tenant_default` DROP，全库无前缀索引数复查为 0。
     **无需 DBA 执行迁移**：结构不变，只停止创建冗余索引 + 一次性 DROP。
+    > ⚠️ **§49 补充（2026-11-28）**：本条的修复顺带让 `TenantAwarePostgresSaverTest`
+    > 那条「无租户上下文构造即 fail-fast」的断言**失去触发点**（构造期不再碰 DB），
+    > 直到 §48 推送时才被 `pre-push` 门禁翻出来，红了一条并连带阻断 15 个提交的推送。
+    > **R1 红线本身没有失效**，只是从「构造期」挪到了「首次 DB IO」：
+    > `getConnection()` 与 `initTable(false, true)` 两条路径仍各自 fail-fast。
+    > 测试已按 §49 重写为 3 例并做 3 次变异判别力，主代码零改动。详见计划文档 §49。
+    > 🔴 **同类风险未覆盖**：agent 侧 `AgentTenantPostgresSaver` 有逐字相同的 `initTable`
+    > 短路 + `requireValidSchema`，但**没有任何** fail-fast 单测，出同类问题不会有任何信号。
 13. ✅ **`/chat` 页面路由被安全白名单漏掉，直接访问返回 401 —— 已修复**（详见计划文档 §40）。
     `PageController` 声明了 `/chat` 路由（`@GetMapping({"/", "/index", "/chat"})`），但
     `SecurityConfig` 页面白名单只有 `/`、`/index`，`/chat` 落入 `anyRequest().authenticated()`
@@ -783,10 +791,29 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     不负责起实例，实例已在跑时反复重放链路是正常用法）。管道内探针实测：门禁结论一定打印，
     门禁非 0 时只输出两行 WARN、走查继续走到 login 才按自身原因失败。
     `walkthrough-run-app.sh` 的硬门禁不变。全部命令、原样输出与退出码见计划 §48。
-    🔴 **本轮新暴露盲区（建议级，未修）**：脚本只比对家族名、**丢掉标签选择器** ——
-    规则写成 `agent_approval_decisions_total{decision="approve"}`（家族名对、标签值错）时
-    脚本 `EXIT_CODE=0`，而该表达式在真端点上 `SERIES=0` ⇒ `increase()` 恒空 ⇒ 告警永不触发。
-    放开前请按 §47.4 清单人工核对审批域 5 处标签选择器均有序列。详见计划文档 §47。
+    ~~🔴 **§47 遗留盲区（建议级）**：脚本只比对家族名、**丢掉标签选择器**，放开前需人工核对
+    审批域 5 处标签选择器均有序列~~ → **本条即其闭合记录**：新增第 5 步标签选择器对账（`exit=4`），
+    `{decision="approve"}` 这类形态现在会被拦住，**不再需要人工核对标签选择器**。
+    详见计划文档 §47.5 / §48。
+
+29. ✅ **§49（2026-11-28）：`pre-push` 拦下的红是 §39 遗留，非本轮引入 —— 门禁已恢复真绿**。
+    §48 提交后 `git push origin main` 被 `.githooks/pre-push` → `scripts/verify.sh` 阻断
+    （`ORIGIN_RC=124`，请求根本没发出）：`TenantAwarePostgresSaverTest`
+    `Expected java.lang.IllegalStateException to be thrown, but nothing was thrown`。
+    归因：`git log -S` 定位到 §39（`03ad640`）给 `initTable` 加的短路，叠加调用方一律
+    `createTables(false)` ⇒ 构造期不再碰 DB，「无租户上下文构造即 fail-fast」这条断言失去触发点。
+    **R1 红线没有失效**，只是从构造期挪到首次 DB IO（`getConnection` / `initTable(false,true)`
+    两条路径各自仍 fail-fast），故按最小范围改测试、主代码零改动。
+    **为什么现在才暴露**：`gitee/main` 停在 §36，§39 之后 15 个提交从未推到任何远端，
+    这条红一直只在本地、且被「推送本身推不上去」掩盖。
+    **验证**：新测试 3 例 + 3 次变异判别力（删短路 / 去 `requireValidSchema` / 摘租户红线，
+    各命中且只命中对应那一条）；回滚后 `mvn -o -pl company-rag-workflow test` →
+    `Tests run: 140, Failures: 0` / `BUILD SUCCESS`，`git diff --stat` 仅 1 个测试文件。
+    变异 MUT-C 另暴露一个排障陷阱：租户红线被摘后**不是**安静地走到委托 DataSource，
+    而是以 `NullPointerException: "this.text" is null` 出现在调用栈更深处 ——
+    故该测试断言**异常消息**而非只断言异常类型。
+    🔴 **未覆盖**：agent 侧 `AgentTenantPostgresSaver` 同族实现无任何 fail-fast 单测（见第 12 条补充）。
+    全部命令与原样输出见计划文档 §49。
 
 22. 🟡 **`commands` 用单行 `bash scripts/...` 而非多行块标量**。本仓库唯一验证过的写法是
     `>-` 单行折叠；`|-` 多行块在 Gitee Go 上是否支持无法本地核实。故把 39 行 shell 移入脚本，

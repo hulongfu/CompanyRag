@@ -6469,3 +6469,118 @@ PROBE_RC=1                     # 门禁非 0 只打 WARN，走查照常往下走
   - **走查实例仍在运行**：PID 13232 监听 8080/9081，本轮结论依赖它，请保留至 §45 建议 3
     复核完成；要停用 `WALKTHROUGH_STOP_ONLY=1 bash scripts/walkthrough-run-app.sh`。
   - `D:/tmp/probe47/` 与容器 `probe47-prom` 已由用户删除（§47 登记项已结）。
+
+---
+
+## §49 `TenantAwarePostgresSaverTest` 的红是 §39 遗留：断言位置失效，不是保证失效
+
+### 49.0 触发点
+
+§48 提交后执行 `git push origin main`，被 `.githooks/pre-push` → `scripts/verify.sh` 拦下：
+
+```
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0 <<< FAILURE! -- in ...TenantAwarePostgresSaverTest
+[ERROR] ...construct_without_tenant_context_fail_fast -- Time elapsed: 0.011 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: Expected java.lang.IllegalStateException to be thrown, but nothing was thrown.
+[verify] ✗ 受影响模块测试 失败
+[verify] 门禁未通过
+ORIGIN_RC=124
+```
+
+`git push` 因此根本没发出（`git log origin/main -1` 仍是 `8728887`）。
+`gitee/main` 停在 §36 的 `9767279`，所以 §39 之后的 15 个提交**从未推到任何远端**，
+两个 remote 都会被同一条红拦住 —— 这条不修，本仓库实际上已断推 15 个提交。
+
+### 49.1 归因：§39（`03ad640`）自己改红了它，且当时没发现
+
+- `git log -S'if (!dropTablesFirst && !createTables)'` 只命中 `03ad640`（§39），确认短路是 §39 引入。
+- §39 之前：`PostgresSaver(Builder)` 无条件走 `initTable → getConnection`，
+  所以「无租户上下文就构造」本身就会 fail-fast，原测试只需断言构造抛 ISE。
+- §39 之后：`TenantAwarePostgresSaver.initTable` 开头 `if (!dropTablesFirst && !createTables) return;`，
+  而调用方一律传 `createTables(false)`（`WorkflowGraphRegistry:193`、`:115` 经
+  `ensureTablesForCurrentTenant(false)` 才走 `createTables=true`），构造期不再碰 DB
+  ⇒ 原断言**失去触发点**，变成「期望抛异常但什么都没抛」。
+- 与 §48 无关：§48 只改 2 个 shell 脚本 + 2 个文档，`git diff --name-only gitee/main..HEAD` 里
+  `company-rag-workflow` 的改动全部来自 §37～§39。
+
+**为什么 §39 当时没抓到**：`03ad640` 的提交说明列了 4 项改动与新 IT，未提及本测试转红；
+`verify.sh` 只测「有改动的模块」，若 §39 当时 workflow 模块测试跑过，这条必然红 ——
+更可能是那次推送走了 `--no-verify` 或推送本身失败（本仓库 GitHub 常年推不上去）。
+无论哪种，结论一致：**门禁红着的时候，红的那条会连带掩盖「谁把它改红的」这件事**。
+
+### 49.2 裁决：改测试，不改代码（R1 红线仍在，只是位置挪了）
+
+逐条核对 §39 之后「无租户上下文」的真实行为：
+
+| 入口 | 是否碰 DB | 无租户上下文时 |
+|---|---|---|
+| `create(builder, tds)`（`createTables=false`） | 否（短路） | 正常返回，不抛 |
+| `getConnection()` | 是 | `TenantAwareDataSource:56` fail-fast → ISE |
+| `initTable(false, true)` / `ensureTablesForCurrentTenant(false)` | 是 | `requireValidSchema` → ISE |
+
+即 R1「漏带租户必须 fail-fast」的保证**没有失效**，只是从「构造期」挪到了「首次 DB IO」。
+故属**断言位置失效**，不是保证失效 —— 按最小范围改测试，不动主代码。
+
+反证（若反过来把短路删掉让测试重新抛 ISE）会直接推翻 §39 的两个修复目的：
+构造期重新执行建表 ⇒ 双套索引与重启 `already exists` 回来。所以「让原断言重新变绿」这条路是错的。
+
+新测试 3 条，各自钉住一个可断言事实（缺一条就退化成「漏带租户也不报错」）：
+
+1. `construct_without_tenant_context_does_not_touch_db` —— §39 语义本身。
+2. `getConnection_without_tenant_context_fail_fast` —— R1 红线，并断言消息含
+   `tenant schema/tenantId required`，避免「抛了别的 ISE」蒙绿。
+3. `initTable_with_create_tables_without_tenant_context_fail_fast` —— schema 名在
+   **拼进 DDL 文本之前**就被 `requireValidSchema` 校验掉。
+
+同时把测试里的 `TenantAwareDataSource` 从 workflow 侧那个 `@Deprecated` 过渡壳
+（`engine/TenantAwareDataSource.java`，逻辑全继承自 tenant 模块）改成直接引用
+`com.company.rag.tenant.db.TenantAwareDataSource`，与被测代码的真实依赖一致。
+
+### 49.3 变异判别力（三次，改完即回滚）
+
+| 变异 | 改动 | 结果 |
+|---|---|---|
+| MUT-A | 删掉 `initTable` 的 `if (!dropTablesFirst && !createTables) return;` | `construct_..._does_not_touch_db` 转红：`Unexpected exception thrown: java.lang.IllegalStateException: tenant schema required` |
+| MUT-B | 去掉 `initTable` 里的 `requireValidSchema`（保留短路） | `initTable_with_create_tables_...` 转红（1 失败） |
+| MUT-C | 摘掉 `TenantAwareDataSource.getConnection` 的租户红线 | `getConnection_..._fail_fast` 转红：`expected: <IllegalStateException> but was: <NullPointerException>` |
+
+MUT-C 值得单独记：红线摘掉后**并没有**安静地走到委托 `DataSource`，而是先撞在
+`PreparedStatement` 的 `this.text is null` 上（`SET search_path TO null` 之前的 SQL 拼装就炸了）。
+这说明该 fail-fast 一旦被摘，故障会以一个**与租户毫无关系**的 NPE 形式出现在调用栈更深处 ——
+正是多租户系统最难排查的那类形态，反过来印证第 2 条测试断言**异常消息**而非只断言异常类型是必要的。
+
+回滚确认：
+
+```
+$ git diff --stat
+ .../engine/TenantAwarePostgresSaverTest.java | 64 +++++++++++++++++++---
+ 1 file changed, 56 insertions(+), 8 deletions(-)      # 主代码零改动，仅测试文件
+
+$ mvn -o -pl company-rag-workflow test
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0 -- in ...TenantAwarePostgresSaverTest
+[INFO] Tests run: 140, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+三次变异分别命中三条测试，且每次只有对应那条转红 —— 三条断言互不重复、各自承载判别力。
+
+### 49.4 遗留与建议
+
+- **警告（本仓库当前状态）**：`origin/main` 落后 76 个提交、`gitee/main` 落后 15 个。
+  §39 之后这段历史**从未在任何远端存在过**，本机磁盘是唯一副本。本轮修完门禁后立即推送。
+- **警告（门禁被掩盖的机制）**：`pre-push` 用 `remote_oid` 当 `VERIFY_BASE`，
+  而 `origin/main` 常年推不上去 ⇒ 对 GitHub 推送时基线极旧、`verify.sh` 会跑成近似全模块；
+  对 gitee 推送时基线较新。同一份代码在两个 remote 下的门禁强度不同，属已知设计代价
+  （`.githooks/pre-push:16-21` 有说明），但「基线旧 ⇒ 跑得全 ⇒ 更容易撞到历史遗留红」
+  这条链路值得记下来：本次正是它把 §39 的遗留红翻出来的。
+- **建议 1**：`AgentTenantPostgresSaver`（agent 侧同族实现）有**逐字相同**的
+  `initTable` 短路 + `requireValidSchema`，但其测试目录只有
+  `AgentTenantPostgresSaverSnapshotTest`，**没有**对应的 fail-fast 单测。
+  workflow 侧这次能靠一条（虽然位置过时的）测试把问题暴露出来，agent 侧连这种信号都没有。
+  建议把 49.2 的三条平移到 agent 侧，本轮未做（超出「修门禁」范围）。
+- **建议 2**：本轮为做变异判别力，临时把 `company-rag-tenant` 重装进了本地仓库
+  （`mvn -o -pl company-rag-tenant -DskipTests install`）。主代码已回滚，
+  但 `D:/programFile/ai-repository` 里那份 tenant jar 是**回滚后**重新装的，与源码一致，无需处理。
+- §48 警告、建议 1/2/3，§47 建议 1/2/3，§46 警告 1，§45 建议 1/2，§44 警告 1/2，
+  §43 警告 2，§42 警告 1/2，§41 警告 1/2，§40 13a 均不变。
+- **本轮零主代码改动**：仅重写 1 个测试文件（1 例 → 3 例）+ 计划/runbook 文档。
