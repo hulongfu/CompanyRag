@@ -5549,3 +5549,204 @@ Testcontainers，属本轮明确禁止项）。发现 300s 超时后排查进程
   §42 警告 2、§41 警告 1/2、§40 13a、§37 警告 1/2 均不变。
 - §43 警告 1（run-it / check-it-tags 手抄口径）→ **本轮闭合**。
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。
+
+---
+
+## §45 走查前的 boot jar 新鲜度门禁（闭合 §37 警告 1：repackage 假成功）
+
+日期：2026-11-28。范围：新增 `scripts/check-boot-jar-fresh.sh`（新鲜度判据的**单一实现**）、
+`scripts/walkthrough-run-app.sh`（重打 boot jar + 强制校验，红即拒绝启动）。
+**不改任何 Java 代码、不动数据库、不注入密钥、不真跑 Testcontainers**。
+
+### 1. 缺陷与裁决
+
+#### 1.1 缺陷（严重，本轮修）：`BUILD SUCCESS` 不代表 boot jar 被刷新
+
+§37 警告 1 实测：`mvn -pl company-rag-bootstrap package` 打印 `Replacing main artifact ...`
+并 BUILD SUCCESS，但 boot jar 里 `BOOT-INF/lib/company-rag-agent-*.jar` 条目时间**停在上一轮的
+10:57**、外层 jar mtime 停在 10:59。走查因此跑在旧代码上、结论全废，而构建日志一片绿。
+
+该缺陷此前**没有任何门禁**：§37 只把它登记为警告，`walkthrough-run-app.sh` 直接
+`exec java -jar`，既不重打也不校验 —— 也就是说走查脚本本身就是缺陷的放大器（§37 警告 1 原文
+「依赖人肉核对 jar 时间戳」）。本轮把它变成机器门禁。
+
+#### 1.2 判据为什么只能是嵌套 jar 的**条目时间**
+
+| 候选判据 | 结论 |
+|---|---|
+| 外层 boot jar 的 mtime | §37 已实测证伪（mtime 更新了但内容没变），**本方案从不读它** |
+| `target/classes` 里 class 的 mtime | 只反映 bootstrap 自身，且 `clean` 后必然"新"，无判别力 |
+| `jar tvf` 中 `BOOT-INF/lib/company-rag-*.jar` 条目时间 | ✅ 唯一能证明「模块 jar 真的被 repackage 进去了」 |
+| 再加 `BOOT-INF/classes/**/*.class` 最新条目 | ✅ 补上 bootstrap 自身代码，避免只校验 lib 漏掉主模块 |
+
+实现期又钉出两条非显然细节（都进脚本注释，避免下次重新踩）：
+
+1. **`jar` 输出的时区缩写必须丢弃**。`jar tvf` 给的是 `Sat Nov 28 10:14:00 CST 2026`，而
+   `date -d "... CST ..."` 在本机按**美东**解释、整体偏 8 小时（实测
+   `date -d "Thu Nov 26 10:05:36 CST 2026" +%s` = 1795658736 vs 正确值 1795687536）。
+   直接喂给 `date` 会让判定拿到一个系统性错误的基准 → 必须剥掉 `$6` 再按本地时区解析。
+2. **zip 的 DOS 时间戳只有 2 秒分辨率**（实测条目秒数全为偶数），故判定统一减
+   `NESTED_JAR_SLACK_SECONDS`（默认 4s）余量，避免把「同一秒内写入」误判成陈旧。
+
+#### 1.3 裁决：判据折叠成单一脚本，不给两个走查入口各抄一份
+
+§42/§43/§44 连续三轮消灭的都是「同一口径多份手抄」。新鲜度判据同样有两个调用方
+（`walkthrough-run-app.sh` 打包后、以及不改代码只重启的场景），因此落成
+`scripts/check-boot-jar-fresh.sh`，两种模式共用一套解析逻辑：
+
+| 模式 | 期望基准 | 用途 |
+|---|---|---|
+| `--expect-epoch N` | 所有嵌套模块 jar 与 BOOT-INF/classes 最新 .class ≥ N（减余量） | 刚 `clean package` 完，验证 repackage 真发生了 |
+| `--vs-source` | 逐模块：嵌套 jar 条目时间 ≥ 该模块 `src/main` 最新源文件 mtime | 不重打直接起实例，抓 §41 建议 2 的同族陷阱（jar 里根本没有那处改动） |
+
+退出码与 `check-it-tags.sh` / `ci-assert-it-ran.sh` 同构，**严格区分「不通过」与「检查失效」**：
+`0` 全新鲜 / `1` STALE（假成功形态）/ `2` PROBE_FAILED（jar 不存在、无 `jar` 命令、解析不出条目、
+模块目录与条目名对不上）。调用方对 1 和 2 **都终止启动** —— 「无法判定」绝不等于「判定通过」。
+
+`--vs-source` 的模块名反推在实现期纠正一次：最初用 `${base%-*}` 砍掉最后一段 `-xxx`，
+但版本号本身带 `-`（`-1.0.0-SNAPSHOT`），得到 `company-rag-web-1.0.0` 这种不存在的目录，
+直接 PROBE_FAILED。改为在仓库里取**最长**的 `company-rag-*` 目录名前缀匹配，
+顺带保证 `company-rag-mcp-client` 不会被误配到 `company-rag-mcp`。
+
+#### 1.4 取消「跳过校验」开关
+
+上一版草稿里有 `WALKTHROUGH_PACKAGE=0` = 跳过重打**并跳过**校验。本轮把它收窄成
+「只跳过重打，仍强制 `--vs-source`」。理由：任何能让校验静默失效的开关，都是 §37 警告 1
+复活的路径；而"不改代码只重启"确实需要不重打，两者用同一个开关表达就会连带关掉门禁。
+现在 `walkthrough-run-app.sh` **不存在**「不校验就起实例」的代码路径。
+
+#### 1.5 三种红的分类（不再是一句"打包失败"）
+
+| 判定名 | 触发条件 | 与缺陷的关系 |
+|---|---|---|
+| `LOCKED` | mvn 非 0 **且**输出含文件锁定/拒绝访问特征 | jar 被运行中实例占用，repackage 写不进去（§39 起服务前的老问题） |
+| `BUILD_FAILED` | mvn 非 0 且无锁定特征 | 构建本身的问题，不该往"jar 被锁"方向查 |
+| `STALE` | mvn **成功**但 check 脚本 exit 1 | §37 警告 1 的假成功，本轮要抓的就是它 |
+| `PROBE_FAILED` | check 脚本 exit 2 | 前置失效，同样终止 |
+
+分类只影响**处置文案**，不影响放行 —— 四种红都 `exit 1`。
+
+### 2. 实施
+
+- `scripts/check-boot-jar-fresh.sh`（新增，约 250 行）：`resolve_jar_tool()`（JAVA_HOME 反斜杠
+  经 `cygpath -u` 转换，回退 PATH）、`list` + `parse_entry_epoch`、`newest_class_entry_epoch`、
+  `newest_source_epoch_of`，逐条打印「实际 新鲜/陈旧 <条目> -> 时间 [epoch]（期望 ≥ …）」，
+  末尾汇总陈旧条数。任何解析不出来的输入都 `exit 2`，不 warn。
+- `scripts/walkthrough-run-app.sh`：
+  - 新增 `package_boot_jar()`：`mvn -o -pl company-rag-bootstrap -am clean package -DskipTests`。
+    带 `-am` 的理由与 §41 建议 2 同源（`-pl bootstrap` 的其余模块 jar 取自本地仓库既有产物）。
+    `build_start` 在**调用 mvn 之前**取，不把构建耗时算进容差。
+  - mvn 输出 `tee` 到临时日志（锁定 vs 其它失败的分类全靠它；`-q` 之下失败原因只在一屏输出里）。
+  - 新增 `run_jar_fresh_check()` 包装 1/2 两种非 0，各自打印针对性处置。
+  - 头注释登记：`clean` 会清空各模块 `target/`，surefire 报告这类现场证据一并消失（§44 事故同源）。
+  - `WALKTHROUGH_PACKAGE_ONLY=1` 只打包+校验不启动，让打包链路可被单独验证。
+  - 移除上一版草稿里的 `WALKTHROUGH_ALLOW_STALE_JAR` / `WALKTHROUGH_PACKAGE=0` 降级出口（见 1.4）。
+- 未改 runbook：走查起服务的命令字面量不变（`bash scripts/walkthrough-run-app.sh`），
+  门禁是脚本内部收紧，文档无需同步改口径。
+
+### 3. 验证（窄范围：只验脚本判定逻辑 + 一次真实打包；不跑 Testcontainers）
+
+`cwd = D:/tmp/CompanyRag`，`JAVA_HOME=D:/programFile/java/jdk-17`。
+
+#### 3.1 语法
+
+```
+bash -n scripts/walkthrough-run-app.sh   → SYNTAX_OK
+bash -n scripts/check-boot-jar-fresh.sh  → SYNTAX_OK
+```
+
+#### 3.2 真实产物上的红/绿（boot jar = 11-27 08:49 那次构建）
+
+| # | 命令 | 退出码 | 关键输出 |
+|---|---|---|---|
+| T1 | `--expect-epoch 1700000000` | **0** | 9 个嵌套 jar + BOOT-INF/classes 全「新鲜」 |
+| T2 | `--expect-epoch $(date +%s)` | **1** | `STALE：10 个条目陈旧`，逐条给出落后秒数（最大 174783s） |
+| T3 | `--jar ./nope.jar` | **2** | `PROBE_FAILED：boot jar 不存在` |
+| T4 | 缺模式参数 | **2** | `必须指定 --expect-epoch 或 --vs-source` |
+| T5 | `--expect-epoch abc` | **2** | `必须是纯数字` |
+| T6 | `--vs-source`（改动前 jar） | **1** | 抓到 `company-rag-common`（落后 905s）、`company-rag-workflow`（落后 1598s） |
+
+T6 是**真实命中**，不是构造：11-26 14:46 / 14:52 有源码改动，而 boot jar 是 11-27 08:49 用
+不带 `-am` 的命令打的，这两个模块的嵌套 jar 停在 14:31 / 14:25 —— 正是 §37 那类「jar 里没有那处改动」。
+门禁在真产物上直接抓到了它。
+
+#### 3.3 绿路径（伪造 `jar tvf`，列序与真 jar 一致）
+
+本机 `~/.m2/repository` 不完整（`spring-ai-vector-store/1.1.3/` 只有 `.pom` 无 `.jar`），
+用它做 `-am` 构建会在 `company-rag-document` 依赖解析处失败，拿不到"刚重打完"的产物，
+故绿路径先用仓库外探针 `D:/tmp/probe45/stub-jar-fresh.sh`（伪造全部条目时间为当前时刻）验证：
+
+```
+WALKTHROUGH_JAR_BIN=.../stub-jar-fresh.sh check-boot-jar-fresh.sh --expect-epoch $(date +%s)
+  → 通过：9 个嵌套模块 jar 与 BOOT-INF/classes 均满足新鲜度判据     rc=0
+```
+
+#### 3.4 三种红的分类（stub 注入，不发起真实构建）
+
+| # | `WALKTHROUGH_MVN_BIN` | 期望红 | 实测 |
+|---|---|---|---|
+| R1 | `probe45/stub-ok.sh`（只回显参数、exit 0，模拟"报成功但没打"） | `STALE` | `[walkthrough] STALE：boot jar 陈旧 … 终止启动` rc=1 |
+| R2 | `probe45/stub-locked.sh`（输出 `being used by another process`、exit 1） | `LOCKED` | `[walkthrough] LOCKED：repackage 因 jar 被占用而失败` rc=1 |
+| R3 | `/bin/false` | `BUILD_FAILED` | `[walkthrough] BUILD_FAILED：打包失败且输出不含锁定特征` rc=1 |
+
+R1 就是 §37 警告 1 的完整复现形态：**mvn 成功 + jar 未刷新 → 现在 rc=1 且拒绝起实例**。
+
+#### 3.5 真实端到端（发现并修正了本机仓库路径）
+
+`MAVEN_REPO_LOCAL` 缺省时 mvn 用 `~/.m2/repository`，该仓库缺 `maven-jar-plugin:3.4.2` 与
+spring-ai 1.1.3 的 jar，`-o` 下直接失败（T3.5 第一次尝试即 BUILD FAILED，属环境错不是代码错）。
+`find` 定位到真实仓库在 `D:/programFile/ai-repository`，带上后走全链路：
+
+```
+MAVEN_REPO_LOCAL="D:/programFile/ai-repository" WALKTHROUGH_PACKAGE_ONLY=1 \
+  bash scripts/walkthrough-run-app.sh
+  → [INFO] Total time: 02:39 min / BUILD SUCCESS
+  → [jar-fresh] 通过：9 个嵌套模块 jar 与 BOOT-INF/classes 均满足新鲜度判据
+  → [walkthrough] boot jar 已刷新，可安全起实例
+  → rc=0
+```
+
+9 个嵌套条目时间全部落在本次构建窗口 10:17:40 ~ 10:20:02 内、BOOT-INF/classes 为 10:20:12，
+与「构建开始 10:17:32」一致 —— **真实打包 + 真实校验的绿**。随后 `--vs-source` 亦 rc=0。
+
+### 4. 事故登记（警告，必须记录）
+
+- 本次 `clean package` 按 §44 的既有代价**清空了全部 10 个模块的 `target/`**：改动前实测
+  surefire 报告 document 17 / rag 37 / agent 29 / workflow 3 / mcp 3 / mcp-client 5 / web 24
+  份，改动后 `find … -name '*.txt' | wc -l` **全为 0**。与 §44 事故同源、且这次是脚本设计里
+  就写明的代价（头注释已登记"需要留证据时请先自行备份报告"）。源码与 git 状态无损
+  （`git status --short` 仅 `scripts/walkthrough-run-app.sh` M、`scripts/check-boot-jar-fresh.sh` ??）。
+- 再次印证 §42 建议 2 / §43 建议 1：断言脚本不校验报告新鲜度，`clean` 一跑现场就没了。
+  本轮未修（超出范围），但**走查前若要留 surefire 证据，必须先自行备份**。
+
+### 5. 剩余缺口（v45）
+
+- **警告 1（本轮新增，未修）**：判据依赖 zip 条目时间，而 maven 未配
+  `project.build.outputTimestamp`（实测根 pom 与各模块 pom 均无）。若将来为可复现构建
+  打开它，所有条目时间会被**钉死成固定值**，`--expect-epoch` 会**恒红**、`--vs-source` 会
+  恒红或恒绿取决于那个固定值 —— 即门禁失去判别力。闭合方向：改用「嵌套 jar 的 SHA-256
+  与各模块 `target/*.jar` 比对」而非时间戳。本轮刻意不预先实现（无该配置、且时间戳判据
+  已能抓到真实命中）。
+- **警告 2（本轮新增，未修）**：`--vs-source` 只看 `src/main` 最新源文件 mtime，
+  **不含** `pom.xml` / `src/main/resources`。改依赖版本或改 `application.yml` 不会让该模式变红
+  （`--expect-epoch` 模式无此问题，因为它跟构建时刻比）。
+- **警告 3（本轮新增，未修）**：Windows 控制台是 GBK，脚本的中文提示经管道后被按 UTF-8
+  读会显示为乱码（§3.5 第一次 BUILD FAILED 那轮的 `[walkthrough]` 三行即如此）。
+  判定与退出码不受影响，但**日志副本给他人排查时可读性差**。闭合方向：脚本开头
+  `export LANG=...` 或改用 ASCII 关键字 + 中文分离。
+- **建议 1**：`WALKTHROUGH_MVN_OFFLINE` 默认 1（与 `verify.sh` 一致）。实测本机默认
+  `~/.m2/repository` 不完整，离线会报依赖解析错而非构建错；真实仓库在
+  `D:/programFile/ai-repository`，需靠 `MAVEN_REPO_LOCAL` 显式指定。更彻底的做法是把
+  `<localRepository>` 写进 `~/.m2/settings.xml`，让手工 mvn / IDE / verify.sh / 本脚本一次生效
+  （`verify.sh:29-31` 早已提出同一建议，仍未落地）。
+- **建议 2**：本轮探针全在仓库外 `D:/tmp/probe45/`（`stub-ok.sh` / `stub-locked.sh` /
+  `stub-jar-fresh.sh`），未固化为可重复执行的回归测试（与 §43 建议 2、§44 建议 2 同源，
+  按最小范围刻意不做）。**待清理：`D:/tmp/probe45/`。**
+- **建议 3**：`walkthrough-resume-flow.sh`（走查第二个入口）目前**未**接新鲜度门禁 ——
+  它只发 HTTP，不负责起实例，加校验会打乱「实例已在跑时反复重放链路」的节奏。
+  若要闭合，适合放在 `--clean-only` 之后、login 之前，作为一次性警告而非硬门禁。
+- §44 警告 1/2、§43 警告 2、§42 警告 1/2、§41 警告 1/2、§40 13a 均不变。
+- **§37 警告 1（repackage 假成功）→ 本轮闭合**（`walkthrough-run-app.sh` 起实例前强制校验，
+  STALE / PROBE_FAILED 均拒绝启动，且已无跳过校验的开关）。
+- §37 警告 2 不变。
+- 遗留待清理项：`D:/tmp/wt-doc.md`、`push-github-retry.sh`、新增 `D:/tmp/probe45/`。
