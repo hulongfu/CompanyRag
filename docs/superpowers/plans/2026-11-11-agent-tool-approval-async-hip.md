@@ -5948,7 +5948,10 @@ convergeTenant_expiredPending_usesConditionalUpdateNotUpdateById
   哨兵值，但那需要 Prometheus 侧配套表达，成本高于收益。
 - **建议 2**：本轮 PromQL 实验探针全在仓库外 `D:/tmp/probe46/`（`rules.yml` / `t1~t4.yml`），
   未固化为可重复执行的回归（与 §43/§44/§45 建议同源，按最小范围刻意不做）。
-  **待清理：`D:/tmp/probe46/`。**
+  ~~**待清理：`D:/tmp/probe46/`**~~ → **本轮已删除（2026-11-28）**，`ls -d /d/tmp/probe46` 返回
+  `No such file or directory`（rc=2）。实验结论已全部落在 46.2 表格与 46.5，删除不丢证据。
+  顺带复查其余仓库外遗留项：`/d/tmp/probe43`、`/d/tmp/probe44`、`/d/tmp/probe45`、
+  `/d/tmp/wt-doc.md`、`push-github-retry.sh` 均已不存在 —— **§45 登记的遗留待清理项至此全部结项**。
 - §45 建议 1/2/3、§44 警告 1/2、§43 警告 2、§42 警告 1/2、§41 警告 1/2、§40 13a 均不变。
 - **§37 警告 2 → 本轮闭合**（路径 A 由失败计数器 + `BacklogUnknown` 变成有声告警；
   路径 B 由「不发布不完整值」直接消除）。
