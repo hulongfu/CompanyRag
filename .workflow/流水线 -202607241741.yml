@@ -19,6 +19,22 @@ stages:
       path:
       - ./company-rag-bootstrap/target/*.jar
       type: .tar.gz
+# 审批域集成测试门禁：必须排在 Maven 构建之后、镜像构建之前。
+# Gitee Go 的 stage 严格串行，上游失败不触发下游，因此门禁失败会直接阻断镜像构建与发布。
+# 全部逻辑（门禁清单同源、Docker 探测、防假绿断言）都在 scripts/ci-approval-gate-it.sh 内，
+# YAML 只保留一行调用，避免多行块标量在平台上的语法不确定性。
+- name: 审批域集成测试门禁
+  displayName: 审批域集成测试门禁
+  strategy: naturally
+  trigger: auto
+  steps:
+  - step: build@maven
+    name: approval-gate-it
+    displayName: 审批域集成测试门禁
+    jdkVersion: "17"
+    mavenVersion: 3.9.9
+    commands:
+    - bash scripts/ci-approval-gate-it.sh
 - name: Docker 镜像构建
   displayName: Docker 镜像构建
   strategy: naturally

@@ -2,6 +2,8 @@ package com.company.rag.agent.tool;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.File;
@@ -378,7 +380,14 @@ class ExecuteToolTest {
         }
     }
 
+    /**
+     * 这一例依赖本机真实仓库布局（D:/tmp/CompanyRag/agent_skills 必须存在），属"依赖特定 OS
+     * 的真实资源"，只在 Windows 开发机上成立，Linux runner 上该路径根本不存在。
+     * 不能改成临时目录：resolveWorkingDirectory 走 toRealPath() + isWithinAny，Windows 临时目录
+     * 常带 8.3 短名，换了路径会引入新的不确定性，而它测的正是真实布局下的解析结果。
+     */
     @Test
+    @EnabledOnOs(OS.WINDOWS)
     void testResolveWorkingDirectory_AgentSkillsForm() {
         executeTool = skillToolForResolve("D:/tmp/CompanyRag/agent_skills");
         String command = "python agent_skills/file-manager/scripts/list_files.py .";
@@ -443,20 +452,38 @@ class ExecuteToolTest {
 
     // ---------- 输出读取与上限（runWithTimeout） ----------
 
+    /**
+     * 子进程探针源码：用当前 JDK 以「单文件源码模式」启动，不依赖 cmd.exe / sh 等宿主 shell，
+     * Windows 与 Linux runner 上行为一致。这三例测的是 runWithTimeout 的输出读取 / 截断 /
+     * 退出码文案，与被调命令本身无关，所以命令换成什么都可以，但输出必须是确定的。
+     * small 模式刻意不带结尾换行，保证「逐字节不变」的断言不受平台换行差异影响。
+     */
+    private static final String OUTPUT_PROBE_SOURCE = """
+            class ExecOutputProbe {
+                public static void main(String[] args) {
+                    String mode = args.length == 0 ? "small" : args[0];
+                    if ("exit3".equals(mode)) {
+                        System.exit(3);
+                    } else if ("large".equals(mode)) {
+                        String body = "x".repeat(190);
+                        for (int i = 0; i < 400; i++) {
+                            System.out.println("line-" + String.format("%03d", i) + "-" + body);
+                        }
+                    } else {
+                        System.out.print("hello-world");
+                    }
+                }
+            }
+            """;
+
     @Test
     void largeOutput_returnsTruncatedHead_notTimeout() throws IOException {
-        // 400 行 × 200 字符 ≈ 80KB，超过 Windows 管道缓冲（约 64KB）。
+        // 探针输出 400 行 × 200 字符 ≈ 80KB，既超过 Windows 管道缓冲（约 64KB），
+        // 也远超 32KB 的保留上限，能真实撑满管道。
         // 旧实现先 waitFor 再读流：子进程写满管道被阻塞 → 60 秒假超时 → 输出全丢。
-        File big = Files.createTempFile("exec-big-output", ".txt").toFile();
+        Path probe = writeOutputProbeSource();
         try {
-            StringBuilder sb = new StringBuilder();
-            String body = "x".repeat(190);
-            for (int i = 0; i < 400; i++) {
-                sb.append("line-").append(String.format("%03d", i)).append('-').append(body).append('\n');
-            }
-            Files.write(big.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
-
-            String out = runCmd("type", big.getAbsolutePath());
+            String out = runProbe(probe, "large");
 
             assertFalse(out.contains("超时"), "大输出不得被误判为超时：" + head(out));
             assertTrue(out.contains("line-000"), "应保留输出头部：" + head(out));
@@ -464,30 +491,48 @@ class ExecuteToolTest {
             assertTrue(out.contains("字节，仅返回前"), "应带截断标记说明总字节数：" + head(out));
             assertTrue(out.length() <= 32 * 1024 + 200, "返回长度应受控，实际=" + out.length());
         } finally {
-            big.delete();
+            probe.toFile().delete();
         }
     }
 
     @Test
-    void smallOutput_returnedVerbatim_withNoMarker() {
-        String out = runCmd("echo", "hello-world");
+    void smallOutput_returnedVerbatim_withNoMarker() throws IOException {
+        Path probe = writeOutputProbeSource();
+        try {
+            String out = runProbe(probe, "small");
 
-        assertEquals("hello-world", out, "未超限输出必须逐字节不变（回归保护）");
+            assertEquals("hello-world", out, "未超限输出必须逐字节不变（回归保护）");
+        } finally {
+            probe.toFile().delete();
+        }
     }
 
     @Test
-    void nonZeroExit_keepsFailurePrefix() {
-        String out = runCmd("exit", "/b", "3");
+    void nonZeroExit_keepsFailurePrefix() throws IOException {
+        Path probe = writeOutputProbeSource();
+        try {
+            String out = runProbe(probe, "exit3");
 
-        assertTrue(out.startsWith("命令执行失败（退出码=3）"), "失败文案契约不得变化，实际=" + head(out));
+            assertTrue(out.startsWith("命令执行失败（退出码=3）"), "失败文案契约不得变化，实际=" + head(out));
+        } finally {
+            probe.toFile().delete();
+        }
     }
 
-    /** 走 cmd.exe 执行，只验证 runWithTimeout 的输出读取，不经过命令白名单。 */
-    private String runCmd(String... argsAfterSlashC) {
-        String[] cmd = new String[argsAfterSlashC.length + 2];
-        cmd[0] = "cmd.exe";
-        cmd[1] = "/c";
-        System.arraycopy(argsAfterSlashC, 0, cmd, 2, argsAfterSlashC.length);
+    /** 把探针源码落到临时 .java 文件，交给 java 单文件源码模式编译执行。 */
+    private Path writeOutputProbeSource() throws IOException {
+        Path probe = Files.createTempFile("exec-output-probe", ".java");
+        Files.write(probe, OUTPUT_PROBE_SOURCE.getBytes(StandardCharsets.UTF_8));
+        return probe;
+    }
+
+    /**
+     * 用当前 JDK 的 java 起子进程，只验证 runWithTimeout 的输出读取，不经过命令白名单。
+     * java 可执行文件取自 java.home，跨平台无需依赖任何宿主 shell。
+     */
+    private String runProbe(Path probeSource, String mode) {
+        String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String[] cmd = {javaBin, "--source", "17", probeSource.toString(), mode};
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         return (String) ReflectionTestUtils.invokeMethod(executeTool, "runWithTimeout", pb, String.join(" ", cmd));
