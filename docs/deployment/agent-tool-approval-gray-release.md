@@ -31,8 +31,38 @@ docker info >/dev/null && echo "docker OK" || echo "Docker 未运行 —— 门�
 
 ### 1.2 灰度前门禁（T9 决策：集成 IT 在此强制执行，日常 verify.sh 不含）
 
-> **P-3 之后（2026-11-26）**：本节命令已由 CI 的 `approval-gate-it` stage 自动执行
-> （`scripts/ci-approval-gate-it.sh`，见 6.3）。手工执行仍可用于本地预检，把 `mvn` 换成
+> 🔴 **2026-11-28 裁决（计划文档 §55）：CI 上该 stage 是「已知红」，本节命令必须在本地手工执行。**
+>
+> 事实：Gitee Go 托管 runner（`ccr-57qb48sp-vpc.../ubuntu:plugin-24`，2C4G）**没有 docker 命令**，
+> 而审批域 9 个 IT 里 8 个要用 Testcontainers 起 PG。`scripts/ci-approval-gate-it.sh` 的 Docker
+> 探测失败即 `exit 1`，这是**刻意设计**，不得改成 warn 后跳过。
+>
+> **「已知红」的判据（逐字比对日志，不要凭印象）**：日志中出现
+> ```
+> [approval-gate-it] 失败：runner 未提供 docker 命令，集成测试无法执行。
+> ```
+> （或另一种形态 `[approval-gate-it] 失败：docker 命令存在但访问不到 daemon，Testcontainers 起不了容器。`）
+> 且**没有**出现任何 `Tests run:` 行 ⇒ 这是已知红，**不代表审批逻辑有问题**，直接按本节在本地跑。
+>
+> **「新失败」的判据**：出现下列任一（均为脚本实际输出，逐字比对）
+> - `[ci-it] 未通过：`（后接具体类名与原因，如 `没有 surefire 报告` / `Tests run=0` / `Failures=N`）
+> - `[ci-it] 断言失败：存在未真正执行或未通过的集成测试类`
+> - `[ci-it] 扫描失效：`
+> - 任意 `Tests run: N, Failures: M` 且 `M > 0` 或 `Errors > 0`
+>
+> ⇒ 这是**真回归**，必须查，不得当已知红放过。
+> 注意区分：已知红**必然**先打印 docker 缺失那行且**完全没有** `Tests run:` 行；
+> 一旦出现 `Tests run:`，说明 docker 是有的、测试真跑了，此后任何红都是真红。
+>
+> ⚠️ Gitee Go **在机制上无法**把 stage 标注为「允许失败」（平台 stage 策略只有
+> `blocked/failFast/retry/timeout/triggerMode`，无 `allowFailure`/`continueOnError`）。
+> 因此该 stage 常驻红期间，**下游「Docker 镜像构建」stage 也被串行阻断**，这是已知代价：
+> 镜像构建需在本机或其它途径完成。想让下游恢复，只有「删 stage」或「让脚本 exit 0」两条路，
+> 两者都会让门禁变假绿，**均不可接受**。
+
+> **P-3 之后（2026-11-26）**：本节命令本意由 CI 的 `approval-gate-it` stage 自动执行
+> （`scripts/ci-approval-gate-it.sh`，见 6.3），但如上所述该 stage 在托管 runner 上必然红，
+> **故本节由「可选本地预检」升级为「灰度前必做项」**。手工执行时把 `mvn` 换成
 > 本机路径并带上 `-o -Dmaven.repo.local=...` 即可；CI 侧不加 `-o`，走 runner 的在线仓库。
 
 > **§42 之后（2026-11-27）**：**不要再手抄 `-Dtest` / `-pl` 清单**。门禁成员的唯一数据源是

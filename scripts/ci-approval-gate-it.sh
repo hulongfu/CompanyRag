@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # ci-approval-gate-it.sh —— 审批域集成测试门禁（灰度前必跑，P-3）
 #
-# 由 .gitee/workflows/ci.yml 的 approval-gate-it stage 调用，也可本地直接执行。
+# 由 .workflow/流水线 -202607241741.yml 的「审批域集成测试门禁」stage 调用，也可本地直接执行。
+# ⚠️ 该 stage 在 Gitee Go 托管 runner 上**必然红**（runner 无 docker），这是刻意保留的已知红：
+#    它诚实地表达「托管 runner 无法验证」，不是缺陷。灰度前必须在有 docker 的机器上本机执行本脚本
+#    并留存 GATE_RC=0 输出，见 docs/deployment/agent-tool-approval-gray-release.md 1.2。
+#    **不得**把下面的 Docker 探测改成 warn 后跳过——那会让门禁变成假绿。
 # 逻辑放脚本而不是写进 YAML 的 commands，原因有两个：
 #   1) 本仓库已验证的 commands 写法是 `>-` 单行折叠，多行 `|-` 块标量在 Gitee Go
 #      上是否被支持无法本地核实；写成脚本后 YAML 只剩一行调用，语法风险归零。
