@@ -8660,12 +8660,31 @@ SYNTAX_OK scripts/walkthrough-resume-flow.sh
 
 ```
 $ git push gitee main:main
+[verify] ✓ 受影响模块测试
+[preflight] 通过：8 个必需项均已配置
+[verify] ✓ 部署前必填项预检
+[verify] 门禁通过
+remote: Powered by GITEE.COM [1.1.23]
+remote: Set trace flag d2463591
+To https://gitee.com/LongHuDaoChang/CompanyRag.git
+   c49ac05..6dfe217  main -> main
+PUSH_RC=0
+
 $ git fetch gitee
+FETCH_RC=0
+
 $ git rev-parse gitee/main
+6dfe217766357300acfcaf71c4412cc1fd321b6e
+
 $ git rev-parse HEAD
+6dfe217766357300acfcaf71c4412cc1fd321b6e
+
+$ [ "$(git rev-parse gitee/main)" = "$(git rev-parse HEAD)" ] && echo TIP_MATCH=YES
+TIP_MATCH=YES
 ```
 
-（原样输出见本节末尾「推送记录」，两值必须一致。）
+（`git push` 触发的 pre-commit 钩子又完整跑了一次 `verify.sh`，末行同样是 `门禁通过`；
+`--no-verify` 未使用。）
 
 ### 57.6 遗留与建议
 
