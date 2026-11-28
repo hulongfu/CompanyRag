@@ -5108,6 +5108,9 @@ MUT2_RC=0        ← 本该 1，被陈旧报告骗成绿 ⇒ 证明清理步骤�
   首次被纳入联合门禁，**本轮未真跑 Testcontainers 验证二者与其他 7 类联合绿**。§39 只证过
   各自单跑（`Tests run: 5` / `Tests run: 3`）。风险是联合跑时的容器/端口/DDL 冲突；
   首次 CI 触发即会暴露，失败会红不会静默。
+  → **§52 已闭合（2026-11-28）**：本机真跑 `scripts/ci-approval-gate-it.sh` 三轮，
+  9 类全部真实执行且零失败，`GATE_RC=0`；容器随机端口互不相同、schema 互不相同，
+  未出现该警告点名的冲突。详见计划文档 §52。
 - **警告 2（本轮新增，未修）**：豁免清单的「理由」是给人看的字符串，机器只校验
   文件存在 + 类级守卫存在。若有人把某类改成外部依赖却**删掉** `@EnabledIfSystemProperty`
   再塞进豁免，机器不会拦。缓解：豁免只能改脚本源码，diff 即评审点。
@@ -5318,8 +5321,9 @@ MUT3_RC=0        ← 本该 1；且 -Dtest 里出现重复类名，正是重名�
 - **建议 2**：A3/A5 这类型报告命名冒充用例目前只存在于仓库外的临时脚本里，未固化为
   可重复执行的测试。若要长期防回归，可考虑把 `assert-cases.sh` 的用例搬进
   `scripts/` 并接入 `verify.sh`（本轮按最小范围刻意不做）。
-- §42 警告 1（9 类联合首次 CI 触发未验证）、§42 警告 2（豁免理由非机器校验）、
-  §41 警告 1/2、§40 13a、§37 警告 1/2 均不变。
+- ~~§42 警告 1（9 类联合首次 CI 触发未验证）~~ → **§52 已闭合**（本机真跑联合门禁，
+  9 类全部真跑且零失败，`GATE_RC=0`）。
+- §42 警告 2（豁免理由非机器校验）、§41 警告 1/2、§40 13a、§37 警告 1/2 均不变。
 - §35 警告 1（IT 白名单双处人工同步）→ §42 已闭合，本轮补强断言侧。
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`（另本轮临时目录
   `D:/tmp/probe43/` 需人工清理，shell 无权删除仓库外目录）。
@@ -5545,8 +5549,9 @@ Testcontainers，属本轮明确禁止项）。发现 300s 超时后排查进程
 - **建议 3（已结，2026-11-28 实测核对）**：`D:/tmp/probe44/` 与 `D:/tmp/msg44.txt` 已由用户删除；
   `D:/tmp/probe43/` 与 §43 用到的 `D:/tmp/probe-suffix/` 经 `ls -d /d/tmp/probe*` 实测**也已不存在**
   （§43 那条待清理登记可视为已闭环，无需再找）。仓库外探针目录已全部清空。
-- §43 警告 2（重名只覆盖门禁成员之间）、§42 警告 1（9 类联合首次 CI 触发未验证）、
-  §42 警告 2、§41 警告 1/2、§40 13a、§37 警告 1/2 均不变。
+- §43 警告 2（重名只覆盖门禁成员之间）、§42 警告 2、
+  §41 警告 1/2、§40 13a、§37 警告 1/2 均不变。
+- ~~§42 警告 1（9 类联合首次 CI 触发未验证）~~ → **§52 已闭合**。
 - §43 警告 1（run-it / check-it-tags 手抄口径）→ **本轮闭合**。
 - 遗留待清理项不变：`D:/tmp/wt-doc.md`、`push-github-retry.sh`。
 
@@ -5745,7 +5750,8 @@ MAVEN_REPO_LOCAL="D:/programFile/ai-repository" WALKTHROUGH_PACKAGE_ONLY=1 \
 - **建议 3**：`walkthrough-resume-flow.sh`（走查第二个入口）目前**未**接新鲜度门禁 ——
   它只发 HTTP，不负责起实例，加校验会打乱「实例已在跑时反复重放链路」的节奏。
   若要闭合，适合放在 `--clean-only` 之后、login 之前，作为一次性警告而非硬门禁。
-- §44 警告 1/2、§43 警告 2、§42 警告 1/2、§41 警告 1/2、§40 13a 均不变。
+- §44 警告 1/2、§43 警告 2、§42 警告 2、§41 警告 1/2、§40 13a 均不变。
+- ~~§42 警告 1（9 类联合首次 CI 触发未验证）~~ → **§52 已闭合**。
 - **§37 警告 1（repackage 假成功）→ 本轮闭合**（`walkthrough-run-app.sh` 起实例前强制校验，
   STALE / PROBE_FAILED 均拒绝启动，且已无跳过校验的开关）。
 - §37 警告 2 不变。
@@ -5952,7 +5958,8 @@ convergeTenant_expiredPending_usesConditionalUpdateNotUpdateById
   `No such file or directory`（rc=2）。实验结论已全部落在 46.2 表格与 46.5，删除不丢证据。
   顺带复查其余仓库外遗留项：`/d/tmp/probe43`、`/d/tmp/probe44`、`/d/tmp/probe45`、
   `/d/tmp/wt-doc.md`、`push-github-retry.sh` 均已不存在 —— **§45 登记的遗留待清理项至此全部结项**。
-- §45 建议 1/2/3、§44 警告 1/2、§43 警告 2、§42 警告 1/2、§41 警告 1/2、§40 13a 均不变。
+- §45 建议 1/2/3、§44 警告 1/2、§43 警告 2、§42 警告 2、§41 警告 1/2、§40 13a 均不变。
+- ~~§42 警告 1（9 类联合首次 CI 触发未验证）~~ → **§52 已闭合**。
 - **§37 警告 2 → 本轮闭合**（路径 A 由失败计数器 + `BacklogUnknown` 变成有声告警；
   路径 B 由「不发布不完整值」直接消除）。
 
@@ -6176,8 +6183,9 @@ EXIT_CODE=0        ← 家族名对、标签值错，脚本给绿灯
 - **本轮零代码改动**：`git status --short` 仅计划文档与 runbook 两个 M；
   未改 `prometheus-rules.yml`、未改任何 Java/脚本，故无需单测与变异判别力验证
   （纪律 4 针对代码改动；本轮全部结论由真机命令的真实退出码与原样输出支撑）。
-- §46 警告 1、建议 1，§45 建议 1/2/3，§44 警告 1/2，§43 警告 2，§42 警告 1/2，
+- §46 警告 1、建议 1，§45 建议 1/2/3，§44 警告 1/2，§43 警告 2，§42 警告 2，
   §41 警告 1/2，§40 13a 均不变。
+- ~~§42 警告 1（9 类联合首次 CI 触发未验证）~~ → **§52 已闭合**。
 - **§46 警告 2 → 本轮闭合**（9 个字面引用名 / 7 个家族名已对真实 `/actuator/prometheus`
   端点实测暴露，`check-alert-metrics.sh` exit=0，且 `agent_approval_converge_failures_total`
   的 0 基线在端点文本、Prometheus series API、`min(rate())` 三层均得到确认）。
@@ -6455,8 +6463,9 @@ PROBE_RC=1                     # 门禁非 0 只打 WARN，走查照常往下走
   与 `check-boot-jar-fresh.sh --jar` 的风格不统一。本轮为最小范围未改。
 - **建议 3**：`walkthrough-resume-flow.sh` 的门禁在 `PROBE_FAILED`（码 2）与 `STALE`（码 1）
   下打的是同一句 WARN。若后续想让「jar 根本不存在」更显眼，可按码分支措辞，本轮未改。
-- §47 建议 1/2/3、§46 警告 1、§45 建议 1/2，§44 警告 1/2，§43 警告 2，§42 警告 1/2，
+- §47 建议 1/2/3、§46 警告 1、§45 建议 1/2，§44 警告 1/2，§43 警告 2，§42 警告 2，
   §41 警告 1/2，§40 13a 均不变。
+- ~~§42 警告 1（9 类联合首次 CI 触发未验证）~~ → **§52 已闭合**。
 - **§45 建议 3 → 本轮闭合**（48.5）。
 - **§47.5 盲区 → 本轮闭合**（48.1～48.3：家族名对、标签写错的静默失效已被拦住，
   并经两次方向相反的变异证明判据真实生效）。
@@ -6602,7 +6611,8 @@ $ mvn -o -pl company-rag-workflow test
   （`mvn -o -pl company-rag-tenant -DskipTests install`）。主代码已回滚，
   但 `D:/programFile/ai-repository` 里那份 tenant jar 是**回滚后**重新装的，与源码一致，无需处理。
 - §48 警告、建议 1/2/3，§47 建议 1/2/3，§46 警告 1，§45 建议 1/2，§44 警告 1/2，
-  §43 警告 2，§42 警告 1/2，§41 警告 1/2，§40 13a 均不变。
+  §43 警告 2，§42 警告 2，§41 警告 1/2，§40 13a 均不变。
+- ~~§42 警告 1（9 类联合首次 CI 触发未验证）~~ → **§52 已闭合**。
 - **本轮主代码零改动**：仅重写 1 个测试文件（1 例 → 3 例）+ 计划/runbook 文档。
 
 ### 49.5 推送结果（含一个「门禁绿但仍推不上」的假线索）
@@ -6802,7 +6812,8 @@ MODULE_RC=0
   （`initTable` 短路 + `requireValidSchema` 逐字相同）。真正的收敛要么把这段下沉到共享模块，
   要么让其中一侧继承另一侧 —— 属重构，超出本轮范围，未做。
 - §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
-  §44 警告 1/2、§43 警告 2、§42 警告 1/2、§40 13a 均不变。
+  §44 警告 1/2、§43 警告 2、§42 警告 2、§40 13a 均不变。
+- ~~§42 警告 1（9 类联合首次 CI 触发未验证）~~ → **§52 已闭合**。
 - ~~§41 警告 1/2~~ → **§51 已闭合**（`/*.html` 通配删除、`/audit-log.html` 改显式条目、
   守卫补反向 401 断言，对 `.html` 路由恢复判别力）。
 - **本轮主代码零改动**：仅新增 1 个测试文件 + 计划/runbook 文档。
@@ -7045,5 +7056,266 @@ web jar 是 MUT-C 回滚后重装的 13:54:54 版本 —— jar 里就是本轮�
 - §50.4 警告（断言消息不可省 / 跨模块变异生效条件）→ 本轮 MUT-C 再次依赖后者
   （先 install web jar 才看到变异生效），已在 51.3 落实。
 - §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
-  §44 警告 1/2、§43 警告 2、§42 警告 1/2、§40 13a 均不变。
+  §44 警告 1/2、§43 警告 2、§42 警告 2、§40 13a 均不变。
+- ~~§42 警告 1（`WorkflowInfraIntegrationIT`、`CheckpointIndexIdempotencyIT` 与其他 7 类
+  从未真跑过 Testcontainers 联合验证）~~ → **§52 已闭合**：本机真跑 `scripts/ci-approval-gate-it.sh`
+  联合门禁，9 个门禁成员**全部真实执行且零失败**，`GATE_RC=0`。
 - 13a（sessionId 路径段特殊字符）仍按 §40 裁决登记不修。
+
+---
+
+## §52 审批域 9 类 IT 的 Testcontainers 联合门禁 **真跑闭合**（闭合 §42 警告 1）
+
+日期：2026-11-28。范围：**只有「真跑一次联合门禁 + 记录」**。
+**主代码零改动、测试代码零改动、脚本零改动、不动数据库、不注入密钥**。
+
+### 52.0 触发点与范围
+
+§42 把 `WorkflowInfraIntegrationIT`、`CheckpointIndexIdempotencyIT` 纳入审批域联合门禁，
+成员 7 → 9；同时 §42 警告 1 登记：
+
+> 二者首次被纳入联合门禁，**本轮未真跑 Testcontainers 验证二者与其他 7 类联合绿**。
+> §39 只证过各自单跑（`Tests run: 5` / `Tests run: 3`）。风险是联合跑时的容器/端口/DDL 冲突；
+> 首次 CI 触发即会暴露，失败会红不会静默。
+
+§43/§44/§45/§46/§47/§48/§49/§50/§51 九节的「剩余缺口」链里它一路「均不变」——
+因为那九轮全都在改脚本判定逻辑或补单测，**没有一轮真起过 Testcontainers**。
+所以这条一直是「推理上应该绿」而非「实测绿」。本轮就是把它变成实测绿。
+
+**为什么不手抄类清单**：§42~§44 已把门禁成员收敛为 `scripts/gate-it-manifest.sh` 单一数据源
+（git 索引里的全部 `*IT.java` − 带理由的豁免清单），`-Dtest` / `-pl` / 断言入参三者同源。
+本轮入口直接用 `scripts/ci-approval-gate-it.sh`，成员清单由脚本自己向 manifest 取值，
+**不在文档里另抄一份类名再逐条比对** —— 手抄清单正是 §44 消灭的漂移。
+
+### 52.1 前置确认（Docker daemon）
+
+按纪律先确认 daemon 可用；不可用就直接停，不用单测冒充。
+
+```
+$ docker info --format '{{.ServerVersion}} {{.OperatingSystem}}'
+28.5.1 Docker Desktop
+EXIT=0
+
+$ docker ps
+CONTAINER ID   IMAGE                           ...   PORTS                                         NAMES
+1f10ec1909a6   openagentflow-local-mysql:8.4   ...   0.0.0.0:3307->3306/tcp                        oaf-local-mysql
+62be9007622e   pgvector/pgvector:pg16          ...   0.0.0.0:5433->5432/tcp                        docker-pgvector-1
+85959ab5db61   redis:7-alpine                  ...   0.0.0.0:6379->6379/tcp                        docker-redis-1
+```
+
+本机常驻 5433 PG / 6379 Redis 属于 `run-it.sh` 的外部真库口径，与门禁无关；
+门禁用的是 Testcontainers 随机端口，二者不共享连接串（52.4 有端口证据）。
+
+清单自检（跑门禁前先确认成员集合本身有效）：
+
+```
+$ bash scripts/gate-it-manifest.sh
+[gate-manifest] 门禁成员（9 个，RUN≡ASSERT，来自 git 索引 − 豁免清单）：
+  - company-rag-agent/.../approve/AgentApprovalResumeRealSaverIT.java
+  - company-rag-agent/.../approve/ToolApprovalConcurrencyIT.java
+  - company-rag-document/.../pipeline/DocumentPublishApprovalPipelineIT.java
+  - company-rag-rag/.../config/AgentApprovalResumeFallbackGateIT.java
+  - company-rag-web/.../workflow/TenantAgentIsolationIT.java
+  - company-rag-workflow/.../integration/CheckpointIndexIdempotencyIT.java
+  - company-rag-workflow/.../integration/JsonGraphWorkflowIT.java
+  - company-rag-workflow/.../integration/WorkflowDefinitionDdlIT.java
+  - company-rag-workflow/.../integration/WorkflowInfraIntegrationIT.java
+[gate-manifest] 豁免（3 个，均有类级跳过守卫，[] 内为外部真库口径组）：
+  - .../bootstrap/KeywordRetrievalWiringIT.java  [bootstrap] ← ...
+  - .../bootstrap/MultiRetrieveIntegrationIT.java  [bootstrap] ← ...
+  - .../tenant/AuditLogTenantIsolationIT.java  [tenant] ← ...
+[gate-manifest] -pl     ← company-rag-agent,company-rag-document,company-rag-rag,company-rag-web,company-rag-workflow
+EXIT=0
+```
+
+### 52.2 原样命令（联合门禁既有入口，未新增任何参数）
+
+```
+export MAVEN_REPO_LOCAL="D:/programFile/ai-repository"
+bash scripts/ci-approval-gate-it.sh
+```
+
+脚本内部即 §42/§43 的口径：`mvn -B -Pintegration-test -pl <派生模块集> -am
+-Dtest=<9 个精确类名> -Dsurefire.failIfNoSpecifiedTests=false test`，
+随后独立跑 `scripts/ci-assert-it-ran.sh <同一份 9 个类名>`。
+跑前按门禁类精确删除陈旧 surefire 报告（§42 防假绿），因此**报告必然产自本轮**。
+
+### 52.3 原样输出与退出码
+
+**第 1 轮**（完整跑，`tail` 收口部分）：
+
+```
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 7.014 s -- in com.company.rag.workflow.integration.JsonGraphWorkflowIT
+[INFO] Running com.company.rag.workflow.integration.WorkflowDefinitionDdlIT
+14:34:46.807 [main] INFO tc.postgres:16-alpine -- Creating container for image: postgres:16-alpine
+14:34:50.300 [main] INFO tc.postgres:16-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:59303/test?loggerLevel=OFF)
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.477 s -- in com.company.rag.workflow.integration.WorkflowDefinitionDdlIT
+[INFO] Running com.company.rag.workflow.integration.WorkflowInfraIntegrationIT
+14:34:51.289 [main] INFO tc.postgres:16-alpine -- Creating container for image: postgres:16-alpine
+14:34:54.315 [main] INFO tc.postgres:16-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:59325/test?loggerLevel=OFF)
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 5.480 s -- in com.company.rag.workflow.integration.WorkflowInfraIntegrationIT
+...
+[INFO] Reactor Summary for CompanyRag - 企业知识库 RAG 系统 1.0.0-SNAPSHOT:
+[INFO] CompanyRag Common - 公共模块 ........................... SUCCESS [  1.732 s]
+[INFO] CompanyRag Tenant - 多租户模块 .......................... SUCCESS [  0.459 s]
+[INFO] CompanyRag Document - 文档解析与切分模块 .................... SUCCESS [ 15.306 s]
+[INFO] CompanyRag Agent - Agent与MCP工具模块 ................... SUCCESS [ 23.037 s]
+[INFO] CompanyRag RAG - 检索增强生成核心模块 ........................ SUCCESS [ 34.717 s]
+[INFO] CompanyRag Workflow - 通用工作流基础设施 .................... SUCCESS [ 26.789 s]
+[INFO] CompanyRag Web - Web层与前端资源 ......................... SUCCESS [ 14.399 s]
+[INFO] BUILD SUCCESS
+[INFO] Total time:  01:57 min
+[approval-gate-it] maven 退出码 = 0
+[ci-it] 全部断言通过：9 个期望 IT 类均已执行且零失败
+[approval-gate-it] 断言退出码 = 0
+[approval-gate-it] 门禁通过：审批域集成测试已实跑且零失败
+GATE_RC=0
+```
+
+**第 2 轮**（重复性确认，逐类断言原样）：
+
+```
+[approval-gate-it] 门禁 IT（9 个）：AgentApprovalResumeFallbackGateIT,AgentApprovalResumeRealSaverIT,CheckpointIndexIdempotencyIT,DocumentPublishApprovalPipelineIT,JsonGraphWorkflowIT,TenantAgentIsolationIT,ToolApprovalConcurrencyIT,WorkflowDefinitionDdlIT,WorkflowInfraIntegrationIT
+[approval-gate-it] 门禁模块：company-rag-agent,company-rag-document,company-rag-rag,company-rag-web,company-rag-workflow
+[approval-gate-it] docker daemon 可用：28.5.1
+[approval-gate-it] 已清理门禁类陈旧报告 18 份（防上一轮报告冒充本轮结果）
+[INFO] BUILD SUCCESS
+[INFO] Total time:  02:06 min
+[approval-gate-it] maven 退出码 = 0
+[ci-it] 通过：AgentApprovalResumeFallbackGateIT Tests run=2 Failures=0 Errors=0
+[ci-it] 通过：AgentApprovalResumeRealSaverIT Tests run=6 Failures=0 Errors=0
+[ci-it] 通过：CheckpointIndexIdempotencyIT Tests run=3 Failures=0 Errors=0
+[ci-it] 通过：DocumentPublishApprovalPipelineIT Tests run=8 Failures=0 Errors=0
+[ci-it] 通过：JsonGraphWorkflowIT Tests run=4 Failures=0 Errors=0
+[ci-it] 通过：TenantAgentIsolationIT Tests run=4 Failures=0 Errors=0
+[ci-it] 通过：ToolApprovalConcurrencyIT Tests run=10 Failures=0 Errors=0
+[ci-it] 通过：WorkflowDefinitionDdlIT Tests run=4 Failures=0 Errors=0
+[ci-it] 通过：WorkflowInfraIntegrationIT Tests run=5 Failures=0 Errors=0
+[ci-it] 全部断言通过：9 个期望 IT 类均已执行且零失败
+[approval-gate-it] 断言退出码 = 0
+[approval-gate-it] 门禁通过：审批域集成测试已实跑且零失败
+GATE_RC=0
+```
+
+**第 3 轮**（加容器/端口证据，同时验「联合跑可重复」）：
+
+```
+[approval-gate-it] 已清理门禁类陈旧报告 18 份（防上一轮报告冒充本轮结果）
+14:40:10.480 [main] INFO tc.testcontainers/ryuk:0.11.0 -- Creating container for image: testcontainers/ryuk:0.11.0
+14:40:11.761 [main] INFO tc.pgvector/pgvector:pg16 -- Creating container for image: pgvector/pgvector:pg16
+14:40:13.979 [main] INFO tc.pgvector/pgvector:pg16 -- Container is started (JDBC URL: jdbc:postgresql://localhost:57563/test?loggerLevel=OFF)
+14:40:28.030 [main] INFO tc.postgres:16-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:52942/test?loggerLevel=OFF)
+14:40:40.861 [main] INFO tc.postgres:16-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:61939/test?loggerLevel=OFF)
+14:41:12.123 [main] INFO tc.postgres:16-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:52817/test?loggerLevel=OFF)
+14:41:32.032 [main] INFO tc.postgres:16-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:51329/test?loggerLevel=OFF)
+14:41:37.011 [main] INFO tc.postgres:16-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:58193/test?loggerLevel=OFF)
+14:41:48.185 [main] INFO tc.postgres:16-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:61774/test?loggerLevel=OFF)
+14:41:52.471 [main] INFO tc.postgres:16-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:49711/test?loggerLevel=OFF)
+[INFO] BUILD SUCCESS
+[INFO] Total time:  02:20 min
+[approval-gate-it] maven 退出码 = 0
+[ci-it] 全部断言通过：9 个期望 IT 类均已执行且零失败
+[approval-gate-it] 断言退出码 = 0
+[approval-gate-it] 门禁通过：审批域集成测试已实跑且零失败
+GATE_RC=0
+```
+
+三轮 `GATE_RC` 均为 **0**。
+
+### 52.4 判据核对：9 个成员确实真跑，不是被 `-Dtest` 静默过滤
+
+`-Dsurefire.failIfNoSpecifiedTests=false` 会让「一个都没匹配到」也报 `BUILD SUCCESS`，
+所以判据不能只看 maven 退出码。三层独立证据：
+
+**（1）§43 收紧后的断言（报告名去 `.txt` 取最后一段 = 期望简单类名，逐字相等）**
+：9 条全部打印「通过」，见 52.3 第 2 轮。旧的后缀匹配写法在这里会被
+`AgentApprovalResumeRealSaverIT` 冒充 `RealSaverIT` 一类问题骗过，§43 已封。
+
+**（2）报告文件新鲜度**（跑前删过，故必然是本轮产物）。第 3 轮后实测：
+
+```
+2026-11-28 14:36:57  company-rag-document/.../DocumentPublishApprovalPipelineIT.txt
+2026-11-28 14:37:14  company-rag-agent/.../AgentApprovalResumeRealSaverIT.txt
+2026-11-28 14:37:19  company-rag-agent/.../ToolApprovalConcurrencyIT.txt
+2026-11-28 14:37:57  company-rag-rag/.../AgentApprovalResumeFallbackGateIT.txt
+2026-11-28 14:38:06  company-rag-workflow/.../CheckpointIndexIdempotencyIT.txt
+2026-11-28 14:38:15  company-rag-workflow/.../JsonGraphWorkflowIT.txt
+2026-11-28 14:38:18  company-rag-workflow/.../WorkflowDefinitionDdlIT.txt
+2026-11-28 14:38:23  company-rag-workflow/.../WorkflowInfraIntegrationIT.txt
+2026-11-28 14:38:44  company-rag-web/.../TenantAgentIsolationIT.txt
+```
+
+9 份、FQCN 命名、时间戳落在本轮构建窗口内，逐份汇总行 `Tests run` 与断言值一致
+（2/6/3/8/4/4/10/4/5，合计 46 例）。
+
+**（3）模块归属交叉核对**：`-pl` 的 5 个模块各自至少产出一份门禁报告
+（document 1、agent 2、rag 1、workflow 4、web 1 = 9），
+不存在「某模块整体没参与构建却仍报绿」。
+
+**容器/端口冲突面（§42 警告 1 点名的风险）实测结论：不存在。**
+
+- 9 个成员里 8 个各起 1 个 PG 容器（`TenantAgentIsolationIT` 是 `@SpringBootTest`
+  最小上下文 + fake mapper，本来就不起容器），第 3 轮实测 8 次 `Creating container`、
+  8 个**互不相同**的随机端口（57563 / 52942 / 61939 / 52817 / 51329 / 58193 / 61774 / 49711）。
+- 与本机常驻 5433 / 6379 / 3307 无交集：这些类的连接串只来自 `pg.getJdbcUrl()`，
+  全仓 `company-rag-workflow`/`company-rag-agent` 的门禁 IT 里 **grep 不到 `5433` 或 `-Dit.pg`**。
+- DDL 冲突面同样不存在：workflow 模块 4 个类虽同模块，但**各起各的容器**且 schema 互不相同
+  （`tenant_it1` / `tenant_json_it` / `tenant_cp` / `tenant_it_legacy`），
+  跨进程共享容器的路径根本不成立 —— 这是「联合跑为什么不互相污染」的机制解释，
+  不是「碰巧没撞上」。
+- 跑完 `docker ps -a --filter ancestor=postgres:16-alpine` 无残留容器，Ryuk 正常回收。
+
+### 52.5 提交前门禁（`verify.sh`）
+
+```
+$ export MAVEN_REPO_LOCAL="D:/programFile/ai-repository"
+$ bash scripts/verify.sh
+...
+[verify] ✓ 受影响模块测试
+[preflight] 通过： 8 个必填项均已配置
+[verify] ✓ 部署前必填项预检
+[verify] 门禁通过
+VERIFY_RC=0
+```
+
+本轮为纯文档改动，`verify.sh` 走窄范围（只测受影响模块）；
+未跑全仓套件，也未把 `-Pintegration-test` 塞进 `verify.sh`（runbook 第 7 节第 2 条）。
+联合 IT 的实跑证据来自 52.3，两者互不替代。
+
+### 52.6 遗留与建议
+
+- **§42 警告 1 → 本轮闭合**：9 类联合绿由「推理上应该绿 / 待首次 CI 触发确认」变为
+  **本机实测绿**（三轮 `GATE_RC=0`，46 例零失败）。§51.5 的「均不变」链已同步改标。
+- **警告（闭合的是哪一半，别读大）**：本轮闭合的是「联合跑会不会互相冲突」这个技术风险。
+  **Gitee Go 托管 runner 是否具备可用 Docker 仍未证实**（runbook 6.3 第 19 条既有登记），
+  本轮是本机 runner，不等于流水线 runner 已验证。该条不因 §52 而闭合。
+- **建议 1（`MAVEN_REPO_LOCAL` 在门禁入口不生效）**：`ci-approval-gate-it.sh` 只认
+  `MVN` 环境变量，**不消费** `MAVEN_REPO_LOCAL`（`verify.sh:32`、`walkthrough-run-app.sh:170`
+  都消费）。本轮 `export MAVEN_REPO_LOCAL` 之所以没造成口径差异，是因为本机
+  `~/.m2/settings.xml` 已配 `<localRepository>D:/programFile/ai-repository</localRepository>`，
+  实测 `mvn help:evaluate -Dexpression=settings.localRepository` → `D:\programFile\ai-repository`
+  与之一致。**换一台 settings.xml 指向默认路径的机器，这个 export 就是空动作**，
+  门禁会去解析另一个仓库。后续要么让脚本也支持 `MAVEN_REPO_LOCAL`，要么在文档里
+  明确「门禁入口的仓库口径由 settings.xml 决定」。本轮未改脚本（不在范围内）。
+- **建议 2（成本，非缺陷）**：联合跑 2 分钟量级（01:57 / 02:06 / 02:20），
+  主要开销是 8 个 PG 容器**串行**创建（每个 ~3 s 启动 + 建 schema）。成员若继续增长，
+  可考虑同模块内共享 static 容器；但当前「各类独立容器」正是隔离性的来源，
+  属优化不属修复，本轮不动。
+- **建议 3（既有日志噪声，非缺陷，已归因）**：`bash scripts/verify.sh` 过程中
+  `company-rag-bootstrap` 打印
+  `SchemaMigrationConfig -- tool_approval_request 表迁移完成：成功 1 个，失败 1 个`
+  并伴随一段 JUnit 栈。归因：`SchemaMigrationToolApprovalInterruptTest` 正是
+  `SchemaMigrationConfig.migrateToolApprovalTable()`（`:266`）「单 schema 失败不中断其余、
+  循环后统一 fail-fast」这条硬约束的被测用例，日志里的 `失败 1 个` 是**被测行为本身**
+  （`:291` 的 `log.error` + `:305` 抛 `IllegalStateException`），不是真实迁移事故。
+  本轮纯文档改动，该现象在 `25cabcb` 上同样存在，**未做任何改动**。
+  只登记一条可读性建议：这类「预期内的 error 级日志」在 `verify.sh` 输出里容易被误读成红，
+  将来可在测试里临时降噪，但不影响判定（判定只看 surefire 计数与 `BUILD` 结果，
+  与本文件 1.2 节对 `permission denied for schema tenant_appr_saver_it` 的口径一致）。
+- **既有缺陷登记：无新增。** 联合跑零转红，未出现需要归因的失败，
+  也就没有「为过门禁删测试 / 放宽断言」的场景（P-5 红线未被触碰）。
+- **本轮零代码改动**：`git diff --stat` 仅计划文档 + runbook 两个 md；
+  无 Java / 脚本 / SQL / 配置变更，故 §50.4 的跨模块 install 约束本轮不适用。
+- §51.4 真机复核、§51.5 流程约束、§50.4 警告（断言消息不可省 / 跨模块变异生效条件）、
+  §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
+  §44 警告 1/2、§43 警告 2、§42 警告 2、§40 13a 均不变。

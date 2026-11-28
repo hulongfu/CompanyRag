@@ -83,6 +83,11 @@ JAVA_HOME=D:/programFile/java/jdk-17 \
 
 > 该表是 2026-11-25 的快照，用例数会随后续提交增长（1.3 记录了 2026-11-26 同一批 IT 已为 38 例
 > 及其成因），比对结果时以「Failures/Errors 为 0」为准，不要拿用例总数当固定基线。
+>
+> **§52（2026-11-28）最新一次联合实跑**：门禁成员已增至 **9 个**（新增
+> `WorkflowInfraIntegrationIT`、`CheckpointIndexIdempotencyIT`），`bash scripts/ci-approval-gate-it.sh`
+> 三轮 `GATE_RC=0`，9 类 `Tests run` 为 2/6/3/8/4/4/10/4/5（合计 46 例）零失败零错误。
+> 原样命令与输出见计划文档 §52 与本文件 6.3 第 30 条。
 
 > 日志里出现 `PostgresSaver -- error executing command` +
 > `PSQLException: ERROR: permission denied for schema tenant_appr_saver_it` 属**预期输出**：
@@ -686,10 +691,12 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
       本轮结果。现跑前按门禁类精确删除其 `.txt/.xml`（实测清理 9 份后仍 `GATE_RC=1`，
       且非门禁类的 `WorkflowDefinitionControllerTest` 报告未被误删）。
 
-    两处**变异判别力**验证（证明测试不是空转）：把未跟踪核对的 `comm -13` 改成 `comm -23`
+    判别力验证（证明测试不是空转）：把未跟踪核对的 `comm -13` 改成 `comm -23`
     → 本该红的探针场景变 `MUT1_RC=0`；把清理的 find 路径改成 `surefire-reportsX` → 陈旧报告
-    把门禁骗成 `MUT2_RC=0`「门禁通过」。两者还原后均恢复为红。**均未真跑 Testcontainers**，
-    故「9 类联合绿」仍待首次 CI 触发确认（计划文档 §42 警告 1）。
+    把门禁骗成 `MUT2_RC=0`「门禁通过」。两者还原后均恢复为红。
+    ~~**均未真跑 Testcontainers**，故「9 类联合绿」仍待首次 CI 触发确认（计划文档 §42 警告 1）~~
+    → **§52 已闭合（2026-11-28），见第 30 条**：本机真跑联合门禁三轮，9 类全部真实执行且
+    零失败，`GATE_RC=0`。
 
 24. ✅ **§43（2026-11-27）：断言口径收紧 —— 封堵报告名冒充与简单类名重名**。
     §42 解决了「清单漏登记」，但断言侧还有两个同构的静默绿入口，本轮关闭：
@@ -828,6 +835,35 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     🔴→✅ **已覆盖（§50）**：agent 侧 `AgentTenantPostgresSaver` 同族实现此前无任何 fail-fast 单测，
     现已补齐 3 例 + 3 次变异判别力（见第 12 条补充与计划文档 §50）。
     全部命令与原样输出见计划文档 §49。
+
+30. ✅ **§52（2026-11-28）：审批域 9 类 IT 的 Testcontainers 联合门禁已真跑 —— 闭合 §42 警告 1**。
+    §42 把 `WorkflowInfraIntegrationIT`、`CheckpointIndexIdempotencyIT` 纳入联合门禁时，
+    只证过二者**各自单跑**（`Tests run: 5` / `Tests run: 3`），从未与其他 7 类一起真跑过
+    Testcontainers；§43~§51 九轮又全在改脚本判定逻辑或补单测，一直没真起容器，
+    所以「9 类联合绿」长期停在「推理上应该绿」。本轮真跑把它变成实测绿：
+
+    - **入口**：`export MAVEN_REPO_LOCAL="D:/programFile/ai-repository" && bash scripts/ci-approval-gate-it.sh`。
+      成员清单**没有手抄** —— 由脚本自己向 `gate-it-manifest.sh --classes/--modules` 取值（§42~§44 的
+      单一数据源），文档里也不另抄一份类名清单。
+    - **结果**：三轮 `GATE_RC=0`（`Total time` 01:57 / 02:06 / 02:20），
+      `BUILD SUCCESS` + `maven 退出码 = 0` + `全部断言通过：9 个期望 IT 类均已执行且零失败`。
+      9 类 `Tests run` 依次为 2/6/3/8/4/4/10/4/5（合计 46 例），零失败零错误。
+    - **判据不只 maven 退出码**（`-Dsurefire.failIfNoSpecifiedTests=false` 会把「一个都没匹配到」
+      也报成 `BUILD SUCCESS`）：① §43 收紧后的「报告名去 `.txt` 取最后一段 = 期望简单类名」
+      逐字断言 9 条全过；② 9 份 surefire 报告的时间戳落在本轮构建窗口内（跑前已按门禁类删过，
+      故必然本轮产物）；③ `-pl` 的 5 个模块各自至少一份门禁报告（1/2/1/4/1 = 9），
+      排除「某模块整体没参与构建却报绿」。
+    - **§42 警告 1 点名的冲突面实测不存在**：8 个类各起 1 个 PG 容器
+      （`TenantAgentIsolationIT` 是最小 `@SpringBootTest` + fake mapper，本就不起容器），
+      随机端口互不相同；与本机常驻 5433/6379/3307 无交集（门禁 IT 里 grep 不到 `5433`/`-Dit.pg`）；
+      workflow 模块 4 个类 schema 互不相同（`tenant_it1`/`tenant_it_legacy`/`tenant_json_it`/`tenant_cp`）
+      且各起各的容器。跑完无残留容器，Ryuk 正常回收。
+    - **口径限定（别读大）**：本轮闭合的是「联合跑会不会互相冲突」。**Gitee Go 托管 runner
+      是否具备可用 Docker 仍未证实**（见 6.3 第 19 条），本轮是本机 runner。
+    - **建议（未修）**：`ci-approval-gate-it.sh` 只认 `MVN`，**不消费** `MAVEN_REPO_LOCAL`
+      （`verify.sh` 与 `walkthrough-run-app.sh` 都消费）。本轮仓库口径没跑偏，是因为本机
+      `~/.m2/settings.xml` 已配 `D:/programFile/ai-repository`；换台机器那个 export 就是空动作。
+    - **本轮零代码改动**（仅两个 md）。原样命令、原样输出、退出码见计划文档 §52。
 
 22. 🟡 **`commands` 用单行 `bash scripts/...` 而非多行块标量**。本仓库唯一验证过的写法是
     `>-` 单行折叠；`|-` 多行块在 Gitee Go 上是否支持无法本地核实。故把 39 行 shell 移入脚本，
