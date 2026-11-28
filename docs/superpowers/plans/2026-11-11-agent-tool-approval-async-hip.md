@@ -7316,6 +7316,177 @@ VERIFY_RC=0
   也就没有「为过门禁删测试 / 放宽断言」的场景（P-5 红线未被触碰）。
 - **本轮零代码改动**：`git diff --stat` 仅计划文档 + runbook 两个 md；
   无 Java / 脚本 / SQL / 配置变更，故 §50.4 的跨模块 install 约束本轮不适用。
+
+## §53 首次 push 后核实 `approval-gate-it` 的真实结局：**该 stage 从未执行**（Gitee Go 加载的是另一份 YAML）
+
+日期：2026-11-28。范围：**只有「登录平台核实真实结局 + 登记」**。
+**主代码零改动、测试代码零改动、脚本零改动、YAML 零改动、不动数据库、不注入密钥**。
+
+### 53.0 触发点与范围
+
+runbook 6.3 第 19 条登记了一条 🔴 未证实前提：
+
+> 🔴 **落地前提未经证实：Gitee Go runner 是否提供 docker daemon**。……
+> **首次 push 到 main 后必须去流水线日志确认该 stage 的真实结局**，不要假设它已经生效。
+
+`5146d1d`（§52）推送到 `gitee main` 后，本轮去执行这条「必须确认」。
+任务书给的是三种结局（a 成功 / b 因无 Docker 红 / c 根本没执行）+ 对应处置。
+
+**上一轮的错误结论必须先记账**：本轮之前的一次取证得出「分支 main 暂无流水线、
+`pipelineCount: 0`、平台没加载任何流水线」，并据此判定结局 (c)。
+**该结论的观测通道不可信**——那些请求全部返回 `{"code":401,"msg":"请先登录!"}`，
+页面渲染的是未登录兜底态。用户直接贴出真实构建日志推翻了它：流水线**确实被触发过**。
+教训：**控制台类页面任何「空/无数据」结论，必须先确认已登录且接口 `code:0`；
+401 响应的页面渲染结果不能当证据。**
+
+### 53.1 取证：登录态下的平台事实
+
+登录 `gitee.com` 后，同源 `fetch` 平台接口（`credentials:'include'`），`code:0`：
+
+```
+GET https://go-api.gitee.com/LongHuDaoChang/CompanyRag/gitee-go/ipipe/rest/v5/pipelines?ref=main
+{
+  "code": 0,
+  "count": 1,
+  "files": ["流水线 -202607241741.yml"],
+  "stages": [
+    { "name": "Maven 构建与测试", "jobs": ["maven-build"] },
+    { "name": "Docker 镜像构建",  "jobs": ["build-docker-example"] }
+  ],
+  "rawHasGate": false,
+  "rawHasScript": false
+}
+```
+
+`rawHasGate` / `rawHasScript` 是对整个响应体做 `includes('approval-gate')` /
+`includes('ci-approval-gate-it')` 的结果，**均为 false**。
+
+构建记录（点进 #273）：
+
+```
+GET .../ipipe/rest/v5/pipelines/builds/7840178
+  status        : "FAILED"
+  buildNumber   : 273
+  fileName      : "流水线 -202607241741.yml"
+  ref           : main     提交: 5146d1d
+  触发方式      : Webhook 触发   触发时间: 2026-11-28 14:53:46   持续时间: 6m29s
+  stages[0] "Maven 构建与测试" / job "maven-build"           -> FAILED
+  stages[1] "Docker 镜像构建"  / job "build-docker-example"  -> INIT（待执行，未跑）
+```
+
+平台侧只有 **2 个 stage**，`approval-gate-it` 不在其中。
+该响应里 `approval-gate-it` 字符串确实出现过 4 处，但逐路径反查后**全部是 commit message 文本**
+（`data.sources.0.source.message`、`data.trigger.data.data.commits.0.message`、
+`head_commit.message`，以及把 message 当变量透传的 `…inParams.25.value`），
+**没有一处是 stage 定义**。
+
+失败 stage 的实际命令（平台参数原样）：
+
+```
+COMMAND = "mvn clean package -B -DexcludedGroups=integration-test -Dsurefire.failIfNoSpecifiedTests=false"
+PLUGIN_JDK_VERSION = 17,  PLUGIN_MAVEN_VERSION = 3.9.9
+PLUGIN_ARTIFACT_BUILD_PATH = [{"name":"BUILD_ARTIFACT","path":["./company-rag-bootstrap/target/*.jar"]}]
+```
+
+即：平台执行的是 `.workflow/流水线 -202607241741.yml` 里那条命令，
+**`scripts/ci-approval-gate-it.sh` 从未被调用**（该脚本只存在于未被加载的 `.gitee/workflows/ci.yml`）。
+
+### 53.2 那 6m29s 的红，红在哪
+
+`maven-build` 的 step 日志（`log-server/v1/logs?…stepUuid=main-303823dd…`，7011 行）末尾原样：
+
+```
+[ERROR] Failures:
+[ERROR]   ExecuteToolTest.largeOutput_returnsTruncatedHead_notTimeout:462 应保留输出头部：命令执行失败：Cannot run program "cmd.exe": error=2, No such file or directory ==> expected: <true> but was: <false>
+[ERROR]   ExecuteToolTest.nonZeroExit_keepsFailurePrefix:482 失败文案契约不得变化，实际=命令执行失败：Cannot run program "cmd.exe": error=2, No such file or directory ==> expected: <true> but was: <false>
+[ERROR]   ExecuteToolTest.smallOutput_returnedVerbatim_withNoMarker:475 未超限输出必须逐字节不变（回归保护） ==> expected: <hello-world> but was: <命令执行失败：Cannot run program "cmd.exe": error=2, No such file or directory>
+[ERROR]   ExecuteToolTest.testResolveWorkingDirectory_AgentSkillsForm:386 expected: not <null>
+[ERROR] Tests run: 368, Failures: 4, Errors: 0, Skipped: 2
+[INFO] CompanyRag Agent - Agent与MCP工具模块 ................... FAILURE [01:21 min]
+[INFO] BUILD FAILURE
+[ERROR] Failed to execute goal ...maven-surefire-plugin:3.5.2:test (default-test) on project company-rag-agent: There are test failures.
+exit status 1
+```
+
+对照源码，4 例全是 **Windows-only 单测在 Linux runner 上必红**，与审批域、与 Docker 都无关：
+
+- `ExecuteToolTest:485-488` 的 `runCmd(...)` 把 `cmd[0] = "cmd.exe"` 写死
+  （注释原样：「走 cmd.exe 执行，只验证 runWithTimeout 的输出读取，不经过命令白名单」）。
+  Linux 容器里没有 `cmd.exe` → `java.io.IOException: error=2, No such file or directory`
+  → `largeOutput` / `smallOutput` / `nonZeroExit` 三例的断言输入直接变成失败文案。
+- `ExecuteToolTest:383` `skillToolForResolve("D:/tmp/CompanyRag/agent_skills")` 把**本机绝对路径**写死
+  → Linux 上该路径不存在 → `resolveWorkingDirectory` 返回 null → `assertNotNull` 红。
+
+**顺带确立一条重要新事实**：Gitee Go 托管 runner 是 **Linux**
+（工作区 `/root/workspace/LongHuDaoChang/CompanyRag`，root 身份，`error=2` 找不到 `cmd.exe`）。
+
+### 53.3 结局判定：任务书三选项都不完全对，是 (c) 为主 + 一次无关的红
+
+- **不是 (a)**：stage 没成功，连执行都没执行。
+- **不是 (b)**：红的原因**不是**「runner 无 Docker」。门禁脚本根本没被调用，
+  它的 `command -v docker` / `docker info` 两道探测**一行都没执行**。
+  所以 🔴「runner 是否提供 docker daemon」**本轮既未被证实、也未被证伪，仍是未证实状态**。
+  （唯一新增旁证是 runner 为 Linux，但这不等于有 docker daemon——日志里没有任何 docker
+  守护进程可用/不可用的字样，只有 maven 依赖下载 `testcontainers-bom` 的 pom 记录，
+  那只是解析 BOM，不是起容器。）
+- **(c) 成立且根因明确**：`.gitee/workflows/ci.yml` **没有被 Gitee Go 加载**。
+  平台按「流水线」对象加载的是 `.workflow/流水线 -202607241741.yml`
+  （`AGILE_PIPELINE_CONF_ID = 48947327~@~main~@~流水线 -202607241741.yml`）。
+  仓库里两套定义并存、且都被 git 跟踪，是这次静默失效的直接来源。
+  这不是 YAML 写法问题（`commands: >-` 那个怀疑已排除），是**「文件放在哪、平台认哪个对象」的问题**。
+
+**为什么不能靠改 YAML 猜**：帮助文档 `pipeline/basic-config`、`quick-start`、
+`get-started-in-3-steps`、`pipeline/trigger` 本轮抓取成功，但**均未记载 YAML 的目录约定**
+（`.workflow/` vs `.gitee/workflows/`）、也没说明「一个仓库多个 YAML 时平台如何选」。
+`/pipeline/create-pipeline` 仍抓不到。所以「把 `.gitee/workflows/ci.yml` 挪到哪个目录就会被加载」
+**属于未证实推断，本轮不做**（任务书「不要改 YAML 猜」的约束成立）。
+
+### 53.4 独立安全问题（与门禁无关，但本轮顺手发现，必须登记）
+
+`.workflow/流水线 -202607241741.yml:33` 明文写死镜像仓库口令：
+
+```
+repository: registry.gitee.com/longhudaochang/company-rag
+username: LongHuDaoChang
+password: 33b59a1f781682e426be8fe3606b40ff
+tag: latest
+```
+
+风险点（必须说明，不可淡化）：
+1. 该文件**已被 git 跟踪**，口令已进入历史，**删除当前行不等于撤销泄露**，属不可逆扩散。
+2. 平台的 pipelines 接口会把 stage 参数以键值原样暴露，该口令以
+   `DOCKER_PASSWORD`（`type=PASSWORD`）的 `value` **明文回显**——等于第二次扩散。
+3. `.gitee/workflows/ci.yml` 同一段用的是 `${GITEE_USERNAME}` / `${GITEE_PASSWORD}` 占位，
+   **反而安全**；两份文件同一职责两种做法。
+
+建议（**未执行**，需仓库所有者裁决）：在镜像仓库侧**轮换**该口令 → 改用平台「通用变量 /
+凭据管理」注入 → 再决定是否需要清理 git 历史（`filter-repo` 属破坏性操作，需所有协作者同意）。
+
+### 53.5 遗留与建议
+
+- 🔴 **未证实前提保持原状**：Gitee Go 托管 runner 有无 docker daemon，**本轮没有推进**。
+  runbook 6.3 第 19 条**不能闭合**，只是把「未核实」的原因从「文档抓不到」更新为
+  「门禁 stage 根本没被平台加载，探测代码没执行」。
+- 🔴 **P-3 的「已落地」表述需要订正**：`.gitee/workflows/ci.yml` 里的 `approval-gate-it`
+  是「写了但没生效」。runbook 第 7 节第 1 条与第 6 节第 2 条的「已落地」措辞已按本轮事实改写。
+- **待用户裁决的三个候选**（本轮**不自行选定**）：
+  1. 在 Gitee Go 界面上把审批域门禁 stage **加进平台实际加载的那条流水线**
+     （即 `流水线 -202607241741.yml` 对应的流水线对象），使其真正被调度；
+  2. 或按 Gitee Go 的流水线创建流程**新建一条指向 `.gitee/workflows/ci.yml` 的流水线**，
+     并删除/归档旧的那条，消除「两套并存」；
+  3. 或放弃托管 runner，**迁自建 runner**（同时才能回答 Docker 那个问题）。
+  无论选哪条，**都不得为了凑绿灯去掉 `ci-approval-gate-it.sh` 的 Docker 探测**（P-5 红线）。
+- **另一件独立待裁决事项**：`ExecuteToolTest` 那 4 例 Windows-only 单测。
+  它们现在**每天都在把主流水线弄红**（与审批域无关）。可选：给这 4 例加 OS 守卫，
+  或把 `cmd.exe` / `D:/tmp/CompanyRag` 两处硬编码改成跨平台写法。
+  ⚠️ 注意这与 P-5 红线的边界：这里**不是**「为了让门禁变绿而放宽断言」，
+  而是「测试本身假设了特定 OS/路径」；但**改法仍需用户裁决**，本轮零改动。
+- 本轮**零代码改动**：仅计划文档 + runbook 两个 md；
+  无 Java / 脚本 / SQL / 配置 / YAML 变更，故 §50.4 的跨模块 install 约束本轮不适用。
+- §52 的联合门禁真跑结论**不受本轮影响**（那是本机 Testcontainers 实测，与平台加载哪份 YAML 无关）。
+- §51.4 真机复核、§51.5 流程约束、§50.4 警告（断言消息不可省 / 跨模块变异生效条件）、
+  §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
+  §44 警告 1/2、§43 警告 2、§42 警告 2、§40 13a 均不变。
 - §51.4 真机复核、§51.5 流程约束、§50.4 警告（断言消息不可省 / 跨模块变异生效条件）、
   §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
   §44 警告 1/2、§43 警告 2、§42 警告 2、§40 13a 均不变。

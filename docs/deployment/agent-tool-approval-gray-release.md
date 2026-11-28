@@ -464,12 +464,14 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
    ~~仓库无 CI~~ → **措辞订正（2026-11-26 实测）**：本仓库**存在** Gitee Go 流水线
    `.gitee/workflows/ci.yml`（push 到 `main` 前缀 + `v` 前缀 tag 触发），但其构建命令是
    `mvn clean package -B -DexcludedGroups=integration-test ...`，**显式排除集成测试**。
-   ~~⇒ 「灰度前必跑」目前仍是流程约束而非技术约束~~ → **P-3 已落地（2026-11-26，见 6.3）**：
-   `.gitee/workflows/ci.yml` 新增 `approval-gate-it` stage 实跑 1.2 的白名单命令。
-   **但落地程度有前提**：该 stage 依赖 runner 提供 docker daemon，而 Gitee Go 托管 runner
-   是否提供**未能在线核实**（文档抓取失败）。脚本已按「无 Docker 即 `exit 1`」实现，
-   最坏情况是流水线红、不会假绿；首次 push 后需看真实日志确认它到底跑起来了没有。
-   另：历史上 github 远端常不可达、失败即放弃不重试，故不能假设 origin 侧有兜底。
+   ~~⇒ 「灰度前必跑」目前仍是流程约束而非技术约束~~ → ~~**P-3 已落地（2026-11-26，见 6.3）**：
+   `.gitee/workflows/ci.yml` 新增 `approval-gate-it` stage 实跑 1.2 的白名单命令~~
+   → **🔴 该「已落地」表述已被推翻（2026-11-28 登录平台核实，见 6.3 第 19 条与计划文档 §53）**：
+   stage 定义**写了但从未被平台执行**——Gitee Go 实际加载的是
+   `.workflow/流水线 -202607241741.yml`（只有 Maven 构建 + Docker 镜像构建两个 stage），
+   `.gitee/workflows/ci.yml` 根本没被加载，`scripts/ci-approval-gate-it.sh` 一次都没被调用。
+   **⇒ 「灰度前必跑」至今仍只是流程约束，不是技术约束。**
+   另：历史上 github 远端常不可达、失败即放弃不重试，故也不能假设 origin 侧有兜底。
 3. **`-Pintegration-test` 是标签级放开**：任何人新增未打 `integration-test` 标签的 `*IT`，
    会进默认 `mvn test` 并尝试起容器而断构建。该约束**已由 `scripts/check-it-tags.sh` 机器校验**
    并接入 `scripts/verify.sh`（P-4 关闭），不再只靠 `pom.xml` 注释与人工遵守。
@@ -641,12 +643,20 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     document 8、agent 6 + 10、rag 2、workflow 4 + 4、web 4，`Failures/Errors/Skipped` 均为 0。
     用例数与 1.3 记录的 38 例一致，同样**不要拿用例总数当固定基线**。
 
-19. 🔴 **落地前提未经证实：Gitee Go runner 是否提供 docker daemon**。
-    Testcontainers 起真 PG 必须有 docker，而 Gitee Go 文档抓取失败（返回「附件不存在或链接已过期」），
-    无法在线核实托管 runner 的能力。**已按「宁可红、不可假绿」实现**：脚本先探
+19. 🔴 **落地前提未经证实：Gitee Go runner 是否提供 docker daemon**
+    （2026-11-28 首次 push 后已核实，**结论是「该 stage 从未执行」，Docker 问题仍未证实**，见计划文档 §53）。
+    Testcontainers 起真 PG 必须有 docker。**已按「宁可红、不可假绿」实现**：脚本先探
     `command -v docker` 再探 `docker info`，任一失败立即 `exit 1` 并打印迁移自建 runner 的提示，
-    绝不 warn 后跳过。**首次 push 到 main 后必须去流水线日志确认该 stage 的真实结局**，
-    不要假设它已经生效。
+    绝不 warn 后跳过。
+    **实测结局（登录平台取证，接口 `code:0`）**：`5146d1d` 推送后流水线 #273 确实被 Webhook 触发、
+    跑 6m29s 后 `FAILED`，但**平台加载的是 `.workflow/流水线 -202607241741.yml`（只有
+    `Maven 构建与测试` + `Docker 镜像构建` 两个 stage），`.gitee/workflows/ci.yml` 根本没被加载**，
+    `approval-gate-it` 不在平台 stage 清单里，`scripts/ci-approval-gate-it.sh` 一次都没被调用。
+    那次红是 `ExecuteToolTest` 里 4 例 Windows-only 单测在 Linux runner 上找不到 `cmd.exe` 导致的，
+    **与本门禁无关**。⇒ 因此「runner 有无 docker daemon」**既未证实也未证伪**，本条 🔴 保持开放；
+    已确立的新事实只有「托管 runner 是 Linux」。
+    ⚠️ 三个修复候选（加进现有流水线 / 新建流水线并停用旧的 / 迁自建 runner）
+    **待仓库所有者裁决**，且**不得为了凑绿灯去掉 Docker 探测**。
 
 20. ✅ **该门禁零密钥依赖（实测反证）**：本地实跑时**未注入** `DASHSCOPE_API_KEY` /
     `SILICONFLOW_API_KEY` / `POSTGRES_PASSWORD` / `REDIS_PASSWORD` 中任何一个，38 例仍全绿
@@ -874,11 +884,16 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
 
 ## 7. 门禁命令的长期改进建议
 
-1. ~~引入 CI runner，把第 1.2 节的限定版命令放进 CI~~ → **已落地（P-3，见 6.3）**：
-   `.gitee/workflows/ci.yml` 的 `approval-gate-it` stage 调用 `scripts/ci-approval-gate-it.sh`。
-   原判断「CI 有隔离环境承载 Docker 成本」在 Gitee Go 托管 runner 上**尚未证实**（见 6.3 第 19 条）。
+1. ~~引入 CI runner，把第 1.2 节的限定版命令放进 CI~~ → ~~**已落地（P-3，见 6.3）**：
+   `.gitee/workflows/ci.yml` 的 `approval-gate-it` stage 调用 `scripts/ci-approval-gate-it.sh`~~
+   → **🔴 未落地（2026-11-28 登录平台核实，见 6.3 第 19 条与计划文档 §53）**：
+   stage 定义确实写进了 `.gitee/workflows/ci.yml`，但 **Gitee Go 平台加载的是另一份
+   `.workflow/流水线 -202607241741.yml`，本仓库这份 YAML 从未被调度**，脚本一次都没执行。
+   ⇒ 本条**回到未落地状态**，且比原判断更麻烦：不只是「runner 有没有 Docker」未证实，
+   连「这份 YAML 会不会被 Gitee Go 认」都尚未证实（帮助文档未记载目录约定）。
+   原判断「CI 有隔离环境承载 Docker 成本」在 Gitee Go 托管 runner 上**仍未证实**。
 
-2. **不要把 `-Pintegration-test` 塞进 `scripts/verify.sh`**（P-3 落地后此条仍然成立）：
+2. **不要把 `-Pintegration-test` 塞进 `scripts/verify.sh`**（P-3 落不落地此条都成立）：
    该脚本 `:7` 承诺的是「只编译并测试有改动的模块」的最快反馈，塞进去会让每次窄改动
    都要起 Docker，且无 Docker 的环境直接断构建。集成测试归 CI stage，本地按需走
    `scripts/ci-approval-gate-it.sh` 或 `scripts/run-it.sh`。
