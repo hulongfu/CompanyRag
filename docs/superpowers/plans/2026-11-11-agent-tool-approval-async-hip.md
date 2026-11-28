@@ -6592,11 +6592,12 @@ $ mvn -o -pl company-rag-workflow test
   对 gitee 推送时基线较新。同一份代码在两个 remote 下的门禁强度不同，属已知设计代价
   （`.githooks/pre-push:16-21` 有说明），但「基线旧 ⇒ 跑得全 ⇒ 更容易撞到历史遗留红」
   这条链路值得记下来：本次正是它把 §39 的遗留红翻出来的。
-- **建议 1**：`AgentTenantPostgresSaver`（agent 侧同族实现）有**逐字相同**的
+- **建议 1（§50 已闭合）**：`AgentTenantPostgresSaver`（agent 侧同族实现）有**逐字相同**的
   `initTable` 短路 + `requireValidSchema`，但其测试目录只有
   `AgentTenantPostgresSaverSnapshotTest`，**没有**对应的 fail-fast 单测。
   workflow 侧这次能靠一条（虽然位置过时的）测试把问题暴露出来，agent 侧连这种信号都没有。
   建议把 49.2 的三条平移到 agent 侧，本轮未做（超出「修门禁」范围）。
+  ⇒ **§50 已闭合**：新增 `AgentTenantPostgresSaverTest` 3 例并做同样 3 次变异判别力。
 - **建议 2**：本轮为做变异判别力，临时把 `company-rag-tenant` 重装进了本地仓库
   （`mvn -o -pl company-rag-tenant -DskipTests install`）。主代码已回滚，
   但 `D:/programFile/ai-repository` 里那份 tenant jar 是**回滚后**重新装的，与源码一致，无需处理。
@@ -6659,3 +6660,148 @@ GitHub 侧仍落后，风险未完全解除；后续以 gitee 为准。
 `git push gitee main:gitee` 会**新建**远端 `gitee` 分支而不是更新 `main` ——
 推送后必须 `git log --oneline -1 gitee/main` 复核 tip，光看 `GITEE_RC=0` 会误判已更新 main。
 本轮靠这句复核发现并补推。
+
+---
+
+## §50 agent 侧 `AgentTenantPostgresSaver` 补 fail-fast 单测（闭合 §49.4 建议 1）
+
+### 50.0 触发点与范围
+
+§49.4 建议 1：`AgentTenantPostgresSaver.initTable` 与 workflow 侧
+`TenantAwarePostgresSaver.initTable` 有**逐字相同**的
+`if (!dropTablesFirst && !createTables) return;` 短路 + `requireValidSchema`，
+但 `company-rag-agent/src/test/java/com/company/rag/agent/checkpoint/` 只有
+`AgentTenantPostgresSaverSnapshotTest` 与 `CheckpointReclaimJobTest`，
+**没有任何 fail-fast 测试** —— 出 §49 那类「断言位置失效」的问题，agent 侧连一条信号都不会有。
+
+本轮**只补测试，主代码零改动**（§49.2 的裁决在 agent 侧同样成立：
+断言位置失效 ≠ 保证失效，R1 红线仍由 `getConnection()` 与 `initTable(false, true)` 承载）。
+
+刻意**不**经 `AgentFactory.createTenantSaver()` 断言：那段被
+`catch (Exception e)` 包成 `IllegalStateException("构建租户 checkpoint saver 失败 | tenantId=…")`，
+原文消息被覆盖，测不到红线（`AgentFactory:229-232`）。
+
+### 50.1 新测试：逐条平移 §49.2 的三例
+
+新建 `company-rag-agent/src/test/java/com/company/rag/agent/checkpoint/AgentTenantPostgresSaverTest.java`
+（**必须与被测类同包**，否则调不到 `protected initTable`）：
+
+| # | 测试 | 钉住的事实 |
+|---|---|---|
+| 1 | `construct_without_tenant_context_does_not_touch_db` | §39 的 `initTable` 短路语义 |
+| 2 | `getConnection_without_tenant_context_fail_fast` | R1 租户红线，断言消息含 `tenant schema/tenantId required` |
+| 3 | `initTable_with_create_tables_without_tenant_context_fail_fast` | 拼 DDL 前 `requireValidSchema`，断言消息含 `tenant schema required` |
+
+与 §49 保持同口径的三处细节：
+
+- builder 与真实调用方一致（`AgentFactory:221-224`）：
+  `PostgresSaver.builder().stateSerializer(new AgentGraphStateSerializer()).createTables(false)`。
+  builder 换错（如漏 `createTables(false)`）会让第 1 例失去判别力。
+- 数据源用 `com.company.rag.tenant.db.TenantAwareDataSource`
+  （workflow 侧 `engine` 包那个是 `@Deprecated` 过渡壳，不引用）。
+- 委托 DataSource 用匿名 `AbstractDataSource`，`getConnection` 直接抛
+  `UnsupportedOperationException` —— fail-fast 路径一旦漏掉，立刻以「碰了真实连接」暴露而非静默通过。
+
+### 50.2 首次运行（3 例全绿）
+
+```
+$ export MAVEN_REPO_LOCAL="D:/programFile/ai-repository"
+$ mvn -o -pl company-rag-agent test -Dtest=AgentTenantPostgresSaverTest -DfailIfNoSpecifiedTests=false
+[INFO] Running com.company.rag.agent.checkpoint.AgentTenantPostgresSaverTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.443 s -- in com.company.rag.agent.checkpoint.AgentTenantPostgresSaverTest
+[INFO]
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+SCOPED_RC=0
+```
+
+### 50.3 变异判别力（三次，改完即回滚）
+
+MUT-C 改的是 `company-rag-tenant`，agent 模块从本地仓库解析该依赖，
+故每次改完要先 `mvn -o -pl company-rag-tenant -DskipTests install` 才生效（与 §49 建议 2 同）。
+
+| 变异 | 改动 | 结果 |
+|---|---|---|
+| MUT-A | 删 `AgentTenantPostgresSaver.initTable` 的 `if (!dropTablesFirst && !createTables) return;` | 3 例全红（1 失败 + 2 错误），根因同一条：`IllegalStateException: tenant schema required (TenantAwareDataSource)` |
+| MUT-B | 去掉 `initTable` 里的 `requireValidSchema`（保留短路） | 仅 `initTable_with_create_tables_...` 转红（1 失败） |
+| MUT-C | 摘 `TenantAwareDataSource.getConnection` 第一段租户红线 | 仅 `getConnection_..._fail_fast` 转红：`expected: <IllegalStateException> but was: <NullPointerException>` |
+
+**MUT-A 的原样输出**（`SCOPED_RC=1`）：
+
+```
+[ERROR] Tests run: 3, Failures: 1, Errors: 2, Skipped: 0 <<< FAILURE! -- in ...AgentTenantPostgresSaverTest
+[ERROR] ...getConnection_without_tenant_context_fail_fast -- <<< ERROR!
+java.lang.IllegalStateException: tenant schema required (TenantAwareDataSource)
+[ERROR] ...construct_without_tenant_context_does_not_touch_db -- <<< FAILURE!
+org.opentest4j.AssertionFailedError: Unexpected exception thrown: java.lang.IllegalStateException: tenant schema required (TenantAwareDataSource)
+[ERROR] ...initTable_with_create_tables_without_tenant_context_fail_fast -- <<< ERROR!
+java.lang.IllegalStateException: tenant schema required (TenantAwareDataSource)
+```
+
+三条一起红**不是** agent 侧与 workflow 侧的行为差异：短路一删，构造期就恢复建表，
+`create(...)` 本身抛异常 ⇒ 第 2/3 例在拿到 saver 之前就已 ERROR。
+承载判别力的是第 1 例（workflow 侧 §49.3 同理，只是那里按「命中哪条」记录）。
+
+**MUT-B 的原样输出**（`SCOPED_RC=1`，1 失败）—— 这条最值得记：
+
+```
+[ERROR] ...initTable_with_create_tables_without_tenant_context_fail_fast <<< FAILURE!
+org.opentest4j.AssertionFailedError: 应命中 requireValidSchema 的校验，
+实际：tenant schema/tenantId required for workflow checkpoint (TenantAwareDataSource): schema=null, tenantId=null
+==> expected: <true> but was: <false>
+```
+
+去掉 `requireValidSchema` 后，本例**仍然抛 `IllegalStateException`** —— 只是抛点是
+`getConnection()` 里第一段租户红线，不是「拼 DDL 之前」。
+⇒ 如果这条测试只写 `assertThrows(IllegalStateException.class, ...)`，MUT-B 会**照样绿**，
+「schema 名在拼进 DDL 文本之前就被校验掉」这个保证将完全无人看守。
+这是 §49.3「必须断言异常**消息**」那条论证的一次**独立复现**：
+workflow 侧是靠 MUT-C 的 NPE 退化看出这点，agent 侧靠 MUT-B 的「同类型不同来源」再次验证。
+
+**MUT-C 的原样输出**（`SCOPED_RC=1`，1 失败）：
+
+```
+[ERROR] ...getConnection_without_tenant_context_fail_fast <<< FAILURE!
+org.opentest4j.AssertionFailedError: Unexpected exception type thrown,
+        expected: <java.lang.IllegalStateException> but was: <java.lang.NullPointerException>
+Caused by: java.lang.NullPointerException: Cannot invoke "java.lang.CharSequence.length()" because "this.text" is null
+```
+
+与 §49.3 归因更正后的预测完全一致：摘掉第一段红线后 null 继续往下走，
+撞在 `TenantAwareDataSource:62` 的 `SCHEMA_NAME.matcher(null)` 上，以与租户无关的 NPE 形态暴露。
+
+**回滚确认**（主代码零改动，工作区只剩新测试文件）：
+
+```
+$ git diff --stat
+                                    # 空
+$ git status --short
+?? company-rag-agent/src/test/java/com/company/rag/agent/checkpoint/AgentTenantPostgresSaverTest.java
+```
+
+**模块全量**（回滚 + 重装 tenant jar 后）：
+
+```
+$ mvn -o -pl company-rag-agent test
+[INFO] Tests run: 368, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+MODULE_RC=0
+```
+
+### 50.4 遗留与建议
+
+- **建议 1（§49.4）已闭合**，runbook 第 12 条与第 29 条里的两处
+  「🔴 agent 侧无任何 fail-fast 单测」已同步改为已闭合。
+- **警告（断言消息不可省）**：50.3 的 MUT-B 证明，本族 saver 的三条红线里至少有两条
+  会在**同一异常类型**（`ISE`）下互相顶包。后续给任何 saver/数据源补 fail-fast 测试时，
+  **默认就要断言异常消息**，只断言类型的写法一律视为不合格。
+- **警告（跨模块变异的生效条件）**：改 `company-rag-tenant` 做变异时，
+  `-pl company-rag-agent` 用的是本地仓库里那份 tenant jar，**不重新 install 就看不到变异生效**，
+  会误判成「这条变异没有判别力」。本轮三次 MUT-C 前后各 install 一次。
+- **建议**：agent 与 workflow 两侧 saver 现已各自有 3 例同构测试，但**代码本身仍是两份拷贝**
+  （`initTable` 短路 + `requireValidSchema` 逐字相同）。真正的收敛要么把这段下沉到共享模块，
+  要么让其中一侧继承另一侧 —— 属重构，超出本轮范围，未做。
+- §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
+  §44 警告 1/2、§43 警告 2、§42 警告 1/2、§41 警告 1/2、§40 13a 均不变。
+- **本轮主代码零改动**：仅新增 1 个测试文件 + 计划/runbook 文档。
+  `D:/programFile/ai-repository` 里的 tenant jar 是**回滚后**重新 install 的，与源码一致。

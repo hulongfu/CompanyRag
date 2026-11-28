@@ -548,8 +548,11 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     > **R1 红线本身没有失效**，只是从「构造期」挪到了「首次 DB IO」：
     > `getConnection()` 与 `initTable(false, true)` 两条路径仍各自 fail-fast。
     > 测试已按 §49 重写为 3 例并做 3 次变异判别力，主代码零改动。详见计划文档 §49。
-    > 🔴 **同类风险未覆盖**：agent 侧 `AgentTenantPostgresSaver` 有逐字相同的 `initTable`
-    > 短路 + `requireValidSchema`，但**没有任何** fail-fast 单测，出同类问题不会有任何信号。
+    > 🔴→✅ **同类风险已闭合（§50，2026-11-28）**：agent 侧 `AgentTenantPostgresSaver` 有逐字相同的
+    > `initTable` 短路 + `requireValidSchema`，此前**没有任何** fail-fast 单测，出同类问题不会有任何信号。
+    > 现已新增 `AgentTenantPostgresSaverTest` 3 例（构造不碰 DB / `getConnection` 红线 /
+    > `initTable(false,true)` 拼 DDL 前校验），并做同样 3 次变异判别力，主代码零改动。
+    > 详见计划文档 §50。
 13. ✅ **`/chat` 页面路由被安全白名单漏掉，直接访问返回 401 —— 已修复**（详见计划文档 §40）。
     `PageController` 声明了 `/chat` 路由（`@GetMapping({"/", "/index", "/chat"})`），但
     `SecurityConfig` 页面白名单只有 `/`、`/index`，`/chat` 落入 `anyRequest().authenticated()`
@@ -815,7 +818,8 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     这种与租户毫无关系的形式暴露 —— 第二段拦得住，但它的定位是防注入，给出的 NPE 对排障毫无帮助。
     ⇒ 第一段的真正价值不是「拦住 null」，而是**把故障翻译成人能读懂的租户错误**；
     故该测试断言**异常消息**而非只断言异常类型。详见计划文档 §49.3。
-    🔴 **未覆盖**：agent 侧 `AgentTenantPostgresSaver` 同族实现无任何 fail-fast 单测（见第 12 条补充）。
+    🔴→✅ **已覆盖（§50）**：agent 侧 `AgentTenantPostgresSaver` 同族实现此前无任何 fail-fast 单测，
+    现已补齐 3 例 + 3 次变异判别力（见第 12 条补充与计划文档 §50）。
     全部命令与原样输出见计划文档 §49。
 
 22. 🟡 **`commands` 用单行 `bash scripts/...` 而非多行块标量**。本仓库唯一验证过的写法是
