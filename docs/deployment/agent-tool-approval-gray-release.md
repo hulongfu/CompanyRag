@@ -233,8 +233,23 @@ Checking /proc/self/fd/0
 >
 > ```bash
 > bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus
-> # 期望 exit=0；exit=2 端点不可达；exit=3 存在规则引用但端点未暴露的指标
+> # 期望 exit=0
+> # exit=2 端点不可达或需鉴权
+> # exit=3 规则引用了端点未暴露的指标**家族**（指标名写错）
+> # exit=4 家族对、但**标签选择器**在端点上匹配不到任何样本（§48 新增）
+> # exit=5 无法判定：规则文件不可读，或一个 rag_*/agent_approval_* 引用都没抽到（§48 新增）
 > ```
+>
+> **§48 扩展（2026-11-28）**：该脚本原先只做**家族名**差集，拦不住「家族名写对、标签写错」。
+> `prometheus-rules.yml` 里有 2 处带标签选择器（`agent_approval_decisions_total{decision="timeout"}`、
+> `agent_approval_resume_outcome_total{outcome="failed"}`），把 `timeout` 误写成 `approve` 时旧版仍
+> 给绿灯，而表达式恒空 ⇒ 审批超时告警**永不触发**，promtool 同样查不出。现第 5 步会逐个确认
+> 端点上存在**同时满足这些标签**的样本（只校验等值匹配 `=`；`!=` / `=~` / `!~` 无法用「该值是否
+> 存在」判定，跳过并在汇总里计数）。零流量下即可成立 —— Micrometer 在指标注册期就预注册了全部
+> 标签组合的 0 值序列（见 6.3 第 27 条），**不需要先造审批流量**。真实规则文件实跑输出
+> `标签选择器：2 个已校验 / 0 个跳过`、`EXIT_CODE=0`；6 条探针与 2 次变异判别力见计划 §48.2/§48.3。
+> 能力边界（不假装覆盖）：只校验规则里**字面写出**的等值选择器，`sum by (decision) (...)`
+> 这类运行时动态产生的标签不在其覆盖面内。
 >
 > 本轮**未执行**该命令：应用未运行（`curl` 实测 `HTTP=000`，脚本按设计返回 exit=2）。
 > 静态对账已做过一轮并通过：规则里 8 个 `agent_approval_*` 引用名（v28 时为 7 个，本轮新增
@@ -364,6 +379,12 @@ Checking /proc/self/fd/0
   0 值序列，并由真 Prometheus v2.53.1 抓真端点确认 `min(rate(...) [10m]) * 60` 返回
   **0 值序列而非空向量**。命令、退出码与端点原样文本行见计划 §47.2。
   脚本自身的两条红路径也实跑过（exit=2 端点不可达 / exit=3 指标名写错），见 §47.3。
+- ~~该脚本只比对**家族名**，规则里标签选择器写错（`decision="timeout"` → `"approve"`）时
+  仍给绿灯，而表达式恒空 ⇒ 告警永不触发~~ → **§48 已闭合（2026-11-28）**：新增第 5 步
+  标签选择器对账与 `exit=4`；同时修掉「规则文件读不到时静默绿灯」的既有缺陷并新增 `exit=5`。
+  真实规则文件对运行中端点实跑 `EXIT_CODE=0`（`标签选择器：2 个已校验 / 0 个跳过`），
+  6 条探针 + 2 次方向相反的变异判别力见计划 §48.2/§48.3。**放开前重跑该脚本时，
+  只要不是 exit=0 一律视为未通过**（2/5 是无法判定，3/4 是规则真写错）。
   **仍存的盲区（建议级）**：脚本只比对家族名，**不校验标签选择器** —— 把
   `decision="timeout"` 写成 `decision="approve"` 时脚本给绿灯（§47.5 实测 exit=0），
   该形态下 `increase()` 恒空、告警永不触发。放开前请按 §47.4 的清单人工核对一遍
@@ -489,8 +510,9 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     `PrometheusMeterRegistry` 并对 `scrape()` 文本断言三个 `mode` 序列存在、
     且家族内不存在无 `mode` 标签的同名序列。判别力实测：把无标签 Timer 加回构造期后
     该测试 3 条全部转红（并复现同一条 WARN），恢复修复后转绿。
-    注：`scripts/check-alert-metrics.sh` 仍只校验家族名，抓不到本类缺陷；
-    防线由上述单测承担，不要指望该脚本。
+    注：`scripts/check-alert-metrics.sh` 校验的是家族名与**规则里字面写出的**标签选择器
+    （§48 起），抓不到本类缺陷 —— 它看的是规则端引用，而这里的毛病是**同一个家族多了一组
+    无标签序列**，规则引用本身完全合法；防线仍由上述单测承担，不要指望该脚本。
 11. ✅ **`POST /api/workflow/{graphId}/start` 返回 500，但业务副作用已经发生** → **已修复（v38，详见计划文档 §38）**。
     `WorkflowResult` 没有 Jackson 可序列化属性 → `HttpMediaTypeNotAcceptableException:
     No acceptable representation`。实测 HTTP 500 的同时，DB 已生成 `flow` 审批单 `#20`
@@ -738,6 +760,29 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     `min(rate(agent_approval_converge_failures_total[10m])) * 60` 返回 **0 值序列而非空向量**
     —— 这是 §46 里「新实例不干扰 `min()`」那段推理的实测落点。**口径更正**：按脚本实际
     对账的家族名口径是 **7 个**（9 是去重前字面引用数），7 个全部命中。
+28. ✅ **§48（2026-11-28）：家族名对、标签写错的静默失效已被拦住 —— 闭合 §47.5 盲区；含 §45 建议 3**。
+    §47 之后 `check-alert-metrics.sh` 只剩一个盲区：它只比对家族名，规则里的标签选择器不参与校验。
+    本轮把 `prometheus-rules.yml` 里的 `agent_approval_decisions_total{decision="timeout"}`
+    改成 `{decision="approve"}` 实测：家族名依然对，旧脚本**仍 `EXIT_CODE=0`**；
+    真端点上 `decision="approve"` 有序列而 `decision="timeout"` 也有，但反向选择器（如
+    `{cision="approved"}`，端点根本不存在该标签名）在旧脚本下同样是绿灯。这类形态下
+    `increase()` 恒空 ⇒ P3 审批超时告警永不触发，且 promtool 只看语法照样 `SUCCESS`。
+    **本轮改动**：脚本新增第 5 步标签选择器对账（`exit=4`），只校验等值匹配 `=`，
+    `!=` / `=~` / `!~` 跳过并计数；匹配谓词用「带前导/尾随逗号的哨兵子串」，
+    与标签顺序无关且能拦住标签名后缀冒充。另修掉走查中撞见的**既有**静默绿灯缺陷：
+    `RULES_FILE` 指向不存在的文件时，`sed` 只打一行 stderr、引用集为空、差集恒空，
+    旧版照样打印「通过」并 `exit 0`（实测复现）；现新增 `exit=5` 表示无法判定。
+    **验证**：真实规则文件 `EXIT_CODE=0`（`标签选择器：2 个已校验 / 0 个跳过`）；
+    6 条探针分别命中 `exit=4`（标签值错 / 值是前缀 / 标签名后缀冒充）与 `exit=5`
+    （文件不可读 / 文件合法但零引用）；回归 `exit=2`（端点不可达）、`exit=3`（家族名 TYPO）不变。
+    **两次方向相反的变异判别力**：哨兵退化成裸 substring ⇒ `{cision="approved"}` 由 4 转 **0（假绿）**；
+    删掉家族名归一化 ⇒ 正确的 Timer 规则由 0 转 **4（假红）**。证明两条判据各自承载真实判别力。
+    零流量下即可成立（Micrometer 注册期预注册全部标签组合的 0 值序列），不需要先造审批流量。
+    **§45 建议 3 同步闭合**：`walkthrough-resume-flow.sh` 在 `--clean-only` 之后、login 之前
+    接入 `check-boot-jar-fresh.sh --vs-source`，按原裁决**只警告不硬拦**（该脚本只发 HTTP、
+    不负责起实例，实例已在跑时反复重放链路是正常用法）。管道内探针实测：门禁结论一定打印，
+    门禁非 0 时只输出两行 WARN、走查继续走到 login 才按自身原因失败。
+    `walkthrough-run-app.sh` 的硬门禁不变。全部命令、原样输出与退出码见计划 §48。
     🔴 **本轮新暴露盲区（建议级，未修）**：脚本只比对家族名、**丢掉标签选择器** ——
     规则写成 `agent_approval_decisions_total{decision="approve"}`（家族名对、标签值错）时
     脚本 `EXIT_CODE=0`，而该表达式在真端点上 `SERIES=0` ⇒ `increase()` 恒空 ⇒ 告警永不触发。
@@ -764,3 +809,9 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
    已接入 `scripts/verify.sh`，第 6 节第 3 条从人工约束变为机器约束。
    退出码 2 专门表示「扫描失效」（扫描根不存在或一个 `*IT.java` 都没找到），
    与「全部合规」严格区分，避免检查本身悄悄失效。
+   `check-alert-metrics.sh` 的同类缺陷（规则文件读不到 / 一个引用都没抽到时静默 `exit 0`）
+   由 §48 的 `exit=5` 闭合，两个脚本现在口径一致。
+4. **门禁脚本的中间文件应统一用 `mktemp -d`**。`check-boot-jar-fresh.sh` 已是这种写法，
+   而 `check-alert-metrics.sh` 仍把 5 个中间文件写在 `/tmp/rag-*.txt` 固定路径上，
+   并发执行会互相踩（例如一边跑真实规则、一边跑探针）。§48 未改（与本轮盲区无关），
+   留作后续统一。

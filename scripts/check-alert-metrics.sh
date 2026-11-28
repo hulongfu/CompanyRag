@@ -10,10 +10,18 @@
 # agent_approval_pending_TYPO 仍是 SUCCESS: 11 rules found）。指标名写错是审批告警唯一
 # 会静默永久失效的形态，只能靠本脚本对着真实端点兜。
 #
+# 第 5 步（§48）再补一层：规则里的**标签选择器**也要在端点上有样本。
+# 上一代只比对家族名，把 decision="timeout" 写成 decision="approve" 时家族名仍对，
+# 脚本给绿灯，而该表达式在真端点上匹配不到任何序列 ⇒ increase() 恒空 ⇒ 告警永不触发。
+# 这也是 promtool 查不出来的形态（它只看语法），实测见计划 §47.5 / §48。
+# 只校验等值匹配 =；!= / =~ / !~ 无法用「该值是否存在」判定，跳过并在汇总里计数。
+#
 # 退出码：
-#   0 = 全部规则引用指标均存在
+#   0 = 全部规则引用指标均存在，且标签选择器均有匹配序列
 #   2 = 抓取失败（端点不可达 / 需鉴权）
-#   3 = 存在未暴露的指标
+#   3 = 存在未暴露的指标家族
+#   4 = 家族已暴露，但标签选择器在端点上匹配不到任何样本
+#   5 = 无法判定（规则文件不可读 / 一个引用名都没抽到）—— 与 2 同理，不给绿灯
 #
 # 用法：scripts/check-alert-metrics.sh [BASE_URL]
 #   默认 BASE_URL=http://localhost:9081/actuator/prometheus
@@ -51,7 +59,21 @@ extract_referenced() {
     | sed -E 's/_bucket$//; s/_count$//; s/_sum$//; s/_max$//' \
     | sort -u
 }
+# 规则文件读不到时必须红：否则 sed 只打一行 stderr、引用集为空、差集恒空 → 静默 exit 0，
+# 等于门禁整个失效（实测 RULES_FILE 指向不存在的文件，旧版仍给绿灯）。
+if [ ! -r "$RULES" ]; then
+  echo "[check-alert] 规则文件不可读：$RULES（无法判定，拒绝给出绿灯）" >&2
+  exit 5
+fi
+
 extract_referenced > /tmp/rag-referenced.txt
+
+# 一个引用名都没抽到 = 扫描失效（规则文件被清空、前缀整体改名、或 RULES_FILE 指错文件），
+# 与「全部通过」是两件事，绝不能混在 exit 0 里。
+if [ ! -s /tmp/rag-referenced.txt ]; then
+  echo "[check-alert] 规则文件 $RULES 里没抽到任何 rag_*/agent_approval_* 引用（扫描失效，无法判定）" >&2
+  exit 5
+fi
 
 # ---- 4) 求差集：规则引用但端点未暴露 ----
 missing=$(comm -23 /tmp/rag-referenced.txt /tmp/rag-exposed-families.txt)
@@ -61,5 +83,63 @@ if [ -n "$missing" ]; then
   exit 3
 fi
 
-echo "[check-alert] 通过：所有规则引用的指标家族均已在 $BASE_URL 暴露"
+# ---- 5) 标签选择器对账 ----
+# 抽出规则里 metric{label="value"} 形式的选择器，逐个确认端点上存在**同时满足这些标签**的样本。
+# 判据用「带哨兵的精确子串」：把样本标签集存成 ,a="1",b="2",，再查 ,label="value", 是否命中，
+# 这样既与标签顺序无关，也不会把 decision="tim" 误判成命中 decision="timeout"。
+# 家族名允许命中 name 或 name_{bucket,count,sum,max}，与第 3 步的归一化口径对称，
+# 否则规则里写 Timer 家族名（端点只有 _sum/_count）会误报。
+grep -E '^(rag|agent_approval)[a-zA-Z0-9_]*\{' /tmp/rag-metrics.txt > /tmp/rag-samples.txt || true
+sed -E 's/\s#.*$//; /^\s*#/d' "$RULES" \
+  | grep -oE '(rag|agent_approval)[a-zA-Z0-9_]*\{[^}]*\}' \
+  | sort -u > /tmp/rag-selectors.txt || true
+
+awk '
+NR == FNR {
+  ob = index($0, "{"); cb = index($0, "}")
+  if (ob == 0 || cb == 0) next
+  n_samp++
+  s_name[n_samp]  = substr($0, 1, ob - 1)
+  lab = substr($0, ob + 1, cb - ob - 1)
+  gsub(/[ \t]/, "", lab)
+  s_lab[n_samp]   = "," lab ","
+  next
+}
+{
+  sel = $0
+  ob = index(sel, "{"); cb = index(sel, "}")
+  mname = substr(sel, 1, ob - 1)
+  body  = substr(sel, ob + 1, cb - ob - 1)
+  gsub(/[ \t]/, "", body)
+  # 非等值匹配（!= / =~ / !~）无法用「该值是否存在」判定，跳过并计数，不猜
+  if (body ~ /!=|=~|!~/) { n_skip++; print "SKIP\t" sel; next }
+  n = split(body, kv, ",")
+  wellformed = 1
+  for (i = 1; i <= n; i++) if (kv[i] !~ /^[a-zA-Z_][a-zA-Z0-9_]*="[^"]*"$/) { wellformed = 0; break }
+  if (!wellformed) { n_skip++; print "SKIP\t" sel; next }
+  n_check++
+  found = 0
+  for (c = 1; c <= n_samp && !found; c++) {
+    if (s_name[c] != mname && s_name[c] != mname "_bucket" && s_name[c] != mname "_count" \
+        && s_name[c] != mname "_sum"   && s_name[c] != mname "_max") continue
+    hit = 1
+    for (i = 1; i <= n; i++) if (index(s_lab[c], "," kv[i] ",") == 0) { hit = 0; break }
+    if (hit) found = 1
+  }
+  if (!found) print "MISS\t" sel
+}
+END { printf "STAT\t%d\t%d\t%d\n", n_check + 0, n_skip + 0, n_samp + 0 }
+' /tmp/rag-samples.txt /tmp/rag-selectors.txt > /tmp/rag-label-result.txt
+
+label_missing=$(awk -F'\t' '$1 == "MISS" { print $2 }' /tmp/rag-label-result.txt)
+label_stats=$(awk -F'\t' '$1 == "STAT" { print $2 " 个已校验 / " $3 " 个跳过（非等值匹配）" }' /tmp/rag-label-result.txt)
+
+if [ -n "$label_missing" ]; then
+  echo "[check-alert] 规则里的标签选择器在端点上匹配不到任何样本（家族名可能对，但标签值/名写错 ⇒ 表达式恒空 ⇒ 告警永不触发）：" >&2
+  echo "$label_missing" | sed 's/^/  - /' >&2
+  echo "[check-alert] 本次共 $label_stats" >&2
+  exit 4
+fi
+
+echo "[check-alert] 通过：所有规则引用的指标家族均已在 $BASE_URL 暴露（标签选择器：$label_stats）"
 exit 0

@@ -162,6 +162,25 @@ if [ "$CLEAN_ONLY" = "1" ]; then
     exit 0
 fi
 
+# ============================================================
+# boot jar 新鲜度提示（计划 §45 建议 3）
+#
+# 本脚本只发 HTTP、不负责起实例，所以**不能**照搬 walkthrough-run-app.sh 的硬门禁：
+# 实例已在跑时反复重放链路是正常用法，此时 jar 的 mtime 与当前源码无关。
+# 用 --vs-source（嵌套 jar 条目时间 ≥ 该模块最新源文件 mtime）做一次性提示，
+# 抓的是 §41 建议 2 记的同族陷阱：跑在根本不含这处改动的旧 jar 上、结论却当成新代码的。
+# 只警告不中断，退出码不参与本脚本的成败判定。
+# ============================================================
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -x "$SCRIPT_DIR/check-boot-jar-fresh.sh" ]; then
+    if ! "$SCRIPT_DIR/check-boot-jar-fresh.sh" --vs-source; then
+        echo "[jar-fresh][WARN] 走查目标实例可能是旧代码（见上方 STALE/PROBE_FAILED 明细）。" >&2
+        echo "[jar-fresh][WARN] 若本轮结论要写进计划/runbook，请先 bash scripts/walkthrough-run-app.sh 全量重打再起实例。" >&2
+    fi
+else
+    echo "[jar-fresh][WARN] 找不到 $SCRIPT_DIR/check-boot-jar-fresh.sh，跳过新鲜度提示" >&2
+fi
+
 TOKEN=$(curl -s -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"admin123"}' \
   | python -c "import sys,json;print(json.load(sys.stdin)['data']['token'])")

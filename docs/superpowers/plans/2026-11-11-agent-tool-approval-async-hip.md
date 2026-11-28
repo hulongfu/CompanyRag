@@ -6181,3 +6181,291 @@ EXIT_CODE=0        ← 家族名对、标签值错，脚本给绿灯
 - **§46 警告 2 → 本轮闭合**（9 个字面引用名 / 7 个家族名已对真实 `/actuator/prometheus`
   端点实测暴露，`check-alert-metrics.sh` exit=0，且 `agent_approval_converge_failures_total`
   的 0 基线在端点文本、Prometheus series API、`min(rate())` 三层均得到确认）。
+
+---
+
+## §48 标签选择器对账：家族名对、标签写错时的静默失效（闭合 §47.5 盲区；含 §45 建议 3）
+
+### 48.0 触发点与本轮范围
+
+§47.5 走查发现：`check-alert-metrics.sh` 只做**家族名**差集（脚本第 3～4 步），
+规则里的标签选择器完全不参与校验。`prometheus-rules.yml` 里恰好有 2 处带标签选择器：
+
+```
+agent_approval_decisions_total{decision="timeout"}
+agent_approval_resume_outcome_total{outcome="failed"}
+```
+
+把 `decision="timeout"` 改成 `decision="approve"`（家族名依然正确）时，旧脚本仍 `exit 0`，
+而该表达式在真端点上匹配不到任何序列 ⇒ `increase()` 恒空 ⇒ P3 审批超时告警**永不触发**。
+这是 §46 警告 2 闭合之后，审批告警最接近「静默永久失效」的新形态，且 promtool 同样查不出。
+
+本轮范围（严格最小）：
+1. 给 `check-alert-metrics.sh` 加第 5 步「标签选择器对账」，新增退出码 `4`。
+2. 顺带修掉走查中撞见的**既有**静默绿灯缺陷（48.4），新增退出码 `5`。
+3. 闭合 §45 建议 3：`walkthrough-resume-flow.sh` 接入 `--vs-source` 新鲜度提示（48.6）。
+
+不改 `prometheus-rules.yml`，不改任何 Java。
+
+### 48.1 判据设计（三条非显然的细节）
+
+**(a) 匹配谓词用「带哨兵的精确子串」，不用裸 substring。**
+把每条样本的标签集存成 `,a="1",b="2",`，再查 `,label="value",` 是否命中。
+这样与标签顺序无关，且能拦住**标签名后缀冒充**：端点上真有 `decision="approved"` 时，
+规则里误写成 `cision="approved"`，裸 substring 会命中 `,decision="approved",` 而假绿。
+48.3 的变异 1 就是专门证明这条哨兵不可省。
+
+**(b) 家族名归一化必须与第 3 步对称。**
+Micrometer Timer 在端点上只有 `..._seconds_sum` / `..._count` / `_max`，
+规则里写的是家族名 `agent_approval_wait_duration_seconds`。第 5 步若不做
+`name` / `_bucket` / `_count` / `_sum` / `_max` 五选一匹配，就会对**正确**的 Timer 规则误报。
+48.3 的变异 2 证明这 2 行确实承载判别力。
+
+**(c) 只校验等值匹配 `=`。**
+`!=` / `=~` / `!~` 无法用「该值是否存在」判定（`decision=~"time.*"` 的正确性
+不能靠端点上有没有字面量 `time.*` 来推），一律跳过并在汇总里计数，不猜。
+
+零流量下端点已预注册全部标签组合（Micrometer 在指标注册时即写入 0 值序列，§46 警告 2 已证），
+因此本对账**在零流量下即可成立**，不需要先造审批流量。
+
+### 48.2 基线 + 6 条探针（全部对运行中的 9081 端点真实执行）
+
+端点：`http://localhost:9081/actuator/prometheus`（§47 起的走查实例，PID 13232）。
+
+```
+$ bash -n scripts/check-alert-metrics.sh
+SYNTAX_OK
+
+$ bash scripts/check-alert-metrics.sh $E                       # G0 仓库真实规则
+[check-alert] 通过：所有规则引用的指标家族均已在 ... 暴露（标签选择器：2 个已校验 / 0 个跳过（非等值匹配））
+RC=0
+
+$ RULES_FILE=/d/tmp/probe48/rules-badlabel.yml ...             # P1 标签值错 approve
+[check-alert] 规则里的标签选择器在端点上匹配不到任何样本（家族名可能对，但标签值/名写错 ⇒ 表达式恒空 ⇒ 告警永不触发）：
+  - agent_approval_decisions_total{decision="approve"}
+[check-alert] 本次共 1 个已校验 / 0 个跳过（非等值匹配）
+RC=4
+
+$ RULES_FILE=/d/tmp/probe48/rules-prefix.yml ...               # P2 标签值是前缀 tim
+  - agent_approval_decisions_total{decision="tim"}
+RC=4
+
+$ RULES_FILE=/d/tmp/probe48/rules-good.yml ...                 # P3~P6 混合
+  - agent_approval_decisions_total{decison="timeout"}
+[check-alert] 本次共 3 个已校验 / 1 个跳过（非等值匹配）
+RC=4
+```
+
+P3~P6 是同一份文件里的 4 条规则，输出**只列 P6**（标签名写错那条）：
+P3 标签值正确 → 计入「已校验」且通过；P4 Timer 家族名 + 标签 → 通过（验证 48.1(b)）；
+P5 `decision=~"time.*"` → 计入「1 个跳过」（验证 48.1(c) 真的跳过了）；
+P6 `decison="timeout"` → 唯一 MISS。已校验 3 / 跳过 1 与预期逐条对齐。
+
+```
+$ RULES_FILE=/d/tmp/probe48/rules-keysuffix.yml ...            # M1 标签名后缀冒充
+  - agent_approval_decisions_total{cision="approved"}
+BASE_RC=4
+$ curl -s $E | grep -c '^agent_approval_decisions_total{.*decision="approved"'
+2                                                              # 端点上确实存在 decision="approved"
+```
+
+回归（旧路径未被新逻辑污染）：
+
+```
+$ bash scripts/check-alert-metrics.sh http://localhost:9999/actuator/prometheus   # 端点不可达
+[check-alert] 抓取失败：HTTP 000 @ ...（端点不可达或需鉴权）
+RC=2                                                            # 仍 2
+
+$ RULES_FILE=/d/tmp/probe48/rules-typo.yml ...                  # 家族名 TYPO
+[check-alert] 规则引用了但端点未暴露的指标家族：
+  - agent_approval_converge_failures_TYPO
+RC=3                                                            # 仍 3（第 4 步先拦，不进第 5 步）
+```
+
+### 48.3 变异判别力（两次，均在管道内改后执行，不落盘改仓库文件）
+
+**变异 1：把哨兵退化成裸 substring**（`index(s_lab[c], "," kv[i] ",")` → `index(s_lab[c], kv[i])`）
+
+```
+$ RULES_FILE=/d/tmp/probe48/rules-keysuffix.yml bash <(sed 's/.../' scripts/check-alert-metrics.sh) $E
+[check-alert] 通过：所有规则引用的指标家族均已在 ... 暴露（标签选择器：1 个已校验 / 0 个跳过（非等值匹配））
+MUT1_RC=0                    # ← 基线是 4，变异后假绿
+```
+
+`cision="approved"` 在真实端点上根本不存在，变异体却给了绿灯 —— 证明 48.1(a) 的前导逗号
+是**功能件而非装饰**。配套用 `D:/tmp/probe48/match-harness.sh` 在合成样本上对照谓词：
+
+```
+样本 ,my_decision="timeout",  + 选择器 decision="timeout"
+  原实现（带逗号哨兵）: MISS        变异实现（裸 substring）: HIT
+样本 ,decision="timeoutX",    + 选择器 decision="timeout"
+  原实现: MISS                      变异实现: MISS   ← 尾随引号已能拦，逗号是第二道
+```
+
+**变异 2：删掉第 5 步的家族名归一化**（awk 第 108～109 行折叠成 `if (s_name[c] != mname) continue`）
+
+```
+$ mutate | sed -n '108p'      # 自检：变异确实生效
+    if (s_name[c] != mname) continue
+
+$ RULES_FILE=/d/tmp/probe48/rules-timer.yml bash <(mutate) $E
+  - agent_approval_wait_duration_seconds{mode="SYNC"}
+MUT2_TIMER_RC=4              # ← 基线是 0，变异后对正确规则假红
+
+$ RULES_FILE=/d/tmp/probe48/rules-typo.yml bash <(mutate) $E
+[check-alert] 规则引用了但端点未暴露的指标家族：
+  - agent_approval_converge_failures_TYPO
+MUT2_TYPO_RC=3               # 第 4 步不受影响，变异没把整段打废
+```
+
+两次变异方向相反（一次假绿、一次假红），说明 48.1(a)(b) 两条判据各自承载真实判别力。
+
+### 48.4 走查中撞见的既有缺陷：规则文件读不到时**静默绿灯**
+
+不是 §48 引入的（旧版即如此），但同属「扫描失效必须红」这一类，按项目一贯立场当场修掉。
+
+```
+$ RULES_FILE=/d/tmp/CompanyRag/nope-not-here.yml bash scripts/check-alert-metrics.sh $E
+sed: can't read /d/tmp/CompanyRag/nope-not-here.yml: No such file or directory
+sed: can't read /d/tmp/CompanyRag/nope-not-here.yml: No such file or directory
+[check-alert] 通过：所有规则引用的指标家族均已在 ... 暴露（标签选择器：0 个已校验 / 0 个跳过（非等值匹配））
+RC=0                            # ← 门禁整个失效，却给了绿灯
+```
+
+成因：`sed` 读不到文件只往 stderr 打一行，引用集为空 → 第 4 步差集恒空 → 第 5 步选择器集也空
+→ 落到最后一行 `exit 0`。`RULES_FILE` 拼错、CI 里工作目录不对、规则文件被清空，三种情形都会命中。
+更糟的是它**长得像通过**：`0 个已校验` 与 `2 个已校验` 都打印同一句「通过」。
+
+修法（新增退出码 `5` = 无法判定）：
+
+```bash
+if [ ! -r "$RULES" ]; then
+  echo "[check-alert] 规则文件不可读：$RULES（无法判定，拒绝给出绿灯）" >&2
+  exit 5
+fi
+extract_referenced > /tmp/rag-referenced.txt
+if [ ! -s /tmp/rag-referenced.txt ]; then
+  echo "[check-alert] 规则文件 $RULES 里没抽到任何 rag_*/agent_approval_* 引用（扫描失效，无法判定）" >&2
+  exit 5
+fi
+```
+
+实测：
+
+```
+$ RULES_FILE=/d/tmp/CompanyRag/nope.yml bash scripts/check-alert-metrics.sh $E
+[check-alert] 规则文件不可读：/d/tmp/CompanyRag/nope.yml（无法判定，拒绝给出绿灯）
+RC=5
+
+$ RULES_FILE=/d/tmp/probe48/rules-empty.yml bash scripts/check-alert-metrics.sh $E
+[check-alert] 规则文件 /d/tmp/probe48/rules-empty.yml 里没抽到任何 rag_*/agent_approval_* 引用（扫描失效，无法判定）
+RC=5
+```
+
+`rules-empty.yml` 是**合法且可读**的规则文件（只有 `expr: up == 0`），专门用来命中第二个分支，
+与「文件不存在」区分开，证明两条判据都真实生效。
+
+对照 promtool 对同一份文件的判别力：
+
+```
+$ cat /d/tmp/probe48/rules-empty.yml | docker run -i --entrypoint promtool prom/prometheus:v2.53.1 check rules /dev/stdin
+Checking /proc/self/fd/0
+  SUCCESS: 1 rules found
+RC=0
+```
+
+再次确认 §44 立的边界：promtool 只能证明语法合法，**不能**替代本脚本。
+
+最终退出码语义（已写进脚本头注释）：
+
+| 码 | 含义 |
+|----|------|
+| 0 | 家族名全部存在，且标签选择器全部有匹配序列 |
+| 2 | 端点抓取失败（不可达 / 需鉴权） |
+| 3 | 规则引用了端点未暴露的指标**家族** |
+| 4 | 家族已暴露，但**标签选择器**匹配不到任何样本 |
+| 5 | 无法判定（规则文件不可读 / 一个引用名都没抽到） |
+
+2 与 5 都是「无法判定」，绝不与 0 混用 —— 与 `check-boot-jar-fresh.sh`、`check-it-tags.sh`、
+`ci-assert-it-ran.sh` 的既有口径同构。
+
+### 48.5 §45 建议 3：`walkthrough-resume-flow.sh` 接入新鲜度提示
+
+按 §45 原裁决放在 `--clean-only` 之后、login 之前，**只警告不硬拦**
+（脚本 159～182 行）：本脚本只发 HTTP、不负责起实例，实例已在跑时反复重放链路是正常用法，
+硬门禁会打乱这个节奏。用 `--vs-source` 而非 `--expect-epoch`，抓的是 §41 建议 2 记的同族陷阱
+（jar 里根本没有那处改动）。
+
+```
+$ bash -n scripts/walkthrough-resume-flow.sh
+SYNTAX_OK
+
+$ grep -n 'CLEAN_ONLY" = "1"\|check-boot-jar-fresh\|api/auth/login' scripts/walkthrough-resume-flow.sh
+160:if [ "$CLEAN_ONLY" = "1" ]; then
+175:if [ -x "$SCRIPT_DIR/check-boot-jar-fresh.sh" ]; then
+176:    if ! "$SCRIPT_DIR/check-boot-jar-fresh.sh" --vs-source; then
+184:TOKEN=$(curl -s -X POST "$BASE/api/auth/login" ...
+```
+
+行序确认：160 早退 → 175 门禁 → 184 login，与建议 3 指定位置一致。
+
+管道内探针（改写 `SCRIPT_DIR`、把 `BASE` 指到 9999 让 login 必败、跳过 DB 清理），
+验证「门禁结论先出、失败不中断走查」：
+
+```
+[clean][SKIP] 探针跳过清理
+[jar-fresh] 模式 --vs-source：期望 各模块 src/main 最新源文件 mtime（各减余量 4s）
+[jar-fresh]   实际 新鲜 BOOT-INF/lib/company-rag-agent-1.0.0-SNAPSHOT.jar -> 2026-11-28 11:20:20 ...
+...（9 个嵌套 jar + BOOT-INF/classes 全新鲜）
+[jar-fresh] 通过：9 个嵌套模块 jar 与 BOOT-INF/classes 均满足新鲜度判据
+LOGIN FAILED
+PROBE_RC=1                     # 失败原因是 login，不是门禁
+```
+
+再把门禁参数改成不存在的模式制造 `PROBE_FAILED`：
+
+```
+[jar-fresh] PROBE_FAILED：未知参数 '--bogus-mode'（用法见脚本头注释）
+[jar-fresh][WARN] 走查目标实例可能是旧代码（见上方 STALE/PROBE_FAILED 明细）。
+[jar-fresh][WARN] 若本轮结论要写进计划/runbook，请先 bash scripts/walkthrough-run-app.sh 全量重打再起实例。
+LOGIN FAILED
+PROBE_RC=1                     # 门禁非 0 只打 WARN，走查照常往下走
+```
+
+即：门禁结论一定会打印，但**不参与**本脚本成败判定，与建议 3「一次性警告而非硬门禁」一致。
+`walkthrough-run-app.sh` 的硬门禁（§37 警告 1）不变。
+
+### 48.6 证据分层（纪律 3）
+
+- **真实端点层**：48.2 全部 RC、48.3 两次变异、48.4 的两处 RC，都是对运行中
+  `localhost:9081` 执行得到的真实退出码与原样输出。
+- **合成样本层**：仅 `match-harness.sh` 的谓词对照表，用于隔离解释 48.1(a) 为何必要，
+  不作为「检测有效」的主证据。
+- 本轮**没有**注册器层结论 —— 所有判定都落在真端点上。
+
+### 48.7 遗留与建议
+
+- **警告（本轮引入的边界，需知悉）**：第 5 步只校验规则里**字面写出**的等值选择器。
+  规则若写成 `sum by (decision) (increase(agent_approval_decisions_total[10m])) > 0`
+  后接 `> 0`，标签由框架动态产生，本脚本不会（也无法）判定其运行时是否非空。
+  这不是缺陷，是能力边界，故不假装覆盖。
+- **建议 1**：`/tmp/rag-*.txt` 5 个中间文件仍是全局固定路径，并发执行会互相踩。
+  与 `check-boot-jar-fresh.sh` 用 `mktemp -d` 的做法不一致，可统一，本轮未改。
+- **建议 2**：`RULES_FILE` 目前只能靠环境变量注入，无 `--rules` 命令行参数，
+  与 `check-boot-jar-fresh.sh --jar` 的风格不统一。本轮为最小范围未改。
+- **建议 3**：`walkthrough-resume-flow.sh` 的门禁在 `PROBE_FAILED`（码 2）与 `STALE`（码 1）
+  下打的是同一句 WARN。若后续想让「jar 根本不存在」更显眼，可按码分支措辞，本轮未改。
+- §47 建议 1/2/3、§46 警告 1、§45 建议 1/2，§44 警告 1/2，§43 警告 2，§42 警告 1/2，
+  §41 警告 1/2，§40 13a 均不变。
+- **§45 建议 3 → 本轮闭合**（48.5）。
+- **§47.5 盲区 → 本轮闭合**（48.1～48.3：家族名对、标签写错的静默失效已被拦住，
+  并经两次方向相反的变异证明判据真实生效）。
+- **事故登记**：本轮无 `clean package`，各模块 `target/` 未被清空，§47 走查实例（PID 13232）
+  全程在线，端点证据可直接复现。
+- **待清理（仓库外，需手工执行，shell 工具不允许 rm）**：
+  - `D:/tmp/probe48/`（`settings.xml.orig.bak` / `match-harness.sh` /
+    `rules-badlabel.yml` / `rules-prefix.yml` / `rules-good.yml` / `rules-typo.yml` /
+    `rules-keysuffix.yml` / `rules-timer.yml` / `rules-empty.yml`）
+  - **走查实例仍在运行**：PID 13232 监听 8080/9081，本轮结论依赖它，请保留至 §45 建议 3
+    复核完成；要停用 `WALKTHROUGH_STOP_ONLY=1 bash scripts/walkthrough-run-app.sh`。
+  - `D:/tmp/probe47/` 与容器 `probe47-prom` 已由用户删除（§47 登记项已结）。
