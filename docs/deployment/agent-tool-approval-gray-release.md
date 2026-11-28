@@ -809,9 +809,12 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     **验证**：新测试 3 例 + 3 次变异判别力（删短路 / 去 `requireValidSchema` / 摘租户红线，
     各命中且只命中对应那一条）；回滚后 `mvn -o -pl company-rag-workflow test` →
     `Tests run: 140, Failures: 0` / `BUILD SUCCESS`，`git diff --stat` 仅 1 个测试文件。
-    变异 MUT-C 另暴露一个排障陷阱：租户红线被摘后**不是**安静地走到委托 DataSource，
-    而是以 `NullPointerException: "this.text" is null` 出现在调用栈更深处 ——
-    故该测试断言**异常消息**而非只断言异常类型。
+    变异 MUT-C 另暴露一个排障陷阱：`getConnection` 里是**两段串联校验**
+    （`:56` 租户红线 / `:62` 防注入的 `SCHEMA_NAME.matcher`）。摘掉第一段后 null 会**继续往下走**，
+    撞在第二段 `Pattern.matcher(null)` 上，以 `NullPointerException: "this.text" is null`
+    这种与租户毫无关系的形式暴露 —— 第二段拦得住，但它的定位是防注入，给出的 NPE 对排障毫无帮助。
+    ⇒ 第一段的真正价值不是「拦住 null」，而是**把故障翻译成人能读懂的租户错误**；
+    故该测试断言**异常消息**而非只断言异常类型。详见计划文档 §49.3。
     🔴 **未覆盖**：agent 侧 `AgentTenantPostgresSaver` 同族实现无任何 fail-fast 单测（见第 12 条补充）。
     全部命令与原样输出见计划文档 §49。
 

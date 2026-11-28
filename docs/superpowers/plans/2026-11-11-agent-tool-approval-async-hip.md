@@ -6544,10 +6544,28 @@ ORIGIN_RC=124
 | MUT-B | 去掉 `initTable` 里的 `requireValidSchema`（保留短路） | `initTable_with_create_tables_...` 转红（1 失败） |
 | MUT-C | 摘掉 `TenantAwareDataSource.getConnection` 的租户红线 | `getConnection_..._fail_fast` 转红：`expected: <IllegalStateException> but was: <NullPointerException>` |
 
-MUT-C 值得单独记：红线摘掉后**并没有**安静地走到委托 `DataSource`，而是先撞在
-`PreparedStatement` 的 `this.text is null` 上（`SET search_path TO null` 之前的 SQL 拼装就炸了）。
-这说明该 fail-fast 一旦被摘，故障会以一个**与租户毫无关系**的 NPE 形式出现在调用栈更深处 ——
-正是多租户系统最难排查的那类形态，反过来印证第 2 条测试断言**异常消息**而非只断言异常类型是必要的。
+MUT-C 值得单独记，且**归因要先纠正一次**：摘掉红线后抛的不是租户错误，而是
+
+```
+Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <java.lang.NullPointerException>
+Caused by: java.lang.NullPointerException: Cannot invoke "java.lang.CharSequence.length()" because "this.text" is null
+```
+
+第一版记录里我把它写成「`SET search_path TO null` 之前的 SQL 拼装炸了」—— **不对**。
+`getConnection` 里其实是**两段串联校验**（`TenantAwareDataSource:56` 与 `:62`）：
+
+| 段 | 判据 | schema 为 null 时 |
+|---|---|---|
+| 第一段（`:56`） | `schema == null \|\| isBlank \|\| tenantId == null` | 抛 ISE，消息含 `tenant schema/tenantId required` |
+| 第二段（`:62`） | `SCHEMA_NAME.matcher(schema).matches()` | `Pattern.matcher(null)` → **NPE** |
+
+所以摘掉第一段后，null 会**继续往下走**并撞在第二段 `Pattern.matcher(null)` 上，
+以 `this.text is null` 这种与租户毫无关系的形式暴露。第二段确实也拦住了 null（不会静默放行），
+这点是好的；但它的价值定位是**防 SQL 注入**，给出的 NPE 对排障毫无帮助。
+⇒ 第一段红线的真正价值不是「拦住 null」（第二段也能拦），而是**把故障翻译成人能读懂的租户错误**。
+这正是第 2 条测试要断言**异常消息**（`contains("tenant schema/tenantId required")`）
+而不是只断言 `assertThrows(IllegalStateException.class)` 的原因：只断言类型的话，
+把第一段换成任何别的原因抛 ISE 也照样绿；只断言「抛了异常」的话，NPE 形态的退化根本看不见。
 
 回滚确认：
 
@@ -6566,8 +6584,9 @@ $ mvn -o -pl company-rag-workflow test
 
 ### 49.4 遗留与建议
 
-- **警告（本仓库当前状态）**：`origin/main` 落后 76 个提交、`gitee/main` 落后 15 个。
-  §39 之后这段历史**从未在任何远端存在过**，本机磁盘是唯一副本。本轮修完门禁后立即推送。
+- **警告（已解除，但机制要记）**：`origin/main` 落后 77 个提交，`gitee/main` 曾停在 §36
+  —— §39 之后这 15 个提交**从未在任何远端存在过**，本机磁盘是唯一副本。本轮已把
+  §37～§49 全部推到 gitee（见 49.5）。GitHub 侧仍不可达（见 49.5），风险未完全解除。
 - **警告（门禁被掩盖的机制）**：`pre-push` 用 `remote_oid` 当 `VERIFY_BASE`，
   而 `origin/main` 常年推不上去 ⇒ 对 GitHub 推送时基线极旧、`verify.sh` 会跑成近似全模块；
   对 gitee 推送时基线较新。同一份代码在两个 remote 下的门禁强度不同，属已知设计代价
