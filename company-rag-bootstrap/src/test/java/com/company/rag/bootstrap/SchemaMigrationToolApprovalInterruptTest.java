@@ -1,8 +1,12 @@
 package com.company.rag.bootstrap;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.ArrayList;
@@ -35,10 +39,24 @@ class SchemaMigrationToolApprovalInterruptTest {
     private JdbcTemplate jdbcTemplate;
     private SchemaMigrationConfig config;
 
+    /** 还原用：测试前该 logger 的原始级别（可能为 null，表示继承父级）。 */
+    private Level originalLevel;
+
     @BeforeEach
     void setUp() {
+        // 本类用例刻意构造失败路径，SchemaMigrationConfig 会把每个租户的失败打成 ERROR，
+        // 淹没真正的断言失败信息；这里仅在本测试类内静音，@AfterEach 还原，避免影响其它测试。
+        Logger configLogger = (Logger) LoggerFactory.getLogger(SchemaMigrationConfig.class);
+        originalLevel = configLogger.getLevel();
+        configLogger.setLevel(Level.OFF);
+
         jdbcTemplate = mock(JdbcTemplate.class);
         config = new SchemaMigrationConfig(jdbcTemplate);
+    }
+
+    @AfterEach
+    void tearDown() {
+        ((Logger) LoggerFactory.getLogger(SchemaMigrationConfig.class)).setLevel(originalLevel);
     }
 
     /**

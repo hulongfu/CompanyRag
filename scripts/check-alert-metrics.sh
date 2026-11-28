@@ -23,20 +23,82 @@
 #   4 = 家族已暴露，但标签选择器在端点上匹配不到任何样本
 #   5 = 无法判定（规则文件不可读 / 一个引用名都没抽到）—— 与 2 同理，不给绿灯
 #
-# 用法：scripts/check-alert-metrics.sh [BASE_URL]
+# 用法：scripts/check-alert-metrics.sh [BASE_URL] [--rules PATH]
 #   默认 BASE_URL=http://localhost:9081/actuator/prometheus
+#   --rules PATH  指定规则文件，优先级 --rules > RULES_FILE > 仓库根 prometheus-rules.yml
+#                 两条路径都给，是为了让「临时自检」不必污染环境变量
+#                 （RULES_FILE 一旦 export 会串到后续所有调用）。
+#   未知参数 → exit 5（无法判定），绝不当成 BASE_URL 吞掉。
 # ================================================
 set -uo pipefail
 
-BASE_URL="${1:-http://localhost:9081/actuator/prometheus}"
+usage() {
+  cat <<'EOF'
+用法：check-alert-metrics.sh [BASE_URL] [--rules PATH]
+
+  BASE_URL        指标端点，默认 http://localhost:9081/actuator/prometheus
+  --rules PATH    规则文件，优先级 --rules > 环境变量 RULES_FILE > 仓库根 prometheus-rules.yml
+  -h, --help      打印本帮助
+
+退出码：0 通过 / 2 抓取失败 / 3 指标家族缺失 / 4 标签选择器无样本 / 5 无法判定
+EOF
+}
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# 规则文件可用 RULES_FILE 覆盖（供自检/测试注入虚构指标，验证 exit 3 路径）
-RULES="${RULES_FILE:-$ROOT_DIR/prometheus-rules.yml}"
+
+BASE_URL=""
+RULES_ARG=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --rules)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "[check-alert] --rules 缺少路径参数（无法判定）" >&2
+        exit 5
+      fi
+      RULES_ARG="$2"
+      shift 2
+      ;;
+    --rules=*)
+      RULES_ARG="${1#*=}"
+      if [ -z "$RULES_ARG" ]; then
+        echo "[check-alert] --rules= 后面是空路径（无法判定）" >&2
+        exit 5
+      fi
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "[check-alert] 未知参数：$1（无法判定，拒绝给出绿灯）" >&2
+      usage >&2
+      exit 5
+      ;;
+    *)
+      if [ -n "$BASE_URL" ]; then
+        echo "[check-alert] 多余的位置参数：$1（只接受一个 BASE_URL）" >&2
+        exit 5
+      fi
+      BASE_URL="$1"
+      shift
+      ;;
+  esac
+done
+
+BASE_URL="${BASE_URL:-http://localhost:9081/actuator/prometheus}"
+# 规则文件优先级：--rules > RULES_FILE > 仓库默认（供自检/测试注入虚构指标，验证 exit 3 路径）
+RULES="${RULES_ARG:-${RULES_FILE:-$ROOT_DIR/prometheus-rules.yml}}"
 
 command -v curl >/dev/null 2>&1 || { echo "缺少 curl" >&2; exit 2; }
 
+# 中间文件放私有临时目录并随进程销毁：固定 /tmp/rag-*.txt 会被并发运行的两个实例
+# 互相覆盖（一次干净一次脏，结论随机），也会与上一轮残留混用（旧内容冒充本轮结果）。
+TMP_DIR="$(mktemp -d)" || { echo "[check-alert] 无法创建临时目录（无法判定）" >&2; exit 5; }
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
 # ---- 1) 抓取指标端点 ----
-code=$(curl -s -o /tmp/rag-metrics.txt -w '%{http_code}' "$BASE_URL")
+code=$(curl -s -o "$TMP_DIR/metrics.txt" -w '%{http_code}' "$BASE_URL")
 if [ "$code" != "200" ]; then
   echo "[check-alert] 抓取失败：HTTP $code @ $BASE_URL（端点不可达或需鉴权）" >&2
   exit 2
@@ -44,7 +106,7 @@ fi
 
 # ---- 2) 从端点提取 # TYPE 家族名 ----
 # 形如 "# TYPE rag_llm_duration_seconds summary" -> rag_llm_duration_seconds
-grep -E '^# TYPE ' /tmp/rag-metrics.txt | awk '{print $3}' | sort -u > /tmp/rag-exposed-families.txt
+grep -E '^# TYPE ' "$TMP_DIR/metrics.txt" | awk '{print $3}' | sort -u > "$TMP_DIR/exposed-families.txt"
 
 # ---- 3) 从规则文件提取 rag_* / agent_approval_* 引用并归并到家族名 ----
 # 剥离 _bucket / _count / _sum / _max 后缀（设计 §3.4 名称归一化规则）
@@ -66,17 +128,17 @@ if [ ! -r "$RULES" ]; then
   exit 5
 fi
 
-extract_referenced > /tmp/rag-referenced.txt
+extract_referenced > "$TMP_DIR/referenced.txt"
 
 # 一个引用名都没抽到 = 扫描失效（规则文件被清空、前缀整体改名、或 RULES_FILE 指错文件），
 # 与「全部通过」是两件事，绝不能混在 exit 0 里。
-if [ ! -s /tmp/rag-referenced.txt ]; then
+if [ ! -s "$TMP_DIR/referenced.txt" ]; then
   echo "[check-alert] 规则文件 $RULES 里没抽到任何 rag_*/agent_approval_* 引用（扫描失效，无法判定）" >&2
   exit 5
 fi
 
 # ---- 4) 求差集：规则引用但端点未暴露 ----
-missing=$(comm -23 /tmp/rag-referenced.txt /tmp/rag-exposed-families.txt)
+missing=$(comm -23 "$TMP_DIR/referenced.txt" "$TMP_DIR/exposed-families.txt")
 if [ -n "$missing" ]; then
   echo "[check-alert] 规则引用了但端点未暴露的指标家族：" >&2
   echo "$missing" | sed 's/^/  - /' >&2
@@ -89,10 +151,10 @@ fi
 # 这样既与标签顺序无关，也不会把 decision="tim" 误判成命中 decision="timeout"。
 # 家族名允许命中 name 或 name_{bucket,count,sum,max}，与第 3 步的归一化口径对称，
 # 否则规则里写 Timer 家族名（端点只有 _sum/_count）会误报。
-grep -E '^(rag|agent_approval)[a-zA-Z0-9_]*\{' /tmp/rag-metrics.txt > /tmp/rag-samples.txt || true
+grep -E '^(rag|agent_approval)[a-zA-Z0-9_]*\{' "$TMP_DIR/metrics.txt" > "$TMP_DIR/samples.txt" || true
 sed -E 's/\s#.*$//; /^\s*#/d' "$RULES" \
   | grep -oE '(rag|agent_approval)[a-zA-Z0-9_]*\{[^}]*\}' \
-  | sort -u > /tmp/rag-selectors.txt || true
+  | sort -u > "$TMP_DIR/selectors.txt" || true
 
 awk '
 NR == FNR {
@@ -129,10 +191,10 @@ NR == FNR {
   if (!found) print "MISS\t" sel
 }
 END { printf "STAT\t%d\t%d\t%d\n", n_check + 0, n_skip + 0, n_samp + 0 }
-' /tmp/rag-samples.txt /tmp/rag-selectors.txt > /tmp/rag-label-result.txt
+' "$TMP_DIR/samples.txt" "$TMP_DIR/selectors.txt" > "$TMP_DIR/label-result.txt"
 
-label_missing=$(awk -F'\t' '$1 == "MISS" { print $2 }' /tmp/rag-label-result.txt)
-label_stats=$(awk -F'\t' '$1 == "STAT" { print $2 " 个已校验 / " $3 " 个跳过（非等值匹配）" }' /tmp/rag-label-result.txt)
+label_missing=$(awk -F'\t' '$1 == "MISS" { print $2 }' "$TMP_DIR/label-result.txt")
+label_stats=$(awk -F'\t' '$1 == "STAT" { print $2 " 个已校验 / " $3 " 个跳过（非等值匹配）" }' "$TMP_DIR/label-result.txt")
 
 if [ -n "$label_missing" ]; then
   echo "[check-alert] 规则里的标签选择器在端点上匹配不到任何样本（家族名可能对，但标签值/名写错 ⇒ 表达式恒空 ⇒ 告警永不触发）：" >&2

@@ -38,6 +38,9 @@
 #   scripts/ci-approval-gate-it.sh
 #   环境变量：
 #     MVN            maven 可执行文件（默认 mvn，走 runner 自带的在线仓库，不加 -o）
+#     MAVEN_REPO_LOCAL  本地 Maven 仓库路径；非空时追加 -Dmaven.repo.local（与
+#                    scripts/verify.sh / scripts/walkthrough-run-app.sh 同一约定）。
+#                    未设置则完全不传该参数，行为与旧版一致。
 #     SKIP_DOCKER=1  跳过 Docker 探测（仅本地排查用；CI 上不要用）
 #   退出码：0 门禁通过；1 任一步失败（含 runner 无 Docker）
 #
@@ -50,6 +53,16 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
 MVN="${MVN:-mvn}"
+
+# 本地 Maven 仓库不在默认路径（~/.m2/repository）的机器上，离线/受限环境连 parent POM
+# 都解析不到，门禁会以一屏 "Non-resolvable parent POM" 失败 —— 看起来像代码问题，
+# 实则环境缺配置，等于门禁失效。约定与 scripts/verify.sh:28-34、
+# scripts/walkthrough-run-app.sh 一致：MAVEN_REPO_LOCAL 非空才追加该参数，
+# 未设置时一个参数都不多传（默认行为完全不变）。
+MVN_ARGS=()
+if [ -n "${MAVEN_REPO_LOCAL:-}" ]; then
+    MVN_ARGS+=("-Dmaven.repo.local=$MAVEN_REPO_LOCAL")
+fi
 
 # ---- 1) 取门禁清单（唯一数据源）：失败即门禁失败，绝不退回到内置兜底清单 ----
 # 兜底清单等于把「两份人工清单」换成「一份人工清单 + 一条静默降级路径」，
@@ -105,7 +118,7 @@ echo "[approval-gate-it] 已清理门禁类陈旧报告 $stale 份（防上一�
 # DocumentPublishApprovalPipelineIT 在 document 模块，只靠 -am 间接带入会让「该模块是否
 # 参与构建」依赖别人的依赖图，一旦依赖调整就静默漏跑 —— 派生同样能保证显式列出。
 # 不加 -o：runner 用默认本地仓库，需要联网拉依赖（与 build-and-test 一致）。
-"$MVN" -B -Pintegration-test \
+"$MVN" "${MVN_ARGS[@]}" -B -Pintegration-test \
     -pl "$GATE_MODULES" -am \
     -Dtest="$GATE_IT_CLASSES" \
     -Dsurefire.failIfNoSpecifiedTests=false \

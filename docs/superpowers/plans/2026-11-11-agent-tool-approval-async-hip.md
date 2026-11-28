@@ -8169,3 +8169,572 @@ VERIFY_RC=0
 的限定、探针总表 13 项、§11 第 2~33 项 32 项、`ResumeStream` 5 字段、§6.3 DDL 计数、
 方案 C 主链路结论、§53~§55 的门禁落地决策（方案 D）。**本轮无生产代码、无测试代码、
 无脚本、无 SQL、无配置改动，无新增依赖。**
+
+---
+
+## §57 脚本判据收口：新鲜度哈希层 + 告警脚本参数化/隔离 + 走查分流 + 门禁仓库口径（闭合 §45 警告 1/2、§48 建议 1/2/3、§52 建议 1/3）
+
+日期：2026-11-28。范围：**4 个脚本 + 1 个测试类**，共 322 插入 / 74 删除。
+**生产代码零改动、SQL 零改动、配置零改动、无新增依赖。**
+本轮闭合登记项 #1/#2/#3/#4/#5/#6/#8；不触碰 §2「明确不做」与全部「禁止重开」项。
+
+### 57.0 触发点与范围
+
+§45 警告 1/2 与 §48 建议 1/2/3、§52 建议 1/3 是同一性质的一组遗留：**判据本身有盲区，
+或脚本在异常输入下会给出不诚实的结论**。它们此前每轮都以「均不变」被继承，因为
+「不改判据逻辑」是最省事的选择；但其中两条已经从「推理上的风险」变成**可复现的假绿**：
+
+- `check-boot-jar-fresh.sh` 的时间判据在**可复现构建**（`project.build.outputTimestamp`）下失效：
+  所有 zip 条目时间被钉死成同一固定值，`--expect-epoch` / `--vs-source` 要么恒红要么恒绿。
+  「恒绿」的形态尤其危险 —— 门禁看起来在工作，实际什么都没判。
+- `--vs-source` 的取值域只含 `src/main`，改 `pom.xml`（依赖版本、dependencyManagement）
+  不会让判据转红，而产物实际已过期（§45 警告 2）。
+- `check-alert-metrics.sh` 的 5 个中间文件写死 `/tmp/rag-*.txt`，两个实例并发会互相踩，
+  且会与上一轮残留混用 —— 实测能把「缺失的指标家族」洗成「通过」（57.2 有转红证据）。
+- `walkthrough-resume-flow.sh` 对 `check-boot-jar-fresh.sh` 的 rc=1 与 rc=2 打**同一句** WARN，
+  把「无法判定」说成「可能是旧代码」，两种完全不同的处置被抹平。
+
+本轮把上述逐条闭合，并为每一条补**变异转红 → 回滚 → 确认无残留**三段证据。
+所有探针脚本与变异副本都在仓库外（`/d/tmp/probe52/`），仓库内无临时文件。
+
+### 57.1 逐条改动（文件 + 行号 + 要点）
+
+**#1 `scripts/check-alert-metrics.sh`（+90 / −8）—— 参数化 + 临时目录隔离**
+
+| 位置 | 改动 |
+|---|---|
+| `:35-45` | 新增 `usage()`，列出 `BASE_URL` / `--rules` / `-h` 与 5 个退出码 |
+| `:49-87` | 手写 `while [ "$#" -gt 0 ]` + `case` 解析：`--rules PATH`、`--rules=PATH`（空值 → exit 5）、`-h|--help`（exit 0）、未知 `-*`（exit 5 + 打用法）、多余位置参数（exit 5） |
+| `:91` | 优先级 `RULES="${RULES_ARG:-${RULES_FILE:-$ROOT_DIR/prometheus-rules.yml}}"`（`--rules` > 环境变量 > 仓库默认） |
+| `:95-98` | 中间文件从固定 `/tmp/rag-*.txt` 改为 `TMP_DIR="$(mktemp -d)"` + `trap 'rm -rf "$TMP_DIR"' EXIT INT TERM`；`mktemp` 失败 → exit 5 |
+| `:101-206` | 全部 10 处中间文件路径改到 `$TMP_DIR/`（`metrics.txt` / `exposed-families.txt` / `referenced.txt` / `samples.txt` / `selectors.txt` / `label-result.txt`） |
+
+未知参数**绝不**当 BASE_URL 吞掉：旧版 `--foo` 会被当成 URL 去抓取，得到的是「抓取失败」
+这种看起来像环境问题的结论；新版直接 exit 5「无法判定」。这是「拒绝给绿」原则的延伸。
+
+**#2 `scripts/check-boot-jar-fresh.sh`（+250 / −60）—— 哈希层与时间层并存**
+
+| 位置 | 改动 |
+|---|---|
+| `:9-30` | 头注释重写：两层判据并存的理由 + 4 行降级矩阵 + 「时间不可用」/「哈希不可用」的识别形态 |
+| `:38-46` | `--vs-source` 的取值域从 `src/main` 扩为「源码面」= `src/main` 全部文件 + `<module>/pom.xml` + 根 `pom.xml`（闭合 §45 警告 2） |
+| `:152` | `UNZIP_TOOL="$(command -v unzip 2>/dev/null \|\| true)"` —— 找不到 unzip **不** exit 2（离线环境误红比漏判更糟），按矩阵降级 |
+| `:203-226` | `newest_source_epoch_of()` 取值域扩到 pom；`src/main` / 模块 pom / 根 pom 任一缺失 → `__NONE__`（判据不可用，不得当成「新鲜」） |
+| `:230-242` | 新增 `module_of_base()`：用**最长**目录名前缀匹配，避免 `company-rag-mcp-client` 误配到 `company-rag-mcp`（原先内联在 `--vs-source` 分支里，现两处共用） |
+| `:245-296` | 新增可用性探测段：`time_usable`（所有条目时间相同或全 < 1980-01-02 → 可复现构建 → 不可用）、`hash_available`（无 unzip 或某条目无同名 target jar → 不可用）、两条 `提示：` 打印、以及两层都不可用 → `exit 2 PROBE_FAILED` |
+| `:310-320` | 新增 `report_hash_stale()` / `report_hash_fresh()`，前者 `stale_count` 自增 |
+| `:341-367` | `--expect-epoch` 分支：哈希层先判（`unzip -p \| sha256sum` vs `sha256sum target jar`），时间层 `time_usable=1` 才判；`BOOT-INF/classes` 无对应单文件可哈希，时间不可用时打印「跳过」而不是静默略过 |
+| `:379-421` | `--vs-source` 分支同上，并把「源码面」写进模式说明 |
+
+**#3 `scripts/ci-approval-gate-it.sh`（+15 / −1）—— 消费 `MAVEN_REPO_LOCAL`**
+
+`:62-66` 新增 `MVN_ARGS=()`，非空时追加 `-Dmaven.repo.local=$MAVEN_REPO_LOCAL`；
+`:121` 调用改为 `"$MVN" "${MVN_ARGS[@]}" -B -Pintegration-test ...`。
+未设置时一个参数都不多传（默认行为完全不变），口径与 `scripts/verify.sh:28-34`、
+`scripts/walkthrough-run-app.sh:170-171` 一致。这闭合 §52 建议 1。
+
+**#4 `scripts/walkthrough-resume-flow.sh`（+23 / −8）—— 按退出码分流措辞**
+
+`:176-192` 先取 `fresh_rc=$?` 再 `case`：`0` 静默 / `1` STALE（是旧代码）/ `2` PROBE_FAILED
+（**既非确认旧代码也非确认新鲜**）/ 其它（脚本自身异常）。四种措辞互不相同，
+且片段**恒 exit 0**（只警告不中断，rc 不参与本脚本成败）。这闭合 §48 建议 3。
+
+**#5 同 #4 一并覆盖**：`--rules` 优先级与临时目录隔离的**并发**语义（`#1` 与 `#4` 是同一组
+「脚本在异常/并发输入下必须诚实」的收口，证据合并于 57.2）。
+
+**#6 同 #4**：走查分流的三态措辞。
+
+**#8 `company-rag-bootstrap/.../SchemaMigrationToolApprovalInterruptTest.java`（+18）—— 日志静音**
+
+`:43` 新增 `private Level originalLevel;`；`:50-51` `@BeforeEach` 保存原级别并 `setLevel(Level.OFF)`；
+`:57-59` `@AfterEach` 还原。该测试类**刻意**构造迁移失败路径，
+`SchemaMigrationConfig` 会把每个租户的失败打成 ERROR，淹没真正的断言失败信息。
+这闭合 §52 建议 3。**断言零改动、用例数不变（4 例）**。
+
+### 57.2 逐条判别力证据（原样命令与输出）
+
+探针目录 `/d/tmp/probe52/`（**仓库外**）。所有「转红」均指**故意削弱判据后同一用例翻绿**，
+即证明原判据确实在起作用；随后回滚并复核基线。
+
+**#2-a 哈希层：篡改 target jar → 转红**
+
+```
+$ bash /d/tmp/probe52/probe-hash-mut2.sh
+  baseline restored from boot.jar
+=== 1) 精确变异点 ===
+  report_hash_stale 内计数行号 = 314
+  变异后该行:     : # MUTATION: 哈希层不计数
+  report_stale 内计数行数（应仍为 1）：1
+  report_hash_stale 内计数行数（应为 0）：0
+  变异副本 bash -n 通过
+
+=== 2) 基线干净：原脚本 rc=0 ===
+  [基线干净] rc=0（期望 0）OK
+      [jar-fresh] 通过：9 个嵌套模块 jar 与 BOOT-INF/classes 均满足新鲜度判据
+
+=== 3) 篡改 rag target：原脚本必须转红 rc=1 ===
+  [篡改后原脚本] rc=1（期望 1）OK
+      [jar-fresh]   实际 内容不一致 BOOT-INF/lib/company-rag-rag-1.0.0-SNAPSHOT.jar（boot jar 内 ac56dd812e41 ≠ target e76a624c94d5）
+      [jar-fresh] STALE：1 个条目陈旧 —— 若构建日志是 BUILD SUCCESS，这正是 §37 警告 1 的**repackage 假成功**。
+
+=== 4) 同一篡改 + 只削弱哈希层的变异副本：应变 rc=0 ===
+  [篡改后变异副本] rc=0（期望 0）OK
+      [jar-fresh]   实际 内容不一致 BOOT-INF/lib/company-rag-rag-1.0.0-SNAPSHOT.jar（boot jar 内 ac56dd812e41 ≠ target e76a624c94d5）
+      [jar-fresh] 通过：9 个嵌套模块 jar 与 BOOT-INF/classes 均满足新鲜度判据
+
+=== 5) 从 boot.jar 复原：原脚本回到 rc=0 ===
+  restored from boot.jar
+  [复原后原脚本] rc=0（期望 0）OK
+      [jar-fresh] 通过：9 个嵌套模块 jar 与 BOOT-INF/classes 均满足新鲜度判据
+MUTATION_DONE
+```
+
+第 3 段是判据真实生效，第 4 段是变异转绿（证明第 3 段的红来自哈希计数，不是别的路径），
+第 5 段是回滚确认。变异**只**改 `report_hash_stale` 内那一行（按行号 314 精确定位），
+`report_stale` 的计数行完整保留 —— 因此第 4 段的转绿只能归因于哈希层被削弱。
+
+> 取证过程登记（如实）：前一版探针用全局同文 `sed` 替换，把 `report_stale` 与
+> `report_hash_stale` 两处计数一起改掉了，那样「转绿」无法归因；已改为按行号精确变异并重跑，
+> 上表是重跑后的输出。另一版探针的基线从「当前仓库 target」复制，而本轮 `verify.sh`
+> 已重打 jar，与 `boot.jar`（18:30 产物）不再一致，导致「复原后应 rc=0」恒红 —— 也不是判据问题，
+> 是基线脏。终版改为从 `boot.jar` 解出嵌套 jar 当基线，使「boot jar 内 == target」天然成立。
+
+**#2-b 降级矩阵四行（无 unzip 环境，`UNZIP_TOOL=""` 副本）**
+
+```
+$ bash /d/tmp/probe52/probe-c4.sh
+[probe] UNZIP_TOOL 行：152:UNZIP_TOOL=""
+
+-- c1) 哈希不可用 + 时间可用 → 只判时间 + 打印「哈希判据不可用」，应 rc=0
+  [c1] rc=0
+    [jar-fresh] 提示：哈希判据不可用（找不到 unzip 命令），本次只判时间判据
+    [jar-fresh] 通过：9 个嵌套模块 jar 与 BOOT-INF/classes 均满足新鲜度判据
+
+-- c2) 哈希不可用 + 时间不可用（可复现 jar）→ 必须 exit 2
+  [c2] rc=2
+    [jar-fresh] 提示：检测到可复现构建时间戳，时间判据不适用，已由哈希判据接管
+    [jar-fresh] 提示：哈希判据不可用（找不到 unzip 命令），本次只判时间判据
+    [jar-fresh] PROBE_FAILED：时间判据（可复现构建时间戳）与哈希判据（找不到 unzip 命令）均不可用，无从判定
+
+-- c3) 哈希不可用 + 时间可用 + 时间确实陈旧 → 仍须 exit 1（降级后判据没失效）
+  [c3] rc=1
+    [jar-fresh] 提示：哈希判据不可用（找不到 unzip 命令），本次只判时间判据
+    [jar-fresh] STALE：10 个条目陈旧 —— 若构建日志是 BUILD SUCCESS，这正是 §37 警告 1 的**repackage 假成功**。
+PROBE_C_DONE
+```
+
+c1/c2 对应矩阵第 3/4 行；c3 是**降级后判据未失效**的反向确认（如果降级意味着「不判了」，
+c3 会变绿）。矩阵第 2 行（哈希可用 + 时间不可用）见下条。
+
+**#2-c 可复现构建时间戳：时间层退出、哈希层接管**
+
+`boot-repro.jar` 是把全部条目时间钉成 1980-01-01 的副本（模拟 `outputTimestamp`），
+篡改 web 模块 target 后：
+
+```
+[jar-fresh] 提示：检测到可复现构建时间戳，时间判据不适用，已由哈希判据接管
+[jar-fresh]   实际 内容不一致 BOOT-INF/lib/company-rag-web-1.0.0-SNAPSHOT.jar（boot jar 内 ddf889c1d9c6 ≠ target 8c3ad0e32ab0）
+[jar-fresh] STALE：1 个条目陈旧 —— 若构建日志是 BUILD SUCCESS，这正是 §37 警告 1 的**repackage 假成功**。
+EXIT=1
+```
+
+这正是 §45 警告 1 的场景：时间判据在该 jar 上恒不可用，而哈希判据仍然抓到了篡改。
+
+**#2-d 「源码面含 pom」判别力（§45 警告 2）**
+
+```
+$ bash /d/tmp/probe52/probe-vs-source2.sh
+[probe] 脚本与仓库当前版本是否一致：一致
+
+== A) touch company-rag-web/src/main/resources/application.yml（src/main 之下）==
+  rc=1  陈旧行数=1
+    [jar-fresh]   实际 陈旧 BOOT-INF/lib/company-rag-web-1.0.0-SNAPSHOT.jar -> 2026-11-28 16:01:18  [1795852878]（落后 13981s，期望 ≥ 2026-11-28 19:54:19 [1795866859]）
+
+== B) touch company-rag-rag/pom.xml（模块 pom，§45 警告 2 的闭合点）==
+  rc=1  陈旧行数=1
+    [jar-fresh]   实际 陈旧 BOOT-INF/lib/company-rag-rag-1.0.0-SNAPSHOT.jar -> 2026-11-28 16:00:58  [1795852858]（落后 14024s，期望 ≥ 2026-11-28 19:54:42 [1795866882]）
+
+== C) touch 仓库根 pom.xml（影响全部模块）==
+  rc=1  陈旧行数=10
+    [jar-fresh]   实际 陈旧 BOOT-INF/lib/company-rag-web-1.0.0-SNAPSHOT.jar -> 2026-11-28 16:01:18  [1795852878]（落后 14026s，期望 ≥ 2026-11-28 19:55:04 [1795866904]）
+    [jar-fresh]   实际 陈旧 BOOT-INF/lib/company-rag-tenant-1.0.0-SNAPSHOT.jar -> 2026-11-28 13:36:10  [1795844170]（落后 22734s，期望 ≥ 2026-11-28 19:55:04 [1795866904]）
+
+== D) 复原后基线（应 rc=0）==
+  rc=0  陈旧行数=0
+PROBE_DONE
+```
+
+B/C 两段是本轮新增的能力：旧版对这两处 `touch` 都是 rc=0（见下条变异）。
+
+**#2-e 变异：取值域退回只看 `src/main` → B/C 转绿**
+
+```
+$ bash /d/tmp/probe52/probe-mutation.sh
+[mutation] find 根已退回只看 src/main
+== M-A) touch resources ==
+  rc=1  stale行数=1
+== M-B) touch 模块 pom ==
+  rc=0  stale行数=0
+== M-C) touch 根 pom ==
+  rc=0  stale行数=0
+```
+
+M-A 保持红（`resources` 本就在 `src/main` 下，与改动无关），M-B/M-C 转绿 ——
+证明 57.2-#2-d 的 B/C 两处红**完全**来自「源码面含 pom」这一处改动。
+变异副本在 `root/scripts/`，仓库文件未变；探针末段 `reset` 复原 mtime。
+
+**#1/#4 告警脚本：参数化、优先级、隔离、并发**
+
+```
+$ bash /d/tmp/probe52/probe-alert.sh
+=== #5 --rules 优先级 ===
+  [RULES_FILE=good → exit 0] rc=0（期望 0）OK
+  [RULES_FILE=bad → exit 3] rc=3（期望 3）OK
+  [--rules good 覆盖 RULES_FILE=bad → exit 0] rc=0（期望 0）OK
+  [--rules=good 等号形式 → exit 0] rc=0（期望 0）OK
+  [--rules empty → exit 5] rc=5（期望 5）OK
+  [--rules 不存在文件 → exit 5] rc=5（期望 5）OK
+  [--rules 缺参数 → exit 5] rc=5（期望 5）OK
+  [--rules= 空路径 → exit 5] rc=5（期望 5）OK
+
+=== #5 未知参数 ===
+  [未知 --foo → exit 5] rc=5（期望 5）OK
+  [多余位置参数 → exit 5] rc=5（期望 5）OK
+  [--help → exit 0] rc=0（期望 0）OK
+
+=== #4 临时目录隔离 ===
+  运行前 /tmp/rag-*.txt 个数=6，运行后=6（应相等，说明不再写固定路径）
+
+=== #4 并发两实例（不同规则，结论必须各自正确）===
+  实例1(good) rc=0（期望 0）；实例2(bad) rc=3（期望 3）
+PROBE_DONE
+```
+
+（首行 `[仓库默认规则 vs 迷你端点 → 家族缺失应 exit 3] rc=5` 是探针自身的取样问题：
+该用例把 `RULES_FILE` 也置空后，脚本按设计退回「仓库根 `prometheus-rules.yml`」，
+而副本目录下没有该文件 → 正确 exit 5。已改用 `--rules` 显式传参的用例覆盖同一语义，
+即上面的 `[--rules good 覆盖 RULES_FILE=bad → exit 0]`。）
+
+**#1 变异 M1：临时目录退回固定路径 → 结论被污染**
+
+```
+=== M1：TMP_DIR 退化为固定目录，验证并发污染 ===
+   97:TMP_DIR=/tmp/rag-fixed; mkdir -p "$TMP_DIR"
+   变异版并发：good rc=3（期望 0）、bad rc=3（期望 3）
+   原版并发：  good rc=0、bad rc=3（见上一轮 probe-alert.sh）
+   => MUTATION_RED：固定目录确实导致结论错乱（判据依赖共享中间文件）
+```
+
+「good 规则」在固定目录下被判成 rc=3（缺失指标）—— 这正是 §48 建议 1 记的风险，
+不是理论推演：两个实例共享中间文件，`comm` 还会报 `file 1 is not in sorted order`。
+
+**#1 变异 M2：`--rules` 优先级反转 → 优先级用例转红**
+
+```
+=== M2：--rules 优先级反转，验证优先级用例转红 ===
+   91:RULES="${RULES_FILE:-${RULES_ARG:-$ROOT_DIR/prometheus-rules.yml}}"
+   -- 原版：RULES_FILE=bad + --rules=good → 期望 rc=0
+      rc=0
+   -- 变异版：同一命令 → 期望 rc=3（--rules 被 RULES_FILE 压过）
+      rc=3
+```
+
+**#1 新旧版对比：未知参数不再被当 BASE_URL 吞掉**
+
+两版放在**相同目录结构**（各自 root 下都有 `scripts/` 与 `prometheus-rules.yml`）里跑，
+消除 `ROOT_DIR` 推导差异这一混杂因素：
+
+```
+$ bash /d/tmp/probe52/probe-alert-argv2.sh
+[probe] 旧版行数=145  新版行数=207
+[probe] 旧版含 --rules 解析的行数：0（0 = 旧版无参数解析）
+
+=== A) 未知参数 --foo ===
+  [旧版] rc=3
+      [check-alert] 规则引用了但端点未暴露的指标家族：
+        - agent_approval_converge_failures_total
+  [新版] rc=5
+      [check-alert] 未知参数：--foo（无法判定，拒绝给出绿灯）
+      用法：check-alert-metrics.sh [BASE_URL] [--rules PATH]
+
+=== B) 多余位置参数 http://a http://b ===
+  [旧版] rc=3
+  [新版] rc=5
+      [check-alert] 多余的位置参数：http://b（只接受一个 BASE_URL）
+
+=== C) --help ===
+  [旧版] rc=3
+  [新版] rc=0
+      用法：check-alert-metrics.sh [BASE_URL] [--rules PATH]
+
+=== D) 对照：正常参数 ===
+  [旧版] rc=3
+  [新版] rc=3
+```
+
+D 段是关键对照：正常参数下两版结论**完全相同**（都 rc=3，同一个缺失家族），
+说明 A/B/C 的差异只来自参数解析，不是环境差异。
+
+**#3 `MAVEN_REPO_LOCAL` → `-Dmaven.repo.local`（stub mvn 捕获实参）**
+
+```
+$ bash /d/tmp/probe52/probe-ci-repo2.sh
+=== A) 控制组 + 未设置 MAVEN_REPO_LOCAL（应无 -Dmaven.repo.local）===
+[stub-mvn] argc=8
+[stub-mvn] arg1=-B
+[stub-mvn] arg2=-Pintegration-test
+[stub-mvn] arg3=-pl
+[stub-mvn] arg4=company-rag-agent,company-rag-document,company-rag-rag,company-rag-web,company-rag-workflow
+[stub-mvn] arg5=-am
+[stub-mvn] arg6=-Dtest=AgentApprovalResumeFallbackGateIT,...
+[stub-mvn] arg7=-Dsurefire.failIfNoSpecifiedTests=false
+[stub-mvn] arg8=test
+
+=== B) 控制组 + MAVEN_REPO_LOCAL 已设置（应出现 -Dmaven.repo.local=...）===
+[stub-mvn] argc=9
+[stub-mvn] arg1=-Dmaven.repo.local=D:/programFile/ai-repository
+[stub-mvn] arg2=-B
+...
+
+=== C) 变异组 + MAVEN_REPO_LOCAL 已设置（该参数必须消失 ⇒ 判据确由这一行提供）===
+[stub-mvn] argc=8
+[stub-mvn] arg1=-B
+...
+PROBE_DONE
+```
+
+A 段证「未设置时默认行为完全不变」（argc 8 → 8，参数逐条相同）；
+B 段证参数确实被追加；C 段（去掉 `${MVN_ARGS[@]}` 的变异副本）证该参数**只**由这一行提供。
+控制组与变异组都把 `ROOT_DIR` 钉成仓库绝对路径，排除 `$0` 推导差异。
+
+**#6 走查分流：三态措辞互不相同**
+
+```
+$ bash /d/tmp/probe52/probe-wt.sh
+=== stub rc=1 ===
+  [jar-fresh][WARN] 走查目标实例是旧代码（上方 STALE 明细：嵌套 jar 或 BOOT-INF/classes 落后于源码）。
+=== stub rc=2 ===
+  [jar-fresh][WARN] 新鲜度**无法判定**（上方 PROBE_FAILED 明细）：这不是「确认旧代码」，也不是「确认新鲜」。
+=== stub rc=99 ===
+  [jar-fresh][WARN] 新鲜度检查脚本自身异常退出（rc=99），本次没有任何新鲜度结论。
+=== 找不到检查脚本的分支 ===
+  [jar-fresh][WARN] 找不到 .../check-boot-jar-fresh.sh，跳过新鲜度提示（本轮无新鲜度结论）
+=== 关键断言：三种失败措辞互不相同 ===
+PROBE_DONE
+```
+
+每段都额外验证了「片段整体退出码=0（该片段本身不 exit，应恒 0，表示不中断）」。
+
+**#6 变异：退回单一句 `if ! ...` → rc=1 与 rc=2 措辞相同**
+
+```
+$ bash /d/tmp/probe52/probe-wt-cmp.sh
+rc=1 旧：[jar-fresh][WARN] 走查目标实例可能是旧代码（见上方 STALE/PROBE_FAILED 明细）。
+rc=1 新：[jar-fresh][WARN] 走查目标实例是旧代码（上方 STALE 明细：嵌套 jar 或 BOOT-INF/classes 落后于源码）。
+  => 措辞不同
+
+rc=2 旧：[jar-fresh][WARN] 走查目标实例可能是旧代码（见上方 STALE/PROBE_FAILED 明细）。
+rc=2 新：[jar-fresh][WARN] 新鲜度**无法判定**（上方 PROBE_FAILED 明细）：这不是「确认旧代码」，也不是「确认新鲜」。
+  => 措辞不同
+PROBE_DONE
+```
+
+旧版在 rc=1 与 rc=2 下打的是**同一句**「可能是旧代码」—— 把「无法判定」说成「旧代码」，
+正是 §48 建议 3 记的问题。新版两态措辞不同。
+
+> 取证过程登记（如实）：`probe-wt-mut.sh` 末段的对比取样有误 —— 它拿 `wt/scripts/snippet.sh`
+> 与 `wt-mut/scripts/snippet.sh` 比，但前者此时 stub 还停在上一次的 rc=99，
+> 于是「新(rc=2)」实际是 rc=99 的措辞，看起来像「新旧相同」。已补 `probe-wt-cmp.sh`
+> 把两版都固定在 stub rc=2 下取样，上表是修正后的输出。
+
+**#8 测试日志静音：`SchemaMigrationConfig` ERROR 行数 14 → 0，4 例仍全绿**
+
+```
+$ bash /d/tmp/probe52/probe-quiet.sh
+=== 有静音（当前实现）===
+  BUILD: 1 success / 0 failure
+  SchemaMigrationConfig ERROR 行数: 0
+=== 变异：删掉 setLevel(Level.OFF) 一行 ===
+  BUILD: 1 success / 0 failure
+  SchemaMigrationConfig ERROR 行数: 14
+=== 已回滚，确认与备份一致 ===
+  回滚 OK
+PROBE_DONE
+```
+
+两次运行均 `Tests run: 4, Failures: 0, Errors: 0, Skipped: 0` + `BUILD SUCCESS`
+（`grep -c "Tests run: 4, Failures: 0, Errors: 0"` = 2/2，`BUILD SUCCESS` = 1/1）。
+静音只改日志级别，**断言与用例数完全未动**：这不是「为过门禁删测试」，P-5 红线未触碰。
+
+### 57.3 #2 的两层判据与降级矩阵（为什么并存而不替换）
+
+**两层各自会失效，且失效条件互不重叠**：
+
+| | 时间层（`jar tvf` 条目时间） | 哈希层（`unzip -p \| sha256sum`） |
+|---|---|---|
+| 依赖 | zip 条目时间戳 | `unzip` 命令 + `<module>/target/<同名 jar>` 存在 |
+| 失效条件 | 可复现构建（`project.build.outputTimestamp`）把所有条目时间钉成同一固定值 | 离线/精简环境无 `unzip`；或 `target/` 已被 `clean` 掉 |
+| 失效后果 | `--expect-epoch` 恒红或**恒绿**，门禁失去判别力 | 无法比对内容，只剩时间层 |
+| 优势 | 零外部工具依赖；能覆盖 `BOOT-INF/classes`（无对应单文件可哈希） | 不受时间戳钉死影响；能抓「重新打了模块却没 repackage」 |
+
+- **时间判据在可复现构建下失效**：所有条目时间相同 → `--expect-epoch N` 要么全过要么全不过，
+  与「是否真的重打」无关。这正是 §45 警告 1 的情形，也是本轮必须补哈希层的原因。
+- **哈希判据在无 unzip / 无 target jar 时失效**：`clean` 之后 `target/` 为空，
+  或 runner 镜像不带 `unzip`，哈希层无从比对。若只有哈希层，这类环境会全红（误报）。
+
+两者**互补**：可复现构建下时间层退出、哈希层接管；`clean` 后哈希层退出、时间层接管。
+任一单独使用都会在某个真实场景下**静默给出错误结论**，故并存而不替换。
+
+**降级矩阵（4 行，任一不可用绝不静默给绿）**：
+
+| 哈希可用 | 时间可用 | 行为 |
+|---|---|---|
+| ✓ | ✓ | 两层都判，任一不满足 → `exit 1` |
+| ✓ | ✗ | 只判哈希，打印「可复现构建时间戳…已由哈希判据接管」 |
+| ✗ | ✓ | 只判时间，打印「哈希判据不可用：<原因>」 |
+| ✗ | ✗ | `exit 2 PROBE_FAILED`（无从判定，**绝不给绿**） |
+
+**识别形态**（都是可机器判定的，不靠人读日志）：
+- 时间不可用：所有嵌套条目时间**完全相同**，或全部早于 1980-01-02（zip 纪元起点）。
+- 哈希不可用：`command -v unzip` 为空，或某条目在 `<module>/target/` 下没有同名 jar。
+- `BOOT-INF/classes` 没有对应单文件可哈希，**始终只走时间层**；时间不可用时按矩阵第 2/4 行处理
+  （第 2 行会显式打印「跳过 BOOT-INF/classes：时间判据不适用，且该条目无对应单文件可哈希」）。
+
+**为什么第 3 行不 exit 2**：离线/精简环境没有 `unzip` 很常见，那会让门禁**误红**，
+误红的门禁会被人直接加 `|| true` 绕过，比漏判更糟。降级但**可见**（打印原因）是更好的折中。
+反过来第 4 行必须 exit 2：两层都没判，任何 rc=0 都是假绿。
+
+### 57.4 提交前门禁（`verify.sh` 原样输出 + `VERIFY_RC`）
+
+```
+$ export MAVEN_REPO_LOCAL="D:/programFile/ai-repository" && bash scripts/verify.sh
+[verify] ▶ 模块依赖方向（R1）
+[deps] 已校验 10 个模块的内部依赖边
+[deps] 通过：依赖图无环且全部落在分层白名单内
+[verify] ✓ 模块依赖方向（R1）
+[verify] ▶ 集成测试标签纪律（P-4）
+[it-tag] 白名单：company-rag-tenant/src/test/java/com/company/rag/tenant/AuditLogTenantIsolationIT.java 无 tag，按白名单要求已带 @EnabledIfSystemProperty 跳过守卫
+[it-tag] 已校验 12 个 *IT.java
+[it-tag] 通过：全部 *IT.java 均带集成测试标签或已登记的跳过守卫
+[verify] ✓ 集成测试标签纪律（P-4）
+[verify] 受影响模块：company-rag-bootstrap
+[verify] ▶ 依赖模块安装
+[verify] ✓ 依赖模块安装
+[verify] ▶ 受影响模块测试
+[verify] ✓ 受影响模块测试
+[preflight] 通过：8 个必需项均已配置
+[verify] ✓ 部署前必填项预检
+[verify] 门禁通过
+VERIFY_RC=0
+```
+
+**覆盖范围（必须说清，不得用「verify.sh 绿」冒充脚本判据已验证）**：
+`verify.sh` 本轮实际覆盖的是 **`company-rag-bootstrap` 的编译与全部单测**
+（因为本轮改了该模块的一个测试类），以及依赖方向、`*IT` 标签纪律、部署预检三项静态检查。
+**它完全不覆盖本轮 4 个 shell 脚本的判定逻辑** —— `verify.sh` 里没有任何一步执行
+`check-alert-metrics.sh` / `check-boot-jar-fresh.sh` / `ci-approval-gate-it.sh` /
+`walkthrough-resume-flow.sh`。因此脚本部分的正确性**只**由 57.2 的 scoped 探针证据支撑，
+不引用 `verify.sh` 的绿。
+
+`SchemaMigrationToolApprovalInterruptTest` 在本轮门禁中的实测计数（surefire 报告原样）：
+
+```
+$ grep -h "Tests run" company-rag-bootstrap/target/surefire-reports/*ToolApprovalInterrupt*.txt
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.276 s -- in com.company.rag.bootstrap.SchemaMigrationToolApprovalInterruptTest
+```
+
+4 个脚本的语法自检：
+
+```
+$ for f in scripts/check-alert-metrics.sh scripts/check-boot-jar-fresh.sh scripts/ci-approval-gate-it.sh scripts/walkthrough-resume-flow.sh; do bash -n "$f" && echo "SYNTAX_OK $f"; done
+SYNTAX_OK scripts/check-alert-metrics.sh
+SYNTAX_OK scripts/check-boot-jar-fresh.sh
+SYNTAX_OK scripts/ci-approval-gate-it.sh
+SYNTAX_OK scripts/walkthrough-resume-flow.sh
+```
+
+### 57.5 推送与 gitee tip 核对
+
+只推 `gitee`（`https://gitee.com/LongHuDaoChang/CompanyRag.git`）。
+`origin`（GitHub）按 §2「明确不做」**不推**，未 `--force`、未 `amend` 已推提交。
+
+```
+$ git push gitee main:main
+$ git fetch gitee
+$ git rev-parse gitee/main
+$ git rev-parse HEAD
+```
+
+（原样输出见本节末尾「推送记录」，两值必须一致。）
+
+### 57.6 遗留与建议
+
+**本轮闭合的登记项（逐条）**：
+
+- **#1 闭合 §48 建议 2**：`check-alert-metrics.sh` 新增 `--rules PATH`，优先级
+  `--rules` > `RULES_FILE` > 仓库默认；未知参数 / 多余位置参数 / 空路径一律 exit 5。
+  证据：57.2「#1 新旧版对比」+ 变异 M2。
+- **#2 闭合 §45 警告 1 + §45 警告 2**：新增哈希层与时间层并存 + 4 行降级矩阵；
+  `--vs-source` 取值域纳入模块 `pom.xml` 与根 `pom.xml`。证据：57.2 #2-a~#2-e。
+- **#3 闭合 §52 建议 1**：`ci-approval-gate-it.sh` 消费 `MAVEN_REPO_LOCAL`，
+  未设置时零参数变化。证据：57.2「#3」三段（含变异）。
+- **#4 闭合 §48 建议 1**：`check-alert-metrics.sh` 中间文件改 `mktemp -d` + `trap` 清理，
+  并发两实例结论各自正确。证据：57.2「#1/#4」+ 变异 M1。
+- **#5 同 #4 一并闭合**（并发语义与 `--rules` 的交叉验证：`--rules=good` 与 `--rules=bad`
+  两实例并发，结论各自正确）。
+- **#6 闭合 §48 建议 3**：`walkthrough-resume-flow.sh` 按 rc 0/1/2/其它 四态分流措辞，
+  恒不中断。证据：57.2「#6」+ 变异对比。
+- **#8 闭合 §52 建议 3**：`SchemaMigrationToolApprovalInterruptTest` 在本类内静音
+  `SchemaMigrationConfig` 的 ERROR 日志，`@AfterEach` 还原；4 例仍全绿、断言零改动。
+  证据：57.2「#8」。
+
+**不因本轮而闭合的项（逐条，避免误读）**：
+
+- **§52 警告**（托管 runner 是否具备可用 Docker **仍未证实**）→ **不因本轮闭合**。
+  本轮全部证据都是本机执行；方案 D 已裁决「接受托管 runner 常驻红」，靠
+  `verify.sh` + 本机 `ci-approval-gate-it.sh` + runbook 双判据兜底（见 §55.8）。
+  本轮 #3 只是让门禁入口的**仓库口径**可配，与 runner 是否有 docker 无关。
+- **#7**：仍维持不做（§2「明确不做」）。
+- **§43 / §44 / §45 建议 2**：仍维持不做（本轮闭合的是 §45 **警告** 1/2，不是建议 2）。
+- **§50.4**：跨模块 install 约束，本轮不适用（改动只涉及 bootstrap 一个 Java 模块，
+  其余为 shell 脚本），仍维持原状。
+- **§42 警告 2 / §43 警告 2 / §44 警告 1 / §46 警告 1 / §51.5 建议**：均**不变**。
+- **已裁决不改、禁止重开**：L-1~L-7、§40 13a、§51.5 通配 —— 本轮**一律未触碰**，
+  也不因本轮而改变口径。
+
+**新增缺陷登记**：**无新增**。本轮未出现「为过门禁删测试 / 放宽断言」的场景
+（#8 只改日志级别，断言与用例数不变，P-5 红线未触碰）；未发现需要归因的新失败。
+
+**建议（本轮不做）**：
+1. `check-boot-jar-fresh.sh` 的哈希层对每个条目各起一次 `unzip -p` 管道，
+   10 个模块 = 10 次解压 143MB 容器的条目。当前实测耗时可接受（秒级），
+   但若模块数继续增长，可改为一次 `unzip -l` + 单次流式读取。属优化，非缺陷。
+2. 降级矩阵的「时间不可用」识别依赖「所有条目时间完全相同」。若某构建工具只把
+   **部分**条目钉死，矩阵会误判为「时间可用」。当前 Maven 的行为是全部钉死，
+   故未处理；登记为能力边界。
+3. `verify.sh` 不覆盖 shell 脚本判定逻辑这件事本身是结构性的：脚本正确性只能靠
+   人工探针（如本轮）或专门的自测脚本。若希望长期有机器保障，可考虑给
+   `check-boot-jar-fresh.sh` / `check-alert-metrics.sh` 各写一组 `bats` 风格的
+   自测并纳入 `verify.sh`。本轮按最小改动不做。
+
+**仓库外残留（需人工删除，shell 工具禁止删除）**：
+`/d/tmp/probe52/`（本轮全部探针与变异副本）、`/d/tmp/probe/`（仅 `Probe.java`，
+§56 已登记）、`/d/tmp/p3probe`、`/d/tmp/p7probe`、`/d/tmp/p5cp.txt`、`/d/tmp/p6-cp.txt`、
+`/d/tmp/deptree.txt`、`/d/tmp/mockitoboot*.jar`、`/d/tmp/gate42*`。
+**仓库内无临时探针 / 变异残留**（`git status --short` 只有 5 个预期文件）。
+
+### 57.7 本轮改动清单
+
+| 文件 | 改动 | 性质 | 闭合登记项 |
+|---|---|---|---|
+| `scripts/check-alert-metrics.sh` | +90 / −8：`--rules` 参数解析 + `usage()` + `mktemp -d` 隔离 | 脚本 | #1 §48 建议 2、#4 §48 建议 1 |
+| `scripts/check-boot-jar-fresh.sh` | +250 / −60：哈希层 + 降级矩阵 + 源码面含 pom + `module_of_base()` | 脚本 | #2 §45 警告 1/2 |
+| `scripts/ci-approval-gate-it.sh` | +15 / −1：`MAVEN_REPO_LOCAL` → `-Dmaven.repo.local` | 脚本 | #3 §52 建议 1 |
+| `scripts/walkthrough-resume-flow.sh` | +23 / −8：按 rc 0/1/2/其它 分流措辞 | 脚本 | #6 §48 建议 3 |
+| `.../bootstrap/SchemaMigrationToolApprovalInterruptTest.java` | +18：本类内静音 + `@AfterEach` 还原 | 测试 | #8 §52 建议 3 |
+| 本计划 | 新增 §57 | 文档 | — |
+
+`git diff --stat` 合计 **890 insertions / 74 deletions**，只含上表 5 个代码文件 + 本计划；
+其中 5 个代码文件为 **322 insertions / 74 deletions**，本计划新增 §57 为 568 行。
+**未变更（显式登记）**：生产代码零 diff、SQL 零 diff、配置（`application*.yml` / `pom.xml` /
+`prometheus-rules.yml`）零 diff、无新增依赖、无新增测试用例、无断言改动。

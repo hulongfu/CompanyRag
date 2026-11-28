@@ -173,12 +173,25 @@ fi
 # ============================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -x "$SCRIPT_DIR/check-boot-jar-fresh.sh" ]; then
-    if ! "$SCRIPT_DIR/check-boot-jar-fresh.sh" --vs-source; then
-        echo "[jar-fresh][WARN] 走查目标实例可能是旧代码（见上方 STALE/PROBE_FAILED 明细）。" >&2
-        echo "[jar-fresh][WARN] 若本轮结论要写进计划/runbook，请先 bash scripts/walkthrough-run-app.sh 全量重打再起实例。" >&2
-    fi
+    "$SCRIPT_DIR/check-boot-jar-fresh.sh" --vs-source
+    fresh_rc=$?
+    # 三种退出码的处置完全不同，必须分开说，否则「无法判定」会被读成「确认是旧代码」：
+    #   1 = STALE，确实陈旧 → 结论可能跑在旧代码上，重打
+    #   2 = PROBE_FAILED，判据失效（jar 缺失 / 条目解析不了 / 两层判据都不可用）→ 无从判断，
+    #       不能据此断言旧代码，但同样不能当成新鲜：先查探针本身
+    #   其它 = 脚本异常退出（语法错、权限、依赖缺失）→ 提示脚本自身有问题
+    # 三种情况都只警告不中断，退出码不参与本脚本的成败判定。
+    case "$fresh_rc" in
+        0) ;;
+        1) echo "[jar-fresh][WARN] 走查目标实例是旧代码（上方 STALE 明细：嵌套 jar 或 BOOT-INF/classes 落后于源码）。" >&2
+           echo "[jar-fresh][WARN] 若本轮结论要写进计划/runbook，请先 bash scripts/walkthrough-run-app.sh 全量重打再起实例。" >&2 ;;
+        2) echo "[jar-fresh][WARN] 新鲜度**无法判定**（上方 PROBE_FAILED 明细）：这不是「确认旧代码」，也不是「确认新鲜」。" >&2
+           echo "[jar-fresh][WARN] 先按 PROBE_FAILED 的提示修好探针（boot jar 是否存在、条目能否解析、unzip 是否可用），再决定是否重打。" >&2 ;;
+        *) echo "[jar-fresh][WARN] 新鲜度检查脚本自身异常退出（rc=$fresh_rc），本次没有任何新鲜度结论。" >&2
+           echo "[jar-fresh][WARN] 请先单独跑 bash scripts/check-boot-jar-fresh.sh --vs-source 定位脚本问题。" >&2 ;;
+    esac
 else
-    echo "[jar-fresh][WARN] 找不到 $SCRIPT_DIR/check-boot-jar-fresh.sh，跳过新鲜度提示" >&2
+    echo "[jar-fresh][WARN] 找不到 $SCRIPT_DIR/check-boot-jar-fresh.sh，跳过新鲜度提示（本轮无新鲜度结论）" >&2
 fi
 
 TOKEN=$(curl -s -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
