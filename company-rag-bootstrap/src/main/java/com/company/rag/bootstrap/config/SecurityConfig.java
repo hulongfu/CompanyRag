@@ -112,6 +112,10 @@ public class SecurityConfig {
                 auth.requestMatchers(new AntPathRequestMatcher("/approval-center")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/mcp-status")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/workflow-definitions")).permitAll();
+                // /audit-log.html 原先靠 /*.html 通配匿名放行，通配已删除（§51），改为显式条目。
+                // 安全面口径：匿名可达页面清单自此为可枚举的显式集合，将来新增 .html 页面路由
+                // 必须同步在此补白名单，否则匿名访问得到 401（SecurityConfigPageWhitelistTest 反射守卫会转红）。
+                auth.requestMatchers(new AntPathRequestMatcher("/audit-log.html")).permitAll();
 
                 // 放行静态资源
                 auth.requestMatchers(new AntPathRequestMatcher("/static/**")).permitAll();
@@ -119,7 +123,6 @@ public class SecurityConfig {
                 auth.requestMatchers(new AntPathRequestMatcher("/assets/**")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/*.js")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/*.css")).permitAll();
-                auth.requestMatchers(new AntPathRequestMatcher("/*.html")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/*.ico")).permitAll();
 
                 // Swagger UI 和 API 文档：仅开发环境放行（rag.security.permit-swagger=true）。

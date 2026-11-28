@@ -110,6 +110,20 @@ class SecurityConfigPageWhitelistTest {
     }
 
     /**
+     * 反向守卫（§51）：未声明的根级 {@code .html} 路径必须 401。
+     *
+     * <p>历史缺陷：{@code SecurityConfig} 曾有 {@code /*.html} 通配 permitAll，任意根级单段
+     * {@code .html} 都被匿名放行 —— 该路径当时返回 404（放行但无 handler）而非 401，
+     * 「非 401/403」口径的反射守卫对其永久绿灯。通配收敛为显式条目后本例断言 401：
+     * 若有人把通配加回来，本例立刻转红（实得 404），反射守卫也随之恢复对 {@code .html}
+     * 路由的判别力。</p>
+     */
+    @Test
+    void undeclaredRootHtmlPathRequiresAuthentication() throws Exception {
+        mockMvc().perform(get("/__not-a-route__.html")).andExpect(status().isUnauthorized());
+    }
+
+    /**
      * 反射守卫：PageController 声明的每条页面路由都必须能匿名访问。
      * 新增页面路由却忘记加白名单时本例直接转红 —— 本次缺陷正是这类漏配。
      */

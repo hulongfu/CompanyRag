@@ -6802,6 +6802,248 @@ MODULE_RC=0
   （`initTable` 短路 + `requireValidSchema` 逐字相同）。真正的收敛要么把这段下沉到共享模块，
   要么让其中一侧继承另一侧 —— 属重构，超出本轮范围，未做。
 - §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
-  §44 警告 1/2、§43 警告 2、§42 警告 1/2、§41 警告 1/2、§40 13a 均不变。
+  §44 警告 1/2、§43 警告 2、§42 警告 1/2、§40 13a 均不变。
+- ~~§41 警告 1/2~~ → **§51 已闭合**（`/*.html` 通配删除、`/audit-log.html` 改显式条目、
+  守卫补反向 401 断言，对 `.html` 路由恢复判别力）。
 - **本轮主代码零改动**：仅新增 1 个测试文件 + 计划/runbook 文档。
   `D:/programFile/ai-repository` 里的 tenant jar 是**回滚后**重新 install 的，与源码一致。
+
+---
+
+## §51 `/*.html` 通配收敛为显式条目 + 守卫补「能真正判红」的反向断言（闭合 §41 警告 1/2）
+
+### 51.0 触发点与范围
+
+§41 警告 1/2（= runbook 13c，🟡 登记待办）：`SecurityConfig` 有
+`auth.requestMatchers(new AntPathRequestMatcher("/*.html")).permitAll()`，匿名放行**任意根级单段
+`.html`**。两条同源后果：
+
+- **警告 1**：`SecurityConfigPageWhitelistTest.everyPageControllerRouteIsPermittedAnonymously`
+  断言「非 401/403」，对带 `.html` 后缀的页面路由**永久绿灯** —— 新增
+  `@GetMapping("/xxx.html")` 即使完全漏配白名单也照样匿名可达，§40 声称的
+  「漏配会转红」只对不带 `.html` 后缀的路由成立。
+- **警告 2**：该通配的授权面大于文档给人的印象。`PageController` 的
+  `/audit-log.html`（`PageController.java:56`）在 `SecurityConfig` 内**没有任何显式条目**，
+  放行完全来自通配；按 §40 的显式清单审计「哪些页面匿名可达」会漏掉它。
+
+runbook 13c 登记的两个闭合方向（① 守卫改为「存在显式白名单条目」；② 收敛通配）
+**必须一起做**才真正闭合：只加显式条目而留着通配，漏配照样 200，守卫仍然骗不过；
+只改守卫断言为「存在显式条目」则要用反射去掏 `AuthorizationFilter` 内部的 matcher 表，
+成本高且脆弱。**裁决**：走「显式条目 + 删通配 + 反向行为断言」路线 ——
+反向断言（请求一个未声明的根级 `.html`，断言 401）比反射读 matcher 干净得多：
+通配存在时该路径返回 404（放行但无 handler），必须让它红。
+
+范围纪律：**只动 `/*.html`**，不顺手动 `/*.js`、`/*.css`、`/*.ico`（超出本轮范围，
+favicon 另有通道）；不改 `PageController` 路由（`/audit-log.html` 是线上入口，
+`README.md:132/427/454` 与 `index.html:1740` 的跳转依赖它）；不放开 `/api/**`；
+swagger（`SecurityConfig` 内单独显式列出，dev-only）与 actuator 条目不动。
+
+### 51.1 实施（2 个文件）
+
+**`SecurityConfig.java`**（原 :122 的通配删除；页面白名单段末尾补显式条目）：
+
+```java
+auth.requestMatchers(new AntPathRequestMatcher("/workflow-definitions")).permitAll();
+// /audit-log.html 原先靠 /*.html 通配匿名放行，通配已删除（§51），改为显式条目。
+// 安全面口径：匿名可达页面清单自此为可枚举的显式集合，将来新增 .html 页面路由
+// 必须同步在此补白名单，否则匿名访问得到 401（SecurityConfigPageWhitelistTest 反射守卫会转红）。
+auth.requestMatchers(new AntPathRequestMatcher("/audit-log.html")).permitAll();
+
+// 放行静态资源
+auth.requestMatchers(new AntPathRequestMatcher("/static/**")).permitAll();
+...
+auth.requestMatchers(new AntPathRequestMatcher("/*.css")).permitAll();
+// ← /*.html 通配已删除，其余通配保持不动
+auth.requestMatchers(new AntPathRequestMatcher("/*.ico")).permitAll();
+```
+
+**`SecurityConfigPageWhitelistTest.java`**：原反射守卫**不动**（收敛通配后它自然恢复判别力），
+新增一条能真正判红的反向守卫：
+
+```java
+@Test
+void undeclaredRootHtmlPathRequiresAuthentication() throws Exception {
+    mockMvc().perform(get("/__not-a-route__.html")).andExpect(status().isUnauthorized());
+}
+```
+
+**安全面变更说明（必须写清）**：收敛后「匿名可达页面清单」变成可枚举的显式集合
+（`/`、`/index`、`/chat`、`/login`、`/documents`、`/admin`、`/eval`、`/approval-center`、
+`/mcp-status`、`/workflow-definitions`、`/audit-log.html`）。将来新增 `.html` 页面路由
+**必须**同步在 `SecurityConfig` 加白名单，否则匿名访问 401 —— 这正是本轮要的效果，
+反射守卫与反向守卫双向锁死。当前仓库内不存在任何根级单段 `.html` 静态文件
+（`templates/` 下 9 个 html 全在 `classpath:/templates/`，不在 `application.yml:27` 的
+static-locations 映射路径内），前端 Vue/Element Plus 全走 CDN，无本地 `/*.html` 依赖，
+故删除通配对现有前端零影响（真机复核见 51.4）。
+
+### 51.2 窄范围验证（基线 5 例全绿）
+
+```
+$ export MAVEN_REPO_LOCAL="D:/programFile/ai-repository"
+$ mvn -o -pl company-rag-bootstrap test -Dtest=SecurityConfigPageWhitelistTest -DfailIfNoSpecifiedTests=false
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 6.820 s -- in com.company.rag.bootstrap.config.SecurityConfigPageWhitelistTest
+[INFO]
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+SCOPED_RC=0
+```
+
+（新增例的 401 在测试日志里以 `WARN ... SecurityConfig -- 认证失败：URI=/__not-a-route__.html`
+留痕，证明该 401 是授权层判的，不是 handler 层。）
+
+### 51.3 变异判别力（三次，改完即回滚）
+
+MUT-C 改的是 `company-rag-web`，bootstrap 从本地仓库取 web jar，
+**必须先 `mvn -o -pl company-rag-web -DskipTests install` 才生效**（同 §50.4 跨模块变异生效条件）。
+
+| 变异 | 改动 | 结果 |
+|---|---|---|
+| MUT-A | 把 `/*.html` 通配加回 `SecurityConfig` | 仅 `undeclaredRootHtmlPathRequiresAuthentication` 转红：`expected:<401> but was:<404>`（放行但无 handler） |
+| MUT-B | 删掉 `/audit-log.html` 显式条目 | 仅反射守卫转红：`/audit-log.html` 实得 401 |
+| MUT-C | `PageController` 临时加无白名单的 `@GetMapping("/probe.html")` + install | 反射守卫转红：`/probe.html` 实得 401 —— **.html 路由从此有牙** |
+
+**MUT-A 原样输出**（`MUTA_RC=1`）：
+
+```
+[ERROR] Tests run: 5, Failures: 1, Errors: 0, Skipped: 0 <<< FAILURE! -- in ...SecurityConfigPageWhitelistTest
+[ERROR] ...undeclaredRootHtmlPathRequiresAuthentication -- <<< FAILURE!
+java.lang.AssertionError: Status expected:<401> but was:<404>
+	at ...SecurityConfigPageWhitelistTest.undeclaredRootHtmlPathRequiresAuthentication(SecurityConfigPageWhitelistTest.java:123)
+[INFO] BUILD FAILURE
+MUTA_RC=1
+```
+
+**MUT-B 原样输出**（surefire 报告原文，`MUTB_RC=1`）：
+
+```
+[ERROR] ...everyPageControllerRouteIsPermittedAnonymously -- <<< FAILURE!
+java.lang.AssertionError:
+[PageController 声明的页面路由 /audit-log.html 被安全白名单漏掉]
+Expecting actual:
+  401
+not to be equal to:
+[INFO] BUILD FAILURE
+MUTB_RC=1
+```
+
+**MUT-C 原样输出**（先 install 变异后的 web jar：`INSTALL_RC=0`，`MUTC_RC=1`）：
+
+```
+[ERROR] ...everyPageControllerRouteIsPermittedAnonymously -- <<< FAILURE!
+java.lang.AssertionError:
+[PageController 声明的页面路由 /probe.html 被安全白名单漏掉]
+Expecting actual:
+  401
+not to be equal to:
+[INFO] BUILD FAILURE
+MUTC_RC=1
+```
+
+MUT-C 正是 §41 警告 1 登记的原始场景（新增 `.html` 路由漏配白名单）的直接复现：
+改动前它匿名 200/404、守卫永不转红；本轮起它以 401 暴露。
+
+**回滚确认**（删 `probe`、web jar 重装回滚版后，工作区只剩本轮预期的 2 个文件）：
+
+```
+$ git diff --stat
+ .../com/company/rag/bootstrap/config/SecurityConfig.java   |  5 ++++-
+ .../bootstrap/config/SecurityConfigPageWhitelistTest.java  | 14 ++++++++++++++
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+```
+
+回滚 + web jar 重装后窄范围重跑：`Tests run: 5, Failures: 0` `SCOPED_RC=0`。
+
+**模块全量**：
+
+```
+$ mvn -o -pl company-rag-bootstrap test
+[INFO] Tests run: 24, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+MODULE_RC=0
+```
+
+（含 `SecurityConfigAsyncDispatchTest` 2 例、`JwtAuthenticationFilterFailClosedTest` 6 例
+等既有安全族测试，确认删通配未波及 ASYNC/认证链路。）
+
+### 51.4 真机复核（§41 纪律：授权类变更不许只用测试冒充真机）
+
+起实例前 `netstat -ano | grep -E ":(8080|9081)\s"` → **无任何监听**。
+打包（外层 mtime 不可信，判据看嵌套条目，§37 警告 1）：
+
+```
+$ date "+BUILD_START=%F %T"
+BUILD_START=2026-11-28 13:56:02
+$ mvn -o -pl company-rag-bootstrap clean package -DskipTests
+[INFO] BUILD SUCCESS
+PKG_RC=0
+```
+
+新鲜度门禁（`--vs-source`，`FRESH_RC=0`）关键行：
+
+```
+[jar-fresh]   实际 新鲜 BOOT-INF/lib/company-rag-web-1.0.0-SNAPSHOT.jar -> 2026-11-28 13:54:54（期望 ≥ 13:54:34）
+[jar-fresh]   实际 新鲜 BOOT-INF/classes(最新 .class) -> 2026-11-28 13:56:14（期望 ≥ 13:53:19）
+[jar-fresh] 通过：9 个嵌套模块 jar 与 BOOT-INF/classes 均满足新鲜度判据
+```
+
+嵌套条目直读复核：`SecurityConfig.class` 条目时间 **13:56:14** ≥ 构建开始 13:56:02，
+web jar 是 MUT-C 回滚后重装的 13:54:54 版本 —— jar 里就是本轮代码。
+`WALKTHROUGH_PACKAGE=0` 起实例：`Started CompanyRagApplication in 118.707 seconds`（PID 13840）。
+
+匿名可达页面（期望全 200，**实测全 200**）：
+
+```
+== / ==                    HTTP/1.1 200  bytes=98208  ctype=text/html;charset=UTF-8
+== /index ==               HTTP/1.1 200  bytes=98208  ctype=text/html;charset=UTF-8
+== /chat ==                HTTP/1.1 200  bytes=98208  ctype=text/html;charset=UTF-8
+== /login ==               HTTP/1.1 200  bytes=3919   ctype=text/html;charset=UTF-8
+== /documents ==           HTTP/1.1 200  bytes=9749   ctype=text/html;charset=UTF-8
+== /admin ==               HTTP/1.1 200  bytes=4757   ctype=text/html;charset=UTF-8
+== /eval ==                HTTP/1.1 200  bytes=33030  ctype=text/html;charset=UTF-8
+== /approval-center ==     HTTP/1.1 200  bytes=52813  ctype=text/html;charset=UTF-8
+== /mcp-status ==          HTTP/1.1 200  bytes=1877   ctype=text/html;charset=UTF-8
+== /workflow-definitions == HTTP/1.1 200  bytes=15904 ctype=text/html;charset=UTF-8
+== /audit-log.html ==      HTTP/1.1 200  bytes=15500  ctype=text/html;charset=UTF-8
+```
+
+`/audit-log.html` 200 且 15500 字节完整页面 —— 显式条目接管了原通配的放行职责，线上入口无回归。
+
+收敛的实质变更（改动前全 404=放行但无 handler，**实测全 401**）：
+
+```
+== /index.html ==            HTTP/1.1 401  {"code":401,"message":"未认证或 Token 无效"}
+== /login.html ==            HTTP/1.1 401  {"code":401,"message":"未认证或 Token 无效"}
+== /admin.html ==            HTTP/1.1 401  {"code":401,"message":"未认证或 Token 无效"}
+== /approval-center.html ==  HTTP/1.1 401  {"code":401,"message":"未认证或 Token 无效"}
+== /__not-a-route__.html ==  HTTP/1.1 401  {"code":401,"message":"未认证或 Token 无效"}
+```
+
+未外溢确认（期望仍 401，**实测仍 401**）：
+
+```
+== /api/session/sp-1 ==  HTTP/1.1 401  {"code":401,"message":"未认证或 Token 无效"}
+== /chat-x ==            HTTP/1.1 401  {"code":401,"message":"未认证或 Token 无效"}
+== /nope ==              HTTP/1.1 401  {"code":401,"message":"未认证或 Token 无效"}
+```
+
+验毕停实例（`WALKTHROUGH_STOP_ONLY=1`，`STOP_RC=0`，端口 8080 已释放；
+本轮走查实例无未落盘审批状态，可安全停）。
+
+### 51.5 遗留与建议
+
+- **§41 警告 1（守卫对 `.html` 路由永久绿灯）→ 本轮闭合**：通配已删，
+  反射守卫恢复判别力（MUT-B/MUT-C 实证），另有反向守卫锁死通配回潮（MUT-A 实证）。
+- **§41 警告 2（`/*.html` 授权面大于文档印象）→ 本轮闭合**：匿名可达集合现为
+  可枚举的显式清单（51.1 列出 11 条），审计时不再需要记「两条放行通道」。
+- **警告（流程约束）**：将来新增 `.html` 后缀页面路由**必须**同步在 `SecurityConfig`
+  补显式 permitAll，否则匿名访问 401。反射守卫会把这类漏配在 CI 转红，但**线上首次访问
+  用户先撞到 401** —— 这是显式白名单模型的固有代价，属本轮裁决接受的预期行为。
+- **建议（未动，超出范围）**：`/*.js`、`/*.css`、`/*.ico` 仍是根级通配。当前仓库无任何
+  根级单段 `.js`/`.css`/`.ico` 静态文件，且 favicon 走 `spring.web.resources.add-mappings`
+  之外的独立条目，不构成同类守卫盲区（PageController 没有这类后缀的路由），故本轮不动。
+  若将来出现 `.js` 后缀的页面路由需求，按本轮同法收敛。
+- §50.4 警告（断言消息不可省 / 跨模块变异生效条件）→ 本轮 MUT-C 再次依赖后者
+  （先 install web jar 才看到变异生效），已在 51.3 落实。
+- §49.4 建议 2、§48 警告与建议 1/2/3、§47 建议 1/2/3、§46 警告 1、§45 建议 1/2、
+  §44 警告 1/2、§43 警告 2、§42 警告 1/2、§40 13a 均不变。
+- 13a（sessionId 路径段特殊字符）仍按 §40 裁决登记不修。

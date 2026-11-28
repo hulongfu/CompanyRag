@@ -572,17 +572,24 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     `{"code":401,"message":"未认证或 Token 无效"}`，证明未顺带放开 `/api/**`；
     `/chat-x`、`/nope`、`/chat/` 均 **401**，证明放行是精确路径而非前缀外溢。
     **真机结论与 §40 测试结论一致，无不一致**。实测命令与响应原文见 §41 第 3 节。
-    13c. 🟡 **`/*.html` 静态通配使 §40 反射守卫对 `.html` 后缀路由永久绿灯 —— 登记待办**。
-    `SecurityConfig` 的 `AntPathRequestMatcher("/*.html")).permitAll()` 会匿名放行**任意根级单段
-    `.html`** 路径。`PageController` 的 `/audit-log.html` 真机 200，但 `SecurityConfig` 内
-    **无任何 audit-log 显式白名单条目**，其放行完全来自该通配。后果：将来新增
-    `@GetMapping("/xxx.html")` 页面路由时，即使忘记配白名单也照样匿名 200，反射守卫
-    （断言「非 401/403」）**永远不会转红** —— §40 的「新增页面路由漏配会转红」这一保证
-    只对**不带 `.html` 后缀**的路由成立。**当前不构成泄露**：实测 `/index.html`、`/login.html`、
-    `/admin.html`、`/approval-center.html` 全部 **404**（`classpath:/templates/` 不在静态映射路径，
-    模板不可被静态 handler 直出）。**待办**：把守卫断言从「非 401/403」改为「存在显式页面白名单
-    条目」，或把 `/*.html` 收敛为显式静态目录前缀。审计「哪些页面匿名可达」时须记住
-    放行通道有**两条**（显式条目 + 该通配），只看显式清单会漏 `/audit-log.html`。
+    13c. ✅ **`/*.html` 静态通配已收敛为显式条目，反射守卫对 `.html` 路由恢复判别力（2026-11-28，详见计划文档 §51）**。
+    原缺陷：`SecurityConfig` 的 `AntPathRequestMatcher("/*.html")).permitAll()` 匿名放行**任意根级单段
+    `.html`** 路径，`PageController` 的 `/audit-log.html` 的放行完全来自该通配而非显式条目；
+    将来新增 `@GetMapping("/xxx.html")` 页面路由即使漏配白名单也照样匿名可达，
+    反射守卫（断言「非 401/403」）永远不会转红。**本轮闭合（两个方向一起做，单做其一不成立）**：
+    ① `SecurityConfig` 删除 `/*.html` 通配，`/audit-log.html` 改为与相邻页面条目同写法的**显式
+    permitAll**；② `SecurityConfigPageWhitelistTest` 新增反向守卫
+    `undeclaredRootHtmlPathRequiresAuthentication`（请求未声明的 `/__not-a-route__.html` 断言 **401**；
+    通配存在时它返回 404=放行但无 handler，必红），原反射守卫保留不动。
+    **现状口径**：匿名可达页面集合现为**可枚举的显式清单**（`/`、`/index`、`/chat`、`/login`、
+    `/documents`、`/admin`、`/eval`、`/approval-center`、`/mcp-status`、`/workflow-definitions`、
+    `/audit-log.html`），审计时不再存在「第二条放行通道」；守卫从此对 `.html` 路由**也有牙**
+    （变异 MUT-B 删显式条目、MUT-C 新增无白名单的 `/probe.html` 均实测转红）。
+    **真机实测**：11 条显式页面全 200（含 `/audit-log.html` 无回归）；`/index.html`、`/login.html`、
+    `/admin.html`、`/approval-center.html`、`/__not-a-route__.html` 由改动前的 404 全部变为 **401**
+    （本轮的实质变更）；`/api/session/sp-1`、`/chat-x`、`/nope` 仍 401，未外溢。
+    **流程约束**：将来新增 `.html` 页面路由**必须**同步在 `SecurityConfig` 补白名单，否则匿名 401
+    （CI 反射守卫会转红，但线上用户先撞到 401）—— 这正是显式白名单模型要的效果。
     13a. 🟡 **`GET /api/session/{sessionId}` 对含 `/`、`;`、`%` 的 sessionId 直接 400 —— 登记不修**。
     Tomcat 拒绝路径段中的编码 `/` 与矩阵分号。写路径无损：特殊字符 sessionId
     （中文 / 空格 / `&` `?` `#` `"` `'` `<` `>` `|`）能正常落库并原样取回。
