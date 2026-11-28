@@ -5746,7 +5746,8 @@ MAVEN_REPO_LOCAL="D:/programFile/ai-repository" WALKTHROUGH_PACKAGE_ONLY=1 \
   （`verify.sh:29-31` 早已提出同一建议，仍未落地）。
 - **建议 2**：本轮探针全在仓库外 `D:/tmp/probe45/`（`stub-ok.sh` / `stub-locked.sh` /
   `stub-jar-fresh.sh`），未固化为可重复执行的回归测试（与 §43 建议 2、§44 建议 2 同源，
-  按最小范围刻意不做）。**待清理：`D:/tmp/probe45/`。**
+  按最小范围刻意不做）。~~**待清理：`D:/tmp/probe45/`。**~~ → **复核已不存在（2026-11-28，见 §56）**：
+  `ls -d /d/tmp/probe45` → `No such file or directory`（rc=2），无需再清理。
 - **建议 3**：`walkthrough-resume-flow.sh`（走查第二个入口）目前**未**接新鲜度门禁 ——
   它只发 HTTP，不负责起实例，加校验会打乱「实例已在跑时反复重放链路」的节奏。
   若要闭合，适合放在 `--clean-only` 之后、login 之前，作为一次性警告而非硬门禁。
@@ -6471,13 +6472,15 @@ PROBE_RC=1                     # 门禁非 0 只打 WARN，走查照常往下走
   并经两次方向相反的变异证明判据真实生效）。
 - **事故登记**：本轮无 `clean package`，各模块 `target/` 未被清空，§47 走查实例（PID 13232）
   全程在线，端点证据可直接复现。
-- **待清理（仓库外，需手工执行，shell 工具不允许 rm）**：
-  - `D:/tmp/probe48/`（`settings.xml.orig.bak` / `match-harness.sh` /
+- ~~**待清理（仓库外，需手工执行，shell 工具不允许 rm）**~~ → **2026-11-28 复核：以下各项均已不存在，无需再清理**（见 §56）：
+  - ~~`D:/tmp/probe48/`（`settings.xml.orig.bak` / `match-harness.sh` /
     `rules-badlabel.yml` / `rules-prefix.yml` / `rules-good.yml` / `rules-typo.yml` /
-    `rules-keysuffix.yml` / `rules-timer.yml` / `rules-empty.yml`）
-  - **走查实例仍在运行**：PID 13232 监听 8080/9081，本轮结论依赖它，请保留至 §45 建议 3
-    复核完成；要停用 `WALKTHROUGH_STOP_ONLY=1 bash scripts/walkthrough-run-app.sh`。
-  - `D:/tmp/probe47/` 与容器 `probe47-prom` 已由用户删除（§47 登记项已结）。
+    `rules-keysuffix.yml` / `rules-timer.yml` / `rules-empty.yml`）~~
+    → `ls -d /d/tmp/probe48` → `No such file or directory`（rc=2）。
+  - ~~**走查实例仍在运行**：PID 13232 监听 8080/9081，本轮结论依赖它，请保留至 §45 建议 3
+    复核完成；要停用 `WALKTHROUGH_STOP_ONLY=1 bash scripts/walkthrough-run-app.sh`。~~
+    → `tasklist /FI "PID eq 13232"` → 「没有运行的任务匹配指定标准」，8080 / 9081 均无监听。
+  - ~~`D:/tmp/probe47/` 与容器 `probe47-prom` 已由用户删除（§47 登记项已结）。~~ → 复核一致。
 
 ---
 
@@ -8011,3 +8014,158 @@ GET https://go-api.gitee.com/LongHuDaoChang/CompanyRag/gitee-go/ipipe/rest/v5/pi
 若将来出现 ① 门禁类继续增长导致本机跑一次超过可接受时长，或 ② 托管 runner 开始提供 docker，
 或 ③ 有一个已验证支持 `CREATE ROLE` + `CREATE EXTENSION vector` 的免费 pgvector 实例，
 则重开 §55.3 的评估。三者任一成立前，**不重复调研同一条路**。
+
+---
+
+## §56 spec 末行「仍打开的缺口」口径订正 + 两条登记项结清（纯文档，零代码）
+
+日期：2026-11-28。范围：**只有三处文档订正 + 一次门禁实跑**。
+**零代码、零脚本、零 SQL、零配置改动**（`git diff --stat` 仅 3 个 md）。
+
+### 56.1 触发点与范围
+
+任务书指出 spec 末行（`...-design.md:2312`）的当前状态声明已过时：
+
+> **仍打开的缺口**：G-5（§7-13 / §7-14 生产装配与前端行为无自动化回归，需先确认是否引入最小 JS 测试设施）、
+> 流程缺口 P-1 ~ P-5、行为遗留 L-1 ~ L-7。
+
+三处订正（先核证据、再改字）：
+
+| # | 文件 | 位置 | 性质 |
+|---|---|---|---|
+| 1 | spec | 末行「仍打开的缺口」 | 当前状态声明过时，**只改这一行** |
+| 2 | runbook | §6.3 第 16 条（`:659`） | 🟡 待清理风险 → 已结清（脚本不存在） |
+| 3 | 本计划 | §45 建议 2 / §48 待清理块 | 「待清理」措辞与实际不符，同步订正 |
+
+**明确不改**：spec §12 修订记录内 v3.16 / v3.17 的历史时点原值（I1~I9 的当时结论）**不回改**。
+
+### 56.2 订正 1：spec 末行 —— 逐项核对闭合证据的节号
+
+| 缺口 | 计划文档节号 | 原文关键证据 | 判定 |
+|---|---|---|---|
+| G-5（前端侧） | **§27（v29）** | 「建立零依赖 JS 测试设施并出示判别力」：`frontend-tests/` 用 Node 内置 `node:test`，`cd frontend-tests && node --test` → `# tests 26 # pass 26 # fail 0`；4 组变异（退回「只认 DONE」/ 无视下发上限 / 破坏结束锚点 / 注入语法错误）全部转红后回滚 | ✅ 闭合；**§7-14 整体仍为「部分」**（Vue 渲染与浏览器交互须真机走查，属口径限定） |
+| P-1 | **§26（v28）** | `docker run -i --entrypoint promtool prom/prometheus:v2.53.1 check rules /dev/stdin < prometheus-rules.yml` → `SUCCESS: 11 rules found`，`EXIT=0` | ✅ 闭合 |
+| P-2 | **§34（v34）** | 双实例实测：`sum()` 虚高（真值 12 → 24）、`avg()` 腰斩（→ 6），唯一正确聚合 = **`max()`**；`CompanyRagApprovalBacklogHigh` 已改 `max()` | ✅ 闭合 |
+| P-3 | **§35（v35）** | 集成测试 CI stage 落地（`.gitee/workflows/ci.yml` 新增 `approval-gate-it`） | ✅ 落地；**其「runner 是否提供 docker」前提另由 §53~§55 跟进**（现为刻意保留的已知红），不属 P-3 本身 |
+| P-4 | **§31（v31）** | `*IT` 标签纪律改为 `scripts/check-it-tags.sh` 机器拦截，接入 `scripts/verify.sh:68` | ✅ 闭合 |
+| P-5 | **§31（v31）** | rerank 真机测试补凭证守卫（经用户裁决；根因比登记更深） | ✅ 闭合 |
+| L-1 ~ L-7 | **§30（v30）判定 / §32 / §33** | §30 逐条判定「默认不改」并给出各自**重开条件**；L-3 / L-7 于 §32 关闭，L-6 于 §33 关闭；L-1 / L-2 / L-4 / L-5 维持「不改」 | ⚠️ **语义不同**：这是「已裁决不改」的行为遗留，不是「未闭合的缺口」 |
+
+据此改写 spec 末行为「**无未闭合的断言缺口或流程缺口**」，并分三条写明 G-5 / P-1~P-5 / L-1~L-7 各自的口径。
+**「已裁决不改」一律不写成「已修复」**：L-1 / L-2 / L-4 / L-5 的原文判定与重开条件原样保留。
+
+### 56.3 订正 2：runbook §6.3 第 16 条 —— `push-github-retry.sh` 已不存在
+
+原条（🟡）：该脚本内含 `git push --force`，对 `main` 等 3 个分支每 10 分钟重试 ×6，与「禁止 force push」纪律冲突。
+
+实测（cwd = `D:/tmp/CompanyRag`）：
+
+```
+$ git ls-files | grep -i push-github
+（无输出）
+EXIT=1
+
+$ ls push-github-retry.sh
+ls: cannot access 'push-github-retry.sh': No such file or directory
+EXIT=2
+```
+
+⇒ 既不在 git 索引、也不在工作区。**处置**：改为 ✅ 已结清，**保留原风险描述作为历史依据**，
+并写明「若将来重新引入同名脚本，本条风险即刻复现，须去掉 `--force`」。
+
+### 56.4 订正 3：探针目录登记项 —— 只剩 `/d/tmp/probe` 一个目录，需人工删除
+
+实测（原样输出 + 退出码）：
+
+```
+$ ls -d /d/tmp/probe*
+/d/tmp/probe
+EXIT=0
+
+$ ls -d /d/tmp/probe48 /d/tmp/probe47 /d/tmp/probe46 /d/tmp/probe45 /d/tmp/probe44 /d/tmp/probe43
+ls: cannot access '/d/tmp/probe48': No such file or directory
+… （probe47 / probe46 / probe45 / probe44 / probe43 同）
+EXIT=2
+
+$ ls /d/tmp/wt-doc.md
+ls: cannot access '/d/tmp/wt-doc.md': No such file or directory
+EXIT=2
+
+$ ls /d/tmp/probe
+Probe.java
+EXIT=0
+```
+
+⇒ §43~§48 登记的 `D:/tmp/probeNN/` 与 `D:/tmp/wt-doc.md` **均已不存在**；
+**仅剩 `D:/tmp/probe/Probe.java`**（2026-11-25 13:58，1101 字节，langchain4j 的
+`ToolSpecification` / `JsonObjectSchema` 实验探针）。
+
+**为什么不在本轮删掉**：仓库外目录不在 git 管辖内，且本轮纪律禁止用 shell 做删除动作。
+⇒ **需人工执行**（Windows 资源管理器或用户自己的终端）：
+
+```bash
+rm -rf /d/tmp/probe        # 或 cmd: rmdir /s /q D:\tmp\probe
+```
+
+同步订正的计划文档措辞：
+
+- §45 建议 2 的「**待清理：`D:/tmp/probe45/`**」→ 划掉并注明「复核已不存在（见 §56）」；
+- §48「待清理（仓库外，需手工执行）」块 → 三项全部划掉并逐条附复核输出
+  （`probe48/` 不存在、走查实例 PID 13232 已不在、`probe47/` 与容器一致已结）。
+
+### 56.5 提交前门禁（原样输出 + 退出码）
+
+```
+$ export MAVEN_REPO_LOCAL="D:/programFile/ai-repository"
+$ bash scripts/verify.sh
+[verify] ▶ 模块依赖方向（R1）
+[deps] 通过：依赖图无环且全部落在分层白名单内
+[verify] ✓ 模块依赖方向（R1）
+[verify] ▶ 集成测试标签纪律（P-4）
+[it-tag] 已校验 12 个 *IT.java
+[it-tag] 通过：全部 *IT.java 均带集成测试标签或已登记的跳过守卫
+[verify] ✓ 集成测试标签纪律（P-4）
+[verify] 无 Java 模块改动，跳过编译与测试
+[preflight] 通过：8 个必需项均已配置
+[verify] ✓ 部署前必填项预检
+[verify] 门禁通过
+VERIFY_RC=0
+```
+
+本轮为纯文档改动，`verify.sh` 按设计走「无 Java 模块改动 → 跳过编译与测试」分支；
+**不跑全仓套件、不跑 `-Pintegration-test`**（runbook 第 7 节第 2 条）。
+未使用 `--no-verify`。
+
+### 56.6 代码审阅意见（按严重/警告/建议分级）
+
+**严重**：无。本轮零代码改动，无引入缺陷路径。
+
+**警告**：
+1. **spec 末行是「当前状态声明」，而 §12 修订记录是「历史时点」**。两者口径必须分开维护：
+   本轮只改前者，后者（v3.16 I1~I5、v3.17 I6~I9 的原值）**刻意不回改**。
+   后来人若把 §12 里的旧值当成现状引用，会得到与末行相反的结论 —— 已在末行原文里写明「历史时点原值不回改」。
+2. **P-3 的「已落地」不等于「CI 上已自动拦得住」**。§53~§55 已实测：门禁 stage 在托管 runner 上
+   **常驻红（runner 无 docker）**，且平台无 `allowFailure` 位。末行已按此限定措辞，
+   避免读者把 P-3 的闭合理解成「集成测试已自动受保护」。
+3. **`D:/tmp/probe/Probe.java` 仍是仓库外残留**，本轮无权删除。若长期留着，
+   后来人可能误以为它是仓库资产并试图引用。已在 §56.4 给出人工删除命令。
+
+**建议**：
+1. 若要让「仍打开的缺口」这类末行声明**不再腐化**，应把它绑定到机器可查的来源
+   （例如缺口清单进 `scripts/` 下的清单文件，由 verify 校验节号存在性），而不是靠人回读 §23~§55。
+   本轮按最小改动不做。
+2. runbook §6.3 第 16 条的「已结清」判据写的是**当时**的 `git ls-files` / `ls` 结果。
+   若将来该脚本被重新引入，判据需重跑，不能引用本轮输出。
+
+### 56.7 本轮改动清单
+
+| 文件 | 改动 | 性质 |
+|---|---|---|
+| `docs/superpowers/specs/2026-11-11-agent-tool-approval-async-hip-design.md` | 末行「仍打开的缺口」改写（G-5 / P-1~P-5 / L-1~L-7 逐条口径 + 证据节号） | 当前状态声明 |
+| `docs/deployment/agent-tool-approval-gray-release.md` | §6.3 第 16 条 🟡 → ✅ 已结清，保留原风险描述 + 实测判据与退出码 | 文档 |
+| 本计划 | 新增 §56；§45 建议 2 / §48 待清理块同步订正 | 文档 |
+
+**未变更（显式登记）**：spec §12 修订记录内 v3.16 / v3.17 全部原值、§7 三十三类及其「不得表述为全部通过」
+的限定、探针总表 13 项、§11 第 2~33 项 32 项、`ResumeStream` 5 字段、§6.3 DDL 计数、
+方案 C 主链路结论、§53~§55 的门禁落地决策（方案 D）。**本轮无生产代码、无测试代码、
+无脚本、无 SQL、无配置改动，无新增依赖。**

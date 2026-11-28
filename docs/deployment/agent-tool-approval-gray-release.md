@@ -656,9 +656,14 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
     全新库上表可能还不存在，会把积压误置 0；Ready 在全部 Runner 之后发布。
     **实测**：修复前 readiness `UP` 后 22s 才见真值；修复后 `UP` 后 **1.1s** 端点即为真值 24.0（DB 真值 24）。
     盲区从 ~30s 收敛到 ~1s，且不再依赖首轮延迟。
-16. 🟡 **`push-github-retry.sh` 内含 `git push --force`**，对 `main` 等 3 个分支每 10 分钟重试 ×6。
-    与本仓库「禁止 force push」纪律直接冲突，且 `main` 是共享分支，force 会覆盖他人提交。
-    **本轮未执行**，登记为待清理风险：要么删除脚本，要么去掉 `--force` 改为普通推送。
+16. ✅ **已结清（2026-11-28 核对）：`push-github-retry.sh` 在本仓库已不存在**，风险随之消失。
+    **原风险描述（历史依据，保留不回改）**：🟡 该脚本内含 `git push --force`，对 `main` 等 3 个分支
+    每 10 分钟重试 ×6，与本仓库「禁止 force push」纪律直接冲突，且 `main` 是共享分支，
+    force 会覆盖他人提交；当时登记为待清理风险（要么删除脚本，要么去掉 `--force` 改为普通推送）。
+    **结清判据（实测）**：`git ls-files | grep -i push-github` 输出为空、`grep` 退出码 **1**（不在 git 索引）；
+    仓库根 `ls push-github-retry.sh` → `No such file or directory`（**rc=2**）。
+    ⇒ 脚本既不在版本库、也不在工作区，**无需再做删除动作**。若将来有人重新引入同名脚本，
+    本条风险即刻复现，须按上述「去掉 `--force`」处置。
 17. 🟡 **造 PENDING 数据时的时区坑（排障经验，非缺陷）**：容器 PG `SHOW timezone` = `Etc/UTC`，
     而超时判定用应用侧 `LocalDateTime.now()`（+8）。用 `now()` 直插 `requested_at` 会被判成
     「早于当前 8 小时」，30s 内即被收敛器全部置 `DENIED`，看起来像「指标不上报」。
