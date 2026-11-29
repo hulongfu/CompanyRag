@@ -9431,5 +9431,59 @@ rc=2
 **建议**：
 1. 变异自检靶文件用 `scripts/_mNN.properties` 命名并**验完即删**——它们落在影响面内，
    残留会污染影响面哈希。本轮 harness 禁止用 shell 删文件，需人工确认删除。
+   （10 个靶文件已人工删除，删除后 `verify` 仍 `rc=0`，影响面稳定在 367 条。）
 2. 后续若把证据模式推广到其它域，把 `gate-receipt.sh` 的 pathspec 与回执路径参数化，
    而不是复制一份脚本——复制会立刻产生两份需要人同步的口径（§42 消灭的就是这个）。
+
+### 62.9 真实 CI 两次推送验证（spec §11 判据 4 与 5，2026-11-29 实测）
+
+| 推送 | 提交 | 门禁 stage | 结论 |
+|---|---|---|---|
+| 第 1 次 | `0943421`（实现 + 回执） | **绿** | **判据 4 成立**。证明方式不是看颜色，是看下游：`Docker 镜像构建` stage **被调度并跑到了 checkout**（日志 `logs (19).txt` 行 61–88 检出 `0943421`）。Gitee Go stage 严格串行、上游失败不触发下游 ⇒ 门禁必然已绿 |
+| 第 2 次 | `0e4874d`（仅给 `R.java` 加一行注释，**不动回执**） | **红** | **判据 5 成立**。同一 runner、同一镜像、同一命令，唯一变量是一行生产代码注释 ⇒ 门禁真的还卡得住 |
+| 收尾 | `3bc82dd`（revert `0e4874d`） | 待观察 | 本地 `verify` 已回 `rc=0`，仓库未停在红态 |
+
+**本机对照复现**（第 2 次推送前，`git add` 后跑 `verify`，原样输出）：
+
+```
+[gate-receipt] 证据不成立：影响面哈希不符（生产代码或门禁脚本已变更，必须重跑门禁）
+[gate-receipt]   回执记录 4b87aa11dccf3fa2b74c2776d8734caccd1b881c523c4dfb0f406087f03b345b，
+                 当前影响面（367 条）算出 aa6d4200ead3c6c7acca7b856c2bac107a085fcc5a894c08a68ce121997cc273
+verify_rc=1
+```
+
+> **证据强度的诚实说明**：两份 CI 日志（`logs (19).txt` / `logs (16).txt`）下载下来都**只有 checkout 段
+> 89 行、止于 `git log -1 --format=%H`**，门禁步骤与镜像步骤的实际输出不在附件里。
+> 因此 CI 侧记录的是**stage 颜色 + 下游是否被调度**这两项间接证据，
+> 那两行 `[gate-receipt]` 文案本身只在**本机**取到原样输出。
+> 间接证据之所以够强：串行阻断是 §55.5 已核实的平台行为，门禁红时镜像 stage 连调度都不发生。
+
+### 62.10 顺带查实：镜像 stage 从建立起就没成功过，根因与本轮无关
+
+镜像 stage 恢复调度后暴露出它自己的问题。历史日志 `logs (15).txt`（同一 stage、同一配置）有完整失败链：
+
+```
+#20 DONE 0.4s / #21 DONE 44.8s / #22 DONE 11.9s
+#23 exporting manifest sha256:03a4d6e6… done
+#23 ERROR: failed to push registry.gitee.com/longhudaochang/company-rag/latest:
+     failed to do request: Head "https://registry.gitee.com/v2/…/blobs/sha256:28c46b39…":
+     dial tcp: lookup registry.gitee.com on 106.12.199.25:53: no such host
+```
+
+**镜像构建全程成功（含 `mvn package` 与导出 manifest），只在最后 push 时挂在域名解析上。**
+
+| 域名 | CI runner（`106.12.199.25`） | 本机（`114.114.114.114`） |
+|---|---|---|
+| `gitee.com` | 可达（流水线正常拉码） | `180.76.199.13` |
+| `registry.gitee.com` | **no such host** | **Non-existent domain** |
+| `hub.gitee.com`（YAML 更早一版的取值） | — | **无解析记录** |
+
+两个独立解析器结论一致 ⇒ 排除 runner 网络抖动，`registry.gitee.com` 这个域名**不存在**。
+`.workflow/流水线 -202607241741.yml` 的 `repository` 字段是当初照抄的一个无效地址，
+`build@docker` 这个 stage 自引入起从未 push 成功过，**与本轮证据模式改造无因果关系**。
+
+**登记为新的残余代价（不粉饰）**：本轮解除了「门禁红阻断镜像 stage」，但镜像仍产不出来，
+因为卡点从「门禁阻断」变成了「registry 地址无效」。**门禁绿 ≠ 镜像会自动发版**，
+runbook 若日后声称后者，属不实。修复需在 Gitee 控制台取得真实的镜像仓库地址/命名空间/令牌，
+**该信息不在仓库内、也不在 git 凭据里**（git 的 HTTPS 凭据与 registry 令牌不同授权体系，
+`credential.helper=manager` 对本机不可见明文），我无法代为确定，亦不应猜测 URL。
