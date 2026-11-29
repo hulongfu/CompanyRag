@@ -1798,3 +1798,25 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 - result:                   推送证据完整（gitee 侧）：本地提交 3ce6e24、push exit=0、分支 main、ls-remote 远端 tip 与本地完全一致、暂存文件清单与本记录一致、pre-push 门禁实跑通过（module-deps + IT 标签纪律 + 受影响模块 company-rag-document 测试 + 部署前预检 8 项）。github(origin) 侧本次推送成功（exit=0，8728887..3ce6e24，为 fast-forward，推送前已用 git merge-base --is-ancestor 验证远端 tip 8728887 是 HEAD 祖先，不存在覆盖风险），唯网络在推送完成后再次抖动导致 ls-remote 独立复核未取得，按用户指示不做额外推送重试（推送本身已成功，无需重试），tracking ref 已正确更新可作辅助证据。变更内容：文档解析主链路可观测性收口——新增 DocumentPipelineMetrics 为 PARSE/CHUNK/INGEST/VECTORIZE 四步提供请求数/延迟/错误率三类数据并配套 1 条 critical 告警，填补 R10 的文档解析缺口。验证（窄范围）：DocumentPipelineMetricsTest 7 + PipelineStepExecutorTemplateTest 13 + ResumeVectorizeTest 13 + RetryStepRoutingTest 4 全绿；DocumentPublishApprovalPipelineIT 8 绿（-Pintegration-test 仅该类）；check-it-tags 与 check-module-deps exit 0；promtool check rules 得 15 rules found；check-alert-metrics.sh 打真实实例 exit 0；告警经合成端点实测 inactive→pending→firing（走完 for: 10m）。未跑全仓 mvn test 与全量 -Pintegration-test。本记录仅为 Git Push 证据，不构成发布/部署证据；生产环境仍需按 docs/deployment/document-pipeline-metrics-gray-release.md 第 2 节完成两项确认。
 
 
+### Git Push #44
+
+- record_no:                44
+- push_time:                2026-11-29T22:53:30+08:00
+- commit_type:              Docs
+- task_id:                  0000
+- task_name:                文档入库主链路步骤级/任务级指标（R10 收口）—— 推送证据登记
+- commit_hash:              dd40d8a（docs(deploy-log) 追加 Git Push #43 记录，1 file changed, 30 insertions(+)）
+- branch:                   main
+- remote:                   gitee（成功：3ce6e24..dd40d8a）；github(origin)（失败：exit=128，按用户指示不重试）
+- staged_files:
+  - deploy-log.md（修改 - 追加 #43 记录，本条 #44 随下一次推送登记）
+- commit_message:           docs(deploy-log): 登记 Git Push #43 推送证据（文档管道指标 R10 收口）
+- commit_exit_code:         0（dd40d8a）
+- push_command:             git push gitee main; git push origin main
+- push_exit_code:           gitee=0（3ce6e24..dd40d8a main -> main，pre-push 门禁 scripts/verify.sh 通过）；origin=128（Failed to connect to github.com port 443 after 21153ms，另一次为 HTTP/2 stream 1 was not closed cleanly；按用户明确指示「github 推送失败不需要重试」，未做额外重试）
+- remote_head_check_command: git rev-parse HEAD && git ls-remote gitee refs/heads/main
+- remote_head:              本地 dd40d8a；gitee ls-remote 实测 dd40d8a 与本地完全一致；github 远端为 3ce6e24（即 #43 推送成功的提交，refs/remotes/origin/main 与之吻合），本次 dd40d8a 未推送成功，github 落后本地 1 个提交
+- result:                   推送证据完整（gitee 侧）：本地提交 dd40d8a、push exit=0、分支 main、ls-remote 远端 tip 与本地完全一致。github(origin) 因 443 连接失败推送未生效（exit=128），按用户指示不重试，待网络恢复后手工补推 `git push origin main` 即可（dd40d8a 为 #43 之后的 fast-forward，无覆盖风险，推送前仍建议用 git merge-base --is-ancestor 复核）。重要：#43 记录里 github 侧「推送成功」的结论仍然成立（8728887..3ce6e24，exit=0），本次失败的是其后的 deploy-log 登记提交，不影响代码与文档实体的双端一致性——3ce6e24 及之前的全部提交在 gitee 与 github 均已到位。本记录仅为 Git Push 证据，不构成发布/部署证据。
+- note:                     本条记录描述的是 dd40d8a 自身的推送，而 dd40d8a 的内容就是 #43 记录，故本条无法随 dd40d8a 一同推送（循环依赖）。仓库既有惯例（见 :443、:641、:1160 等条目）是把 deploy-log 记录与被记录内容放在同一次推送中，本次因 dd40d8a 是纯日志提交而无法自洽，特此显式登记循环点，避免被误读为「证据缺失」。本条将随下一次实际改动一并推送。
+
+
