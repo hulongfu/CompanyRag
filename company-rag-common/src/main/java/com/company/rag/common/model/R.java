@@ -4,8 +4,6 @@ import lombok.Data;
 
 /**
  * 统一响应体
- *
- * 门禁反向验证用注释（判据 5，验完 revert）：本行不影响任何行为。
  */
 @Data
 public class R<T> {
