@@ -9616,8 +9616,87 @@ Gitee 文档站抓取多次失败，**无法证实「只构建不推送」这个
 - **警告 1**：明文口令仍在 git 历史与公开远端，HEAD 移除不等于泄露已处置（见上节）。
 - **警告 2**：CI 失去 Dockerfile 构建验证，且门禁成为末位 stage 后失去「下游被调度」这一
   间接探针，判据 4 类验证今后只能直接看步骤日志。
-- **建议 1**：`.dockerignore` 的 `*.md` 会连带排除 `agent_skills/**/SKILL.md`（实测 16 个文件），
-  与 `Dockerfile:79 COPY agent_skills` 的意图冲突。本机 `build: .` 同样受影响，因一直本机跑
-  未察觉。**与本次裁决无关但已被牵出，待单独核查**。
+- **建议 1（已核查，原判断为误报，结论订正于 §62.12）**：`.dockerignore` 的 `*.md` 会连带排除
+  `agent_skills/**/SKILL.md`（实测 16 个文件），与 `Dockerfile:79 COPY agent_skills` 意图冲突。
+  **该判断错误**，实测证据见 §62.12：镜像内 `agent_skills` 文件数 49 = 仓库 49，md 清单双向零差异。
 - **建议 2**：若长期不接 registry，可考虑在 `Dockerfile` 或部署文档里把「镜像=本机构建」
   写成正式约定，避免后人又去 CI 里找镜像产出环节。
+  **核查结果：已满足，无需改动。** `README.md` 第 714-725 行「一键全量部署与灾备恢复
+  （当前实际使用的方式）」已明写「`app.build: .` 会在镜像缺失时自动触发多阶段构建」，
+  且 README 通篇不含 `registry` / `docker pull` / 镜像仓库字样 ⇒ 「镜像=本机构建」
+  **早就是既有正式约定**，不是本次停用新造的口径。
+
+### 62.12 误报订正：`.dockerignore` 的 `*.md` 并未排除 `agent_skills/**/SKILL.md`
+
+§62.11 建议 1 记了一条「`.dockerignore` 的 `*.md` 连带排除 16 个 SKILL.md/references，
+与 `Dockerfile:79 COPY agent_skills` 冲突，待单独核查」。**该结论是错的，本轮实测证伪。**
+
+#### 错误是怎么产生的（记下来，这类错会重犯）
+
+当时是用 shell 拿 `git ls-files` 的清单去手工套 `.dockerignore` 的模式，把 `*.md` 当成了
+「任意层级任意 .md」。但 **Docker 的 `.dockerignore` 遵循 filepath.Match 语义，
+`*` 不跨 `/`** ⇒ 根级 `*.md` 只匹配仓库根目录的 md（`README.md`、`deploy-log.md` 等），
+`agent_skills/get-weather/SKILL.md` 这种带层级的路径**根本不被 `*.md` 命中**。
+要排除嵌套 md 得写 `**/*.md`。`.dockerignore` 里写的确实是 `*.md`（第 35 行），
+排除嵌套 md 的意图**从来没有过**，也从来没有真的排除掉。
+
+⇒ **教训**：判定「某文件进不进镜像」不能靠人脑跑模式匹配，要么查规范，要么直接验产物。
+
+#### 实测证据（对已构建镜像取产物，非推理）
+
+证据载体是本机 `company-rag:latest`，`docker inspect` 显示
+`created=2026-11-08T01:36:42Z`。可信度核查：
+
+| 核查项 | 结果 |
+|---|---|
+| `Dockerfile` 该镜像构建后是否改过 | 唯一后续改动 `9ef5d61`（2026-11-08 21:45，晚于构建）；**diff 不含任何 `COPY`/`agent_skills` 行**（改的是 apt 源与 compose 网络） |
+| `.dockerignore` 是否改过 | 最后一次改动 `4edc337d`（**2026-10-08**），早于构建一个月 ⇒ 镜像用的就是当前这份 |
+| `agent_skills` 是否增删过文件 | `git log --since=2026-11-08 -- agent_skills` **零条** ⇒ 镜像里的就是当前内容 |
+
+三项全过 ⇒ 该镜像是「当前 Dockerfile + 当前 .dockerignore + 当前 agent_skills」的有效产物。
+
+```
+$ docker run --entrypoint find company-rag:latest /app/agent_skills -type f | wc -l
+49                                          ← 仓库 git ls-files agent_skills | wc -l 同为 49
+
+$ docker run --entrypoint find company-rag:latest /app/agent_skills -name "SKILL.md"
+/app/agent_skills/read-document/SKILL.md    ← 8 个 SKILL.md 全在
+/app/agent_skills/code-generator/SKILL.md      （browser-search / calculator /
+/app/agent_skills/browser-search/SKILL.md       code-generator / file-manager /
+/app/agent_skills/get-weather/SKILL.md          find-skills / get-weather /
+/app/agent_skills/file-manager/SKILL.md         read-document / skill-creator）
+/app/agent_skills/find-skills/SKILL.md
+/app/agent_skills/calculator/SKILL.md
+/app/agent_skills/skill-creator/SKILL.md
+
+$ comm -3 <(仓库 md 清单) <(镜像 md 清单)      ← 空输出 = 双向零差异
+（无输出）
+```
+
+md 清单**仓库 17 个、镜像 17 个、逐一对应**，含 `references/`、`agents/` 下的深层 md
+（`api_standards.md`、`database_patterns.md`、`fastapi_conventions.md`、`usage_examples.md`、
+`analyzer.md`、`comparator.md`、`grader.md`、`schemas.md`）—— 这些正是「若 `*.md` 真跨层级
+就必然会被排除」的文件，**它们全在镜像里**，反向印证了 `*` 不跨 `/`。
+
+附带交叉验证：`ls /app/*.md` 在镜像内报 `No such file or directory` —— 根级 md
+（`README.md` 等）**确实被排除**了（`!README.md` 的白名单只放行根级那一个，
+而 `agent_skills/code-generator/README.md` 因不匹配根级 `README.md` 而保留）。
+排除行为精确发生在预期位置，无越界。
+
+#### 结论
+
+**`.dockerignore` 无需任何改动**，`agent_skills` 的 `.md` 进镜像一直正常，
+`Dockerfile:79` 的意图一直成立。**未做任何"修复"**——不存在缺陷，改了反而可能引入真问题
+（例如有人照这条误报去加 `!**/*.md`，那是无意义的噪音）。
+
+#### 本次核查的元教训
+
+本轮连续出现两次「未验证就下结论」：一次是 `registry.gitee.com` 需要两个独立 DNS 才敢定性
+（那次做对了），一次是这条 `*.md` 误报（那次做错了，只跑了脑内推理）。
+差别在于**有没有取到真实产物**。⇒ 已把「判定文件是否进镜像，一律 `docker run --entrypoint find`
+取产物比对，不许人脑跑模式」写进下面的建议。
+
+- **建议（新增）**：若将来恢复 CI 构建镜像（方案 B），可加一步廉价断言，把本次这种误报
+  变成机器可检：`docker run --entrypoint find <img> /app/agent_skills -type f | wc -l`
+  与 `git ls-files agent_skills | wc -l` 比对。成本一次容器启动，且能同时抓住
+  `.dockerignore` 误排除与 `COPY` 漏目录两类问题。
