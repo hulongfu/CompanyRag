@@ -10,6 +10,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -42,6 +43,8 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
     private final DocumentPublishService publishService;
     /** 前置段就绪事件发布（仅审批开关开启时发） */
     private final ApplicationEventPublisher eventPublisher;
+    /** 主链路可观测性指标（R10）：只记录，不参与任何业务判定 */
+    private final DocumentPipelineMetrics metrics;
 
     /** 全局审批开关（D1-a）：true=前置段后挂起等审批；false=全自动上架 */
     @Value("${publish.approval.enabled:false}")
@@ -55,7 +58,8 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
                                         IngestStep ingestStep,
                                         VectorizeStep vectorizeStep,
                                         DocumentPublishService publishService,
-                                        ApplicationEventPublisher eventPublisher) {
+                                        ApplicationEventPublisher eventPublisher,
+                                        DocumentPipelineMetrics metrics) {
         this.stateMapper = stateMapper;
         this.recover = recover;
         this.jdbcTemplate = jdbcTemplate;
@@ -65,6 +69,7 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         this.vectorizeStep = vectorizeStep;
         this.publishService = publishService;
         this.eventPublisher = eventPublisher;
+        this.metrics = metrics;
     }
 
     /** 测试用：覆盖审批开关（生产由 {@code @Value} 注入）。 */
@@ -131,14 +136,18 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
             success(task, taskId);
             // 默认模式也必须写权威发布态，否则删除保护与前端发布列据 NONE 会误判（修 S3）
             publishService.markPublished(task.getDocumentId(), task.getTenantId());
+            // 必须是 try 块最后一条语句：放在 success(...) 之后会让 markPublished 失败也被记成 success
+            metrics.recordTask(DocumentPipelineMetrics.OUTCOME_SUCCESS);
         } catch (PipelineNotFoundAfterDelete e) {
             // 文档已被删除：清理管道状态记录，不标记失败（避免 FAILED 残留误导）
             log.warn("文档已删除，清理管道状态 | taskId={} | reason={}", taskId, e.getMessage());
             stateMapper.deleteById(taskId);
+            metrics.recordTask(DocumentPipelineMetrics.OUTCOME_ABORTED);
         } catch (Exception e) {
             log.error("文档管道任务失败 | taskId={} | documentId={} | error={}",
                     taskId, task.getDocumentId(), e.getMessage(), e);
             fail(task, taskId, lastStep[0], e);
+            metrics.recordTask(DocumentPipelineMetrics.OUTCOME_FAILED);
         } finally {
             TenantContext.clear();
         }
@@ -157,12 +166,27 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
             pushState(task, taskId, flowStep.status, lastStep[0]);
 
             boolean vectorize = flowStep.step == vectorizeStep;
-            if (flowStep.step == parseStep) {
-                // 解析不重试
-                flowStep.step.execute(task);
-            } else {
-                recover.executeWithRetry(flowStep.step.name(), vectorize,
-                        () -> { flowStep.step.execute(task); return null; });
+            // 计时起点在 pushState 之后：_sum 只含步骤业务耗时，不含状态落库耗时（见 recordStep javadoc）
+            long startedAt = System.nanoTime();
+            try {
+                if (flowStep.step == parseStep) {
+                    // 解析不重试
+                    flowStep.step.execute(task);
+                } else {
+                    recover.executeWithRetry(flowStep.step.name(), vectorize,
+                            () -> { flowStep.step.execute(task); return null; });
+                }
+                metrics.recordStep(flowStep.step.name(), DocumentPipelineMetrics.OUTCOME_SUCCESS,
+                        Duration.ofNanos(System.nanoTime() - startedAt));
+            } catch (PipelineNotFoundAfterDelete e) {
+                // 删除竞态分支必须排在下面的 RuntimeException 分支之前：前者是后者子类，顺序反了会被记成 failed
+                metrics.recordStep(flowStep.step.name(), DocumentPipelineMetrics.OUTCOME_ABORTED,
+                        Duration.ofNanos(System.nanoTime() - startedAt));
+                throw e;
+            } catch (RuntimeException e) {
+                metrics.recordStep(flowStep.step.name(), DocumentPipelineMetrics.OUTCOME_FAILED,
+                        Duration.ofNanos(System.nanoTime() - startedAt));
+                throw e;
             }
         }
     }
@@ -189,15 +213,19 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
             runSteps(task, List.of(new Step(vectorizeStep, PipelineStatus.VECTORIZING)), lastStep);
             success(task, taskId);
             publishService.markPublished(task.getDocumentId(), task.getTenantId());
+            // 必须是 return 前最后一步：放在 success(...) 之后会让 markPublished 失败也被记成 success
+            metrics.recordTask(DocumentPipelineMetrics.OUTCOME_SUCCESS);
             return PipelineStatus.SUCCESS;
         } catch (PipelineNotFoundAfterDelete e) {
             log.warn("文档已删除，清理管道状态（后置段） | taskId={} | reason={}", taskId, e.getMessage());
             stateMapper.deleteById(taskId);
+            metrics.recordTask(DocumentPipelineMetrics.OUTCOME_ABORTED);
             return null;
         } catch (Exception e) {
             log.error("后置段失败 | taskId={} | documentId={} | error={}",
                     taskId, task.getDocumentId(), e.getMessage(), e);
             fail(task, taskId, lastStep[0], e);
+            metrics.recordTask(DocumentPipelineMetrics.OUTCOME_FAILED);
             throw e instanceof RuntimeException re ? re : new IllegalStateException(e);
         } finally {
             // 与 submitPostFlow 的 finally 重复但无害（clear() 幂等）；保留是为了让本方法被同步调用（测试/补偿）时同样安全

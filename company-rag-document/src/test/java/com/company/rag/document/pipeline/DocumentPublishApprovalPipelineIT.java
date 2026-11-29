@@ -12,6 +12,7 @@ import com.company.rag.tenant.context.TenantContextSnapshot;
 import com.company.rag.tenant.interceptor.TenantSchemaInterceptor;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.AfterAll;
@@ -216,7 +217,8 @@ class DocumentPublishApprovalPipelineIT {
 
         return new PipelineStepExecutorTemplate(stateMapper, recover, jdbc,
                 parseStep, chunkStep, ingestStep, vectorizeStep, publishService, event -> {
-        });
+        }, new DocumentPipelineMetrics(new SimpleMeterRegistry(),
+                List.of(parseStep, chunkStep, ingestStep, vectorizeStep)));
     }
 
     private static void approvalEnabled(boolean enabled) {

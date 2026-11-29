@@ -4,6 +4,7 @@ import com.company.rag.document.entity.Document;
 import com.company.rag.document.mapper.DocumentMapper;
 import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.tenant.context.TenantContextSnapshot;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -78,7 +79,9 @@ class ResumeVectorizeTest {
         when(recover.executeWithRetry(anyString(), anyBoolean(), any())).thenAnswer(inv ->
                 ((Supplier<?>) inv.getArgument(2)).get());
         template = new PipelineStepExecutorTemplate(stateMapper, recover, jdbcTemplate,
-                parseStep, chunkStep, ingestStep, vectorizeStep, publishService, eventPublisher);
+                parseStep, chunkStep, ingestStep, vectorizeStep, publishService, eventPublisher,
+                new DocumentPipelineMetrics(new SimpleMeterRegistry(),
+                        List.of(parseStep, chunkStep, ingestStep, vectorizeStep)));
         // 真实模板作为 processor：service 的准入逻辑与模板执行链路一起验证
         service = new DocumentPipelineServiceImpl(documentMapper, stateMapper, executor, template, publishService);
     }

@@ -17,6 +17,9 @@
 #   - agent_approval_pending（Gauge，由超时收敛器每 30s 刷新；收敛失败时保留上一次值，见下条）
 #   - agent_approval_converge_failures_total（收敛轮次失败次数；> 0 表示上面的 pending 当前不可信）
 #   - agent_approval_toolcall_id_missing_total（GRAPH 放行缺 toolCallId、退化为按工具名匹配的次数）
+# 文档入库主链路（DocumentPipelineMetrics，构造期预注册 steps×{success,failed} 与 {success,failed,aborted}）：
+#   - rag_document_pipeline_step_duration_seconds{step,outcome=success|failed|aborted}_{count,sum,max}
+#   - rag_document_pipeline_tasks_total{outcome=success|failed|aborted}（口径为"管道执行次数"，含补偿/自愈重放，不是文档篇数）
 groups:
   - name: company-rag-availability
     rules:
@@ -215,3 +218,24 @@ groups:
         annotations:
           summary: "审批放行缺少 toolCallId，精度已降级"
           description: "最近 10 分钟出现 {{ $value }} 次缺 toolCallId 的退化匹配，放行退化为按工具名比对，需排查 ToolCallIdInjectingInterceptor 装配与框架行为。"
+
+  - name: company-rag-document-pipeline
+    rules:
+      # 文档入库步骤终态失败率：分子=整轮重试后仍失败的业务失败，分母=success+failed
+      # 两侧都排除 aborted（删除竞态）：既不推高也不稀释失败率（§2.3）
+      - alert: CompanyRagDocumentPipelineFailing
+        expr: |
+          (
+            sum(increase(rag_document_pipeline_step_duration_seconds_count{outcome="failed"}[15m]))
+            /
+            sum(increase(rag_document_pipeline_step_duration_seconds_count{outcome=~"success|failed"}[15m]))
+          ) > 0.5
+          and
+          sum(increase(rag_document_pipeline_step_duration_seconds_count{outcome=~"success|failed"}[15m])) >= 10
+        for: 10m
+        labels:
+          severity: critical
+          app: company-rag
+        annotations:
+          summary: "文档入库步骤失败率过高"
+          description: "最近 15 分钟 {{ $value | humanizePercentage }} 的管道步骤整轮重试后仍失败。该指标不受熔断与审批告警覆盖，需按 step 维度定位：PARSE 查 Tika 与文件可读性，CHUNK 查切分策略，INGEST 查 doc_chunk 落库，VECTORIZE 查 Embedding 供应商（另有 CompanyRagEmbeddingCircuitOpen）。"

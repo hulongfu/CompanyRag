@@ -4,6 +4,9 @@ import com.company.rag.common.event.DocumentChunkReadyEvent;
 import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -20,10 +23,12 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -59,16 +64,23 @@ class PipelineStepExecutorTemplateTest {
     private ApplicationEventPublisher eventPublisher;
 
     private PipelineStepExecutorTemplate template;
+    private SimpleMeterRegistry meterRegistry;
+    private DocumentPipelineMetrics metrics;
     private final UUID taskId = UUID.randomUUID();
 
     @BeforeEach
     void setUp() {
-        template = new PipelineStepExecutorTemplate(stateMapper, recover, jdbcTemplate,
-                parseStep, chunkStep, ingestStep, vectorizeStep, publishService, eventPublisher);
         when(parseStep.name()).thenReturn("PARSE");
         when(chunkStep.name()).thenReturn("CHUNK");
         when(ingestStep.name()).thenReturn("INGEST");
         when(vectorizeStep.name()).thenReturn("VECTORIZE");
+        // metrics 构造期会调每个步骤的 name()，故必须排在 stub 之后（否则 Micrometer 对 null 标签值抛 NPE）
+        // registry 每用例新建（JUnit 5 每用例新实例），避免计数跨用例串味
+        meterRegistry = new SimpleMeterRegistry();
+        metrics = new DocumentPipelineMetrics(meterRegistry,
+                List.of(parseStep, chunkStep, ingestStep, vectorizeStep));
+        template = new PipelineStepExecutorTemplate(stateMapper, recover, jdbcTemplate,
+                parseStep, chunkStep, ingestStep, vectorizeStep, publishService, eventPublisher, metrics);
         // fail-closed 双校验放行：ThreadLocal 与 current_schema() 都等于期望 schema
         when(jdbcTemplate.queryForObject("SELECT current_schema()", String.class)).thenReturn(SCHEMA);
         when(stateMapper.selectById(any())).thenReturn(null);
@@ -205,5 +217,131 @@ class PipelineStepExecutorTemplateTest {
         assertThat(statesWith(PipelineStatus.FAILED)).hasSize(1);
         verify(parseStep, never()).execute(any());
         verify(publishService, never()).markPendingApproval(any(), any());
+    }
+
+    // ---------------- 步骤级 / 任务级指标埋点 ----------------
+
+    private long stepCount(String step, String outcome) {
+        Timer timer = meterRegistry.find(DocumentPipelineMetrics.STEP_DURATION)
+                .tag("step", step).tag("outcome", outcome).timer();
+        assertThat(timer).as("Timer step=%s outcome=%s 应存在", step, outcome).isNotNull();
+        return timer.count();
+    }
+
+    private double taskCount(String outcome) {
+        Counter counter = meterRegistry.find(DocumentPipelineMetrics.TASKS)
+                .tag("outcome", outcome).counter();
+        assertThat(counter).as("Counter outcome=%s 应存在", outcome).isNotNull();
+        return counter.count();
+    }
+
+    /**
+     * 让 recover 的桩在「一次调用内部」重试，忠实模拟 resilience4j「同一次调用最多 2 次尝试」的语义。
+     * 若改成"按 executeWithRetry 被调用次数计数、第 1 次抛"，等于让 CHUNK 那一次调用直接失败并终止整条链路，
+     * 既测不出"重试后成功仍只算 1 个样本"，还会连带打红 happy-path 断言。
+     */
+    private void stubRetryWithTwoAttemptsForChunk() {
+        when(recover.executeWithRetry(eq("CHUNK"), anyBoolean(), any())).thenAnswer(inv -> {
+            Supplier<?> action = inv.getArgument(2);
+            for (int attempt = 1; ; attempt++) {
+                try {
+                    return action.get();
+                } catch (RuntimeException e) {
+                    if (attempt >= 2) {
+                        throw e;
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    void happyPathNoApprovalRecordsFourSuccessStepsAndOneSuccessTask() {
+        template.setApprovalEnabled(false);
+
+        template.processTask(task());
+
+        for (String step : List.of("PARSE", "CHUNK", "INGEST", "VECTORIZE")) {
+            assertThat(stepCount(step, "success")).as("步骤 %s 应记 1 次 success", step).isEqualTo(1L);
+            assertThat(stepCount(step, "failed")).as("步骤 %s 不应记 failed", step).isZero();
+        }
+        assertThat(taskCount("success")).isEqualTo(1.0);
+        assertThat(taskCount("failed")).isZero();
+    }
+
+    @Test
+    void retrySucceedingOnSecondAttemptMustCountAsSingleSuccessStep() {
+        template.setApprovalEnabled(false);
+        stubRetryWithTwoAttemptsForChunk();
+        doThrow(new IllegalStateException("首次尝试失败")).doNothing().when(chunkStep).execute(any());
+
+        template.processTask(task());
+
+        assertThat(stepCount("CHUNK", "success")).isEqualTo(1L);
+        assertThat(stepCount("CHUNK", "failed")).isZero();
+    }
+
+    @Test
+    void exhaustedRetryMustCountAsSingleFailedStep() {
+        template.setApprovalEnabled(false);
+        stubRetryWithTwoAttemptsForChunk();
+        doThrow(new IllegalStateException("每次都失败")).when(chunkStep).execute(any());
+
+        template.processTask(task());
+
+        assertThat(stepCount("CHUNK", "failed")).isEqualTo(1L);
+        assertThat(stepCount("CHUNK", "success")).isZero();
+    }
+
+    @Test
+    void deleteRaceMustRecordAbortedNotFailed() {
+        template.setApprovalEnabled(false);
+        doThrow(new PipelineNotFoundAfterDelete("文档已删除")).when(parseStep).execute(any());
+
+        template.processTask(task());
+
+        assertThat(stepCount("PARSE", "aborted")).isEqualTo(1L);
+        assertThat(stepCount("PARSE", "failed")).isZero();
+        assertThat(taskCount("aborted")).isEqualTo(1.0);
+        assertThat(taskCount("failed")).isZero();
+    }
+
+    @Test
+    void postFlowFailureMustRecordFailedTaskAndRethrow() {
+        doThrow(new IllegalStateException("向量化失败")).when(vectorizeStep).execute(any());
+
+        assertThatThrownBy(() -> template.processPostFlow(task()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("向量化失败");
+
+        assertThat(taskCount("failed")).isEqualTo(1.0);
+        assertThat(taskCount("success")).isZero();
+    }
+
+    /**
+     * 与 5b 拆成两个方法：registry 虽是每用例新建，但拆开后失败原因（免审段 / 后置段）在报告里可直接区分，
+     * 也避免后续有人把两个场景合进一个方法导致 tasks{failed} 累加到 2 而误判。
+     */
+    @Test
+    void markPublishedFailureInNoApprovalModeMustNotRecordSuccessTask() {
+        template.setApprovalEnabled(false);
+        doThrow(new IllegalStateException("上架失败")).when(publishService).markPublished(DOC_ID, TENANT_ID);
+
+        template.processTask(task());
+
+        assertThat(taskCount("success")).isZero();
+        assertThat(taskCount("failed")).isEqualTo(1.0);
+    }
+
+    @Test
+    void markPublishedFailureInPostFlowMustNotRecordSuccessTask() {
+        doThrow(new IllegalStateException("上架失败")).when(publishService).markPublished(DOC_ID, TENANT_ID);
+
+        assertThatThrownBy(() -> template.processPostFlow(task()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("上架失败");
+
+        assertThat(taskCount("success")).isZero();
+        assertThat(taskCount("failed")).isEqualTo(1.0);
     }
 }
