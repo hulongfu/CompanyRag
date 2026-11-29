@@ -42,6 +42,18 @@ groups:
           summary: "CompanyRag 长时间无请求"
           description: "最近 10 分钟未收到任何 RAG 请求计数器值，应用可能无流量或处理异常。"
 
+      # 文档向量化熔断器持续拒绝调用：Embedding 供应商不可用（配额/宕机/Key 失效）
+      # 用 not_permitted 计数器而非 state{state="open"}：open 态在无 HalfOpen 自动转移时会随振荡掉 0，for 判据不可靠
+      - alert: CompanyRagEmbeddingCircuitOpen
+        expr: increase(resilience4j_circuitbreaker_not_permitted_calls_total{name="document-embedding"}[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          app: company-rag
+        annotations:
+          summary: "文档向量化熔断器持续拒绝调用"
+          description: "Embedding 供应商持续不可用，文档发布将停在 FAILED，需检查供应商状态与 API Key 配额。"
+
   - name: company-rag-performance
     rules:
       # LLM 调用 P95 变慢（LLM 耗时 Timer，单位秒）

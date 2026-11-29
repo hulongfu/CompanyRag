@@ -205,7 +205,8 @@ class DocumentPublishApprovalPipelineIT {
         IngestStep ingestStep = mock(IngestStep.class);
         when(ingestStep.name()).thenReturn("INGEST");
 
-        VectorizeStep vectorizeStep = new VectorizeStep(documentMapper, chunkMapper, embeddingModel, jdbc);
+        VectorizeStep vectorizeStep = new VectorizeStep(documentMapper, chunkMapper,
+                new EmbeddingGateway(embeddingModel), jdbc);
 
         // 真实重试器，但次数收敛为 1、间隔 0：集成测试不测重试节奏
         DocumentPipelineRecover recover = new DocumentPipelineRecover();

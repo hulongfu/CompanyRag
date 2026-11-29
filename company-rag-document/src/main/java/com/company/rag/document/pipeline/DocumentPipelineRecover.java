@@ -1,5 +1,6 @@
 package com.company.rag.document.pipeline;
 
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.retry.Retry;
 import io.github.resilience4j.retry.RetryConfig;
 import org.springframework.beans.factory.annotation.Value;
@@ -54,6 +55,9 @@ public class DocumentPipelineRecover {
         RetryConfig config = RetryConfig.custom()
                 .maxAttempts(maxAttempts)
                 .waitDuration(Duration.ofMillis(retryIntervalMs))
+                // 熔断打开后半开等待(30s)远长于重试窗口(2s)，重试 CallNotPermittedException
+                // 在数学上保证全败，只会晚 2 秒落 FAILED 并打出误导性日志，故直接放弃交给文档级自愈
+                .ignoreExceptions(CallNotPermittedException.class)
                 .build();
         return Retry.of("pipeline-" + retryCache.size(), config);
     }
