@@ -35,30 +35,37 @@ stages:
     mavenVersion: 3.9.9
     commands:
     - bash scripts/ci-approval-gate-it.sh
-- name: Docker 镜像构建
-  displayName: Docker 镜像构建
-  strategy: naturally
-  trigger: auto
-  steps:
-  - step: build@docker
-    name: build-docker-example
-    displayName: 镜像构建
-    type: account
-    repository: registry.gitee.com/longhudaochang/company-rag
-    username: LongHuDaoChang
-    password: 33b59a1f781682e426be8fe3606b40ff
-    tag: latest
-    dockerfile: ./Dockerfile
-    context: ""
-    artifacts: []
-    isCache: false
-    processorType:
-    - amd64
-    parameter: {}
-    strategy:
-      retry: "0"
-    outParamsAlias:
-      GITEE_DOCKER_IMAGE: GITEE_DOCKER_IMAGE_0
+# Docker 镜像构建 stage —— 已于 2026-11-29 停用（方案 A，仓库所有者裁决）。
+#
+# 【为什么停用】该 stage 自引入起从未 push 成功过：repository 写的是
+# registry.gitee.com/longhudaochang/company-rag，而该域名不存在
+# （CI runner 与本机两个独立解析器均报 no such host / Non-existent domain）。
+# buildkit 日志显示构建各步全部 DONE、manifest 已导出，只在最后 push 时挂在 DNS 解析。
+# 完整证据见计划文档 §62.10。
+#
+# 【停用不影响部署】docker-compose.yml 的 app 服务是 `build: .` 本地构建，
+# 全仓库无任何 docker pull ⇒ 该 stage 推上去的镜像没有消费方。
+# 镜像产出路径：本机 docker build -t company-rag:latest .（见 docker-deployment-guide.md）。
+#
+# 【停用付出的代价，如实登记】CI 不再验证 Dockerfile 能否构建成功。
+# Dockerfile 改坏将只能在本机 docker build 时暴露。
+#
+# 【为什么不是「假绿」】这与 §53「stage 写了但从未执行」的反面教训不同：那条教训针对的是
+# **门禁**静默失效（让门禁失去强制力）。本 stage 是发布环节、无消费方、且停用是显式声明
+# 而非静默不加载 —— 停用的事实、原因、代价全部写在这里并由文档 §62.11 留痕。
+#
+# 【恢复路径 = 方案 B，登记为后续可选优化】接阿里云 ACR 个人版（免费）：
+#   控制台 cr.console.aliyun.com → 个人实例 → 建命名空间 → 访问凭证页取用户名+设密码
+#   repository: registry.cn-hangzhou.aliyuncs.com/<命名空间>/<仓库名>
+#   tag 建议改用 ${GITEE_PIPELINE_BUILD_NUMBER} 而非 latest（可回滚、避免部署机缓存不刷新）
+#   凭据走平台「通用变量」注入，不得再写明文。
+# 注意 CI 侧必须用公网域名 registry.<region>.aliyuncs.com，不要用 registry-vpc.*
+# （Gitee Go runner 在百度云，访问不到阿里云 VPC 内网地址）。
+# 触发恢复的前提：出现真实的远程部署需求。三个月内无此计划，故暂不接。
+#
+# 【安全遗留，仍待处置】原 stage 的 password 以明文写在被 git 跟踪的本文件里，
+# 已随公开 github 远端扩散。停用只是停止使用，不等于撤销泄露 —— 该口令仍需按
+# docs/superpowers/specs/2026-10-07-production-deploy-hardening-design.md:204 的登记轮换作废。
 triggers:
   trigger: auto
   push:
