@@ -649,25 +649,44 @@ scp /opt/company-rag/.env backup-server:/backups/company-rag/
 
 #### 11.2 配置告警规则
 
-**在 Grafana 中配置：**
+**告警规则的唯一事实源是仓库根目录的 `prometheus-rules.yml`（5 组 15 条），已由
+`docker-compose.yml:112` 挂载到 Prometheus 容器内 `/etc/prometheus/rules.yml`，
+随 `docker compose up` 自动生效，不需要在 Grafana 里手工建告警。**
 
-1. **LLM 调用失败率告警**
-   - 指标：`rate(llm_calls_failed_total[5m]) / rate(llm_calls_total[5m])`
-   - 阈值：> 0.5
-   - 持续时间：5 分钟
-   - 级别：Critical
+> ⚠️ 本节原先列的是三条 Grafana 内置模板告警，其中 `llm_calls_total` /
+> `llm_calls_failed_total` 在本项目**根本不存在**（LLM 侧只有 `RagMetricsRecorder`
+> 注册的 `rag.llm.duration` Timer，没有失败计数器，该失败率表达式恒为空向量、
+> 永不触发）；`hikaricp_active_connections` / `hikaricp_max_connections` 命名也是错的，
+> Micrometer 实际暴露的是 `hikaricp_connections_active` / `hikaricp_connections_max`。
+> 照抄那三条会得到「告警已配置」的错觉但永不会响，故删除。
+>
+> 需要如实说明的是：**JVM 内存与连接池这两类基础设施告警，`prometheus-rules.yml`
+> 目前也没有覆盖**（15 条全部是业务域与可用性/性能/容量域，无 `jvm_*` / `hikaricp_*`
+> 表达式）。原文的意图是合理的，缺的是实现。若要补，正确做法是**加进规则文件**
+> （两类指标每个内存池 / 连接池都是一条独立序列，必须先 `sum()` 再相除，
+> 直接相除会得到按池打散的多条结果、阈值判断没有意义：
+> `sum(jvm_memory_used_bytes{area="heap"}) / sum(jvm_memory_max_bytes{area="heap"}) > 0.9`、
+> `sum(hikaricp_connections_active) / sum(hikaricp_connections_max) > 0.8`），
+> 具体 MetricFamily 名以真实端点为准，并按下面两条命令过门禁，
+> **不要**只在 Grafana UI 里手建——UI 里建的规则不受版本控制、不过门禁、换环境即丢。
 
-2. **应用内存告警**
-   - 指标：`jvm_memory_used_bytes / jvm_memory_max_bytes`
-   - 阈值：> 0.9
-   - 持续时间：10 分钟
-   - 级别：Warning
+启用前必做两件事（顺序不能颠倒，理由见 `scripts/check-alert-metrics.sh:8-14`：
+`promtool` 对「规则引用的指标名不存在」一律给 SUCCESS，语法通过不等于告警会响）：
 
-3. **数据库连接池告警**
-   - 指标：`hikaricp_active_connections / hikaricp_max_connections`
-   - 阈值：> 0.8
-   - 持续时间：5 分钟
-   - 级别：Warning
+```bash
+# 1. 规则语法
+docker run --rm -v "$PWD:/workspace:ro" -w /workspace \
+  --entrypoint promtool prom/prometheus:v2.53.1 check rules prometheus-rules.yml
+
+# 2. 指标名与标签选择器对账真实端点（需应用已启动，管理端口 9081）
+bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus
+```
+
+各域的观察口径与处置动作：
+
+- RAG / 可用性 / 性能 / 容量：口径见 `prometheus-rules.yml` 头部的事件源清单注释
+- 工具审批域：`docs/deployment/agent-tool-approval-gray-release.md` 第 4 节
+- 文档入库主链路：`docs/deployment/document-pipeline-metrics-gray-release.md` 第 3 节
 
 ---
 

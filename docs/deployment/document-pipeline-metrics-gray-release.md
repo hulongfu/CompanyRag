@@ -51,6 +51,12 @@ bash scripts/check-alert-metrics.sh http://localhost:9081/actuator/prometheus
 - [ ] **看板与 runbook 把 `rag_document_pipeline_tasks_total` 标注为「管道执行次数」**。
   它含补偿与自愈重放，同一篇文档可能计多次，**不是文档篇数**，两者已知不可对账。
   按「文档处理量」标注会得出错误容量结论。
+  > 载体说明：本仓库**没有** Grafana dashboard JSON（`find` 全仓无看板定义文件；
+  > `docker-compose.yml:140-149` 的 grafana 服务只挂载 `grafanadata:/var/lib/grafana`，
+  > 没有 dashboard provisioning 目录，看板全靠 UI 里手建或导入社区模板）。
+  > 因此本项只能在部署环境的 Grafana UI 内手工完成，**没有可提交的落点**，
+  > 也不要以「仓库里没有看板文件」为由判定此项不适用。若后续决定把看板纳入版本控制，
+  > 需在有真实 Grafana 可导入验证的前提下再建，不要提交未经导入验证的 JSON。
 
 ---
 
