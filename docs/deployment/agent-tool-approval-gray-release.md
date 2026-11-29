@@ -31,34 +31,36 @@ docker info >/dev/null && echo "docker OK" || echo "Docker 未运行 —— 门�
 
 ### 1.2 灰度前门禁（T9 决策：集成 IT 在此强制执行，日常 verify.sh 不含）
 
-> 🔴 **2026-11-28 裁决（计划文档 §55）：CI 上该 stage 是「已知红」，本节命令必须在本地手工执行。**
+> 🟢 **2026-11-29 裁决（计划文档 §62）：门禁改为「实跑 / 证据」双模式，「已知红」这一态自此不存在。**
+> 旧口径（计划 §55 方案 D：托管 runner 无 docker ⇒ stage 常驻红、镜像 stage 被串行阻断、
+> 只能本机补镜像）**已被取代**。事实依据不变：Gitee Go 托管 runner
+> （`ccr-57qb48sp-vpc.../ubuntu:plugin-24`，2C4G）**没有 docker 命令**，审批域 9 个 IT 里
+> 8 个要用 Testcontainers 起 PG。变的是**凭据来源**：无 docker 时不再判红，改为校验仓库里
+> 签入的门禁回执 `scripts/approval-gate-receipt.properties` 是否与当前代码哈希严格匹配。
 >
-> 事实：Gitee Go 托管 runner（`ccr-57qb48sp-vpc.../ubuntu:plugin-24`，2C4G）**没有 docker 命令**，
-> 而审批域 9 个 IT 里 8 个要用 Testcontainers 起 PG。`scripts/ci-approval-gate-it.sh` 的 Docker
-> 探测失败即 `exit 1`，这是**刻意设计**，不得改成 warn 后跳过。
+> **改任何 `*/src/main/*` 或门禁脚本而不重跑门禁 ⇒ 影响面哈希不符 ⇒ 红。**
+> 证据模式**不等于 exit 0**，它是「换凭据」不是「取消门禁」；**不得**把 docker 探测或
+> `gate-receipt.sh verify` 改成 `exit 0` 式跳过（假绿，触碰 P-5 红线）。
 >
-> **「已知红」的判据（逐字比对日志，不要凭印象）**：日志中出现
-> ```
-> [approval-gate-it] 失败：runner 未提供 docker 命令，集成测试无法执行。
-> ```
-> （或另一种形态 `[approval-gate-it] 失败：docker 命令存在但访问不到 daemon，Testcontainers 起不了容器。`）
-> 且**没有**出现任何 `Tests run:` 行 ⇒ 这是已知红，**不代表审批逻辑有问题**，直接按本节在本地跑。
+> **四态判据（逐字比对日志前缀，不要凭印象；前三个前缀互斥，命中一个就别再按另一个处置）**：
 >
-> **「新失败」的判据**：出现下列任一（均为脚本实际输出，逐字比对）
-> - `[ci-it] 未通过：`（后接具体类名与原因，如 `没有 surefire 报告` / `Tests run=0` / `Failures=N`）
-> - `[ci-it] 断言失败：存在未真正执行或未通过的集成测试类`
-> - `[ci-it] 扫描失效：`
-> - 任意 `Tests run: N, Failures: M` 且 `M > 0` 或 `Errors > 0`
+> | 态 | 日志特征（脚本实际输出） | 含义 | 处置 |
+> |---|---|---|---|
+> | **① 证据模式通过**（绿） | `[approval-gate-it] 证据模式通过` | 无 docker，但签入回执与当前代码哈希匹配 | 正常放行；下游镜像 stage 会被调度 |
+> | **② 证据不成立**（红） | `[gate-receipt] 证据不成立：…`（如「影响面哈希不符」「回执文件不存在」「回执未被 git 跟踪」） | 代码/门禁脚本已变更但回执未随之刷新 | **在有 Docker 的机器重跑门禁**并把新回执与代码变更**同一次提交** |
+> | **③ 探测失效**（红） | `[gate-receipt] 探测失效：…` | 回执机制本身跑不动（缺 `sha256sum`/`git`、无索引、IT 源文件匹配数≠1、路径越界、清单为空） | **重跑门禁完全无效**，按第四态单独处置环境；详见 spec §8.4 |
+> | **④ 真跑失败**（红） | `[ci-it] 未通过：` / `[ci-it] 断言失败：存在未真正执行或未通过的集成测试类` / `[ci-it] 扫描失效：` / 任意 `Tests run: N, Failures: M` 且 `M > 0` 或 `Errors > 0` | runner 有 docker、测试真跑了且未过 | **真回归**，必须查审批代码 |
 >
-> ⇒ 这是**真回归**，必须查，不得当已知红放过。
-> 注意区分：已知红**必然**先打印 docker 缺失那行且**完全没有** `Tests run:` 行；
-> 一旦出现 `Tests run:`，说明 docker 是有的、测试真跑了，此后任何红都是真红。
+> **①与④互斥（区分技巧保留其形、改其神）**：出现 `[approval-gate-it] 证据模式通过` 时
+> **必然没有任何 `Tests run:` 行**（证据模式根本不跑测试）；一旦出现 `Tests run:`，说明
+> docker 是有的、测试真跑了，此后任何红都是真红，不要再拿「证据模式」当解释。
 >
-> ⚠️ Gitee Go **在机制上无法**把 stage 标注为「允许失败」（平台 stage 策略只有
-> `blocked/failFast/retry/timeout/triggerMode`，无 `allowFailure`/`continueOnError`）。
-> 因此该 stage 常驻红期间，**下游「Docker 镜像构建」stage 也被串行阻断**，这是已知代价：
-> 镜像构建需在本机或其它途径完成。想让下游恢复，只有「删 stage」或「让脚本 exit 0」两条路，
-> 两者都会让门禁变假绿，**均不可接受**。
+> ⚠️ 两条**仍然成立的平台机制事实**（本轮方案的出发点，不是错误）：
+> ① Gitee Go 平台 stage 策略只有 `blocked/failFast/retry/timeout/triggerMode`，
+> **无 `allowFailure`/`continueOnError`** ⇒ 想让下游恢复只能靠「**换凭据**」，
+> 不能靠「标记允许失败」，删 stage 或 `exit 0` 两条权宜手段**均不可接受**。
+> ② 回执**可被手工伪造**，CI 无法识别（spec §9 风险 1）⇒ 回执变更必须与触发它的
+> 代码变更同一次提交，评审时把两者当同一份证据看。
 
 > **下游为什么会被阻断（完整因果，别只看结论）**：
 > 这不是配置失误，是**平台机制 + 门禁设计**共同决定的三层结果，逐层拆开：
@@ -69,39 +71,37 @@ docker info >/dev/null && echo "docker OK" || echo "Docker 未运行 —— 门�
 > YAML 第 23 行注释已写明这条平台行为。门禁是**上游**，镜像是**下游**，
 > 所以门禁一红，镜像 stage **连调度都不会发生**（不是「跑了然后失败」）。
 >
-> **第 2 层：门禁在托管 runner 上必然红。**
-> `scripts/ci-approval-gate-it.sh:90-93` 的 docker 探测：
-> 审批域 IT 靠 Testcontainers 起真 PG，托管 runner 无 docker daemon ⇒
-> `command -v docker` 失败 ⇒ 打印「runner 未提供 docker 命令，集成测试无法执行」并 `exit 1`。
-> 这行**是刻意保留的**（脚本头注释第 5-8 行明写「不得改成 warn 后跳过，那会让门禁变成假绿」）。
+> **第 2 层（2026-11-29 已订正）：门禁在托管 runner 上不再必然红。**
+> 旧事实仍然成立：审批域 IT 靠 Testcontainers 起真 PG，托管 runner 无 docker daemon ⇒
+> `command -v docker` 失败。**旧行为**是打印「runner 未提供 docker 命令，集成测试无法执行」
+> 并 `exit 1`（脚本头注释当时明写「不得改成 warn 后跳过，那会让门禁变成假绿」）。
+> **现行为**：该分支改为进入**证据模式**，用 `gate-receipt.sh verify` 校验签入回执；
+> 「不得 warn 后跳过」这条约束**没有被放松**，只是把凭据从「本 runner 刚跑了一遍」
+> 换成「仓库里存在与当前代码严格匹配的门禁证据」。
 >
 > **第 3 层：平台没有「已知红放行」这个字段。**
 > 若平台有 `allowFailure`，第 1 层的串行阻断本来可以被单点豁免掉。
 > 但平台下发的 stage 策略字段只有 `blocked/failFast/retry/timeout/triggerMode`，
-> 没有对应物。⇒ 想让下游继续，实现路径只剩两条，都不接受：
+> 没有对应物。⇒ 解绕只能靠「**换凭据**」（证据模式），不能靠「标记允许失败」；
+> 而「删 stage」（退回 §53 的静默失效）与「让脚本 `exit 0`」（假绿、触碰 P-5 红线）
+> 两条权宜手段**均不可接受**，本轮也**不需要**它们。
 >
-> | 做法 | 后果 | 判定 |
-> |---|---|---|
-> | 删掉门禁 stage | 门禁彻底消失，退回 §53 的静默失效 | ❌ |
-> | 让脚本 `exit 0` | 假绿，触碰 P-5 红线 | ❌ |
-> | ~~标 `allowFailure`~~ | **平台无此字段，做不到** | — |
->
-> **所以「需本机构建镜像」的真实含义**：不是「镜像构建坏了」，而是
-> **流水线这条路径上镜像不会自动产出**。两个可选操作：
-> 1. **本机 `docker build` 后推 registry**（推荐）——流水线红着，产物靠本地补；
-> 2. **临时注释掉门禁 stage 推一次** —— 镜像能构建，但**注释期间门禁失效**，
->    必须在提交信息里显式写明，推完立刻恢复。这是权宜手段，不是常态做法。
+> **⇒ 镜像 stage 的当前状态（2026-11-29 起）**：门禁 stage 在托管 runner 上走证据模式，
+> 回执匹配即绿，**下游「Docker 镜像构建」stage 恢复自动产出**，不再需要本机补镜像或
+> 临时注释 stage。四种日志形态与各自处置见上面**四态判据表**，此处不再重复。
 >
 > **一句话**：串行阻断是**架构上想要的**——stage 顺序本身就是
 > 「先过单测 → 再跑门禁 IT → 最后才允许打镜像」这条策略（计划 §54.1(c)）。
-> 只是托管 runner 缺 docker，让中间那道闸门**永远关着**：
-> 策略正确，执行环境不满足。这是方案 D 承认并接受的代价，**不是 bug**。
-> 升级触发条件见计划 §55.8 末段（三条任一成立才重开评估）。
+> 2026-11-28 之前托管 runner 缺 docker 让中间那道闸门**永远关着**（策略正确、执行环境
+> 不满足）；2026-11-29 起闸门改为「凭据匹配即放行」，策略不变，凭据可移植。
+> 升级触发条件见计划 §55.8 末段（三条任一成立才重开评估）与 §62。
 
-> **P-3 之后（2026-11-26）**：本节命令本意由 CI 的 `approval-gate-it` stage 自动执行
-> （`scripts/ci-approval-gate-it.sh`，见 6.3），但如上所述该 stage 在托管 runner 上必然红，
-> **故本节由「可选本地预检」升级为「灰度前必做项」**。手工执行时把 `mvn` 换成
-> 本机路径并带上 `-o -Dmaven.repo.local=...` 即可；CI 侧不加 `-o`，走 runner 的在线仓库。
+> **P-3 之后（2026-11-26）**：本节命令由 CI 的 `approval-gate-it` stage 自动执行
+> （`scripts/ci-approval-gate-it.sh`，见 6.3）。2026-11-29 起该 stage 在无 docker 的托管
+> runner 上走**证据模式**，不再靠本节命令兜底；**本节的本机执行仍是「产出 / 刷新回执」的
+> 必做项** —— 改了 `*/src/main/*` 或门禁脚本，只有在本机实跑一次才能生成新回执，
+> CI 才会转绿。手工执行时把 `mvn` 换成本机路径并带上 `-o -Dmaven.repo.local=...` 即可；
+> CI 侧不加 `-o`，走 runner 的在线仓库。
 
 > **§42 之后（2026-11-27）**：**不要再手抄 `-Dtest` / `-pl` 清单**。门禁成员的唯一数据源是
 > `scripts/gate-it-manifest.sh`（= git 索引里全部 `*IT.java` − 显式豁免清单），CI 与本地预检
@@ -116,7 +116,23 @@ docker info >/dev/null && echo "docker OK" || echo "Docker 未运行 —— 门�
 > 落组，无需第二处登记；组名写错或组被清空一律 `exit 2`（取值失效），**不返回空串**。
 > `run-it.sh` 取值失败即直接失败退出，**没有任何硬编码兜底**。
 
-**必须执行的命令（审批域限定版，已实跑通过）**：
+**首选入口（会自动写回执，自带陈旧报告清理与独立断言）**：
+
+```bash
+cd D:/tmp/CompanyRag
+# 本机有 Docker ⇒ 实跑模式：跑完 9 类 IT 全绿后自动更新 scripts/approval-gate-receipt.properties
+JAVA_HOME=D:/programFile/java/jdk-17 \
+  MAVEN_REPO_LOCAL=D:/programFile/ai-repository \
+  MVN=D:/programFile/java/apache-maven-3.6.3/bin/mvn \
+  bash scripts/ci-approval-gate-it.sh
+# 跑完记得 git add scripts/approval-gate-receipt.properties，并与触发它的代码变更同一次提交
+```
+
+> 回执哈希读的是 **git 索引**，`mvn` 编译的是**工作树**，两者不一致时这份绿描述的对象
+> 不可信 ⇒ 跑之前先把影响面内的改动全部 `git add`，否则 `write` 会以 `探测失效` 拒写
+> （门禁判红，这是设计意图，不是脚本 bug）。
+
+**展开版（仅在需要自定义 `-o` / 仓库路径、或要单独复现某几个类时使用）**：
 
 ```bash
 cd D:/tmp/CompanyRag
@@ -132,8 +148,8 @@ JAVA_HOME=D:/programFile/java/jdk-17 \
   -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 
-> 本地预检也建议先跑 `bash scripts/ci-approval-gate-it.sh`（带 Docker 探测、跑前陈旧报告清理
-> 与独立断言），上面这条展开命令只在需要自定义 `-o` / 仓库路径时使用。
+> 展开版**不写回执**（回执由 `scripts/gate-receipt.sh write` 负责，只有首选入口会调它），
+> 所以用它跑绿之后仍要手工补一次 `bash scripts/gate-receipt.sh write "$(bash scripts/gate-it-manifest.sh --classes)"`。
 
 **2026-11-25 实跑结果**（cwd `D:/tmp/CompanyRag`，`real 1m52.773s`，`BUILD SUCCESS`）：
 
@@ -156,6 +172,10 @@ JAVA_HOME=D:/programFile/java/jdk-17 \
 > `WorkflowInfraIntegrationIT`、`CheckpointIndexIdempotencyIT`），`bash scripts/ci-approval-gate-it.sh`
 > 三轮 `GATE_RC=0`，9 类 `Tests run` 为 2/6/3/8/4/4/10/4/5（合计 46 例）零失败零错误。
 > 原样命令与输出见计划文档 §52 与本文件 6.3 第 30 条。
+>
+> **2026-11-29 起该表口径由回执文件承载**：逐类 `Tests run/Failures/Errors` 与影响面哈希
+> 现在写在 `scripts/approval-gate-receipt.properties`（`GATE_CLASS_*=跑数/失败数/错误数`、
+> `GATE_TESTS_TOTAL`、`GATE_IMPACT_SHA256`），CI 证据模式逐类校验它，不再靠人比对日志表格。
 
 > 日志里出现 `PostgresSaver -- error executing command` +
 > `PSQLException: ERROR: permission denied for schema tenant_appr_saver_it` 属**预期输出**：
@@ -749,8 +769,9 @@ AGENT_APPROVAL_ENABLED=false   # 然后重启应用
 > 「stage 定义已写进文件」，不是「已在 CI 上生效」** —— 后者直到 §53~§55 才查清，
 > 结论是「托管 runner 无法执行，刻意保留为已知红」。
 >
-> **因此：读本节任何一条，都必须连带读第 19 条（推翻「已执行」），并以 §1.2 与计划 §55
-> 为最终状态**——§1.2 是「灰度前必做 + 已知红判据」的现行口径，计划 §55 是方案 D 的裁决依据。
+> **因此：读本节任何一条，都必须连带读第 19 条（推翻「已执行」），并以 §1.2 与计划 §62
+> 为最终状态**——§1.2 是「回执产出 + 四态判据」的现行口径，计划 §62 是证据模式的裁决依据
+> （§55 的常驻红裁决已被其取代，§55 原文作为历史时点记录保留、不回改）。
 > 本节其余条目（20~30）记录的是「脚本判定逻辑逐轮加固」的过程，**它们都是真的、都已闭合**，
 > 但**都不改变「CI 上该 stage 无法执行」这个前提**。编号 22 排在第 30 条之后，也是追加顺序所致
 > （见第 6 章章首约定）。

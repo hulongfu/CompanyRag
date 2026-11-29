@@ -2,10 +2,19 @@
 # ci-approval-gate-it.sh —— 审批域集成测试门禁（灰度前必跑，P-3）
 #
 # 由 .workflow/流水线 -202607241741.yml 的「审批域集成测试门禁」stage 调用，也可本地直接执行。
-# ⚠️ 该 stage 在 Gitee Go 托管 runner 上**必然红**（runner 无 docker），这是刻意保留的已知红：
-#    它诚实地表达「托管 runner 无法验证」，不是缺陷。灰度前必须在有 docker 的机器上本机执行本脚本
-#    并留存 GATE_RC=0 输出，见 docs/deployment/agent-tool-approval-gray-release.md 1.2。
-#    **不得**把下面的 Docker 探测改成 warn 后跳过——那会让门禁变成假绿。
+#
+# 三态语义（2026-11-29 起，取代原先「托管 runner 必然红」的常驻红裁决，见计划 §62）：
+#   实跑模式  docker 命令与 daemon 都可用 → 真跑 9 类 IT + 独立断言，全绿后**写回执**。
+#   证据模式  docker 命令不存在或 daemon 不可达 → **不跑测试**，改由 gate-receipt.sh verify
+#             校验签入回执与当前代码哈希是否严格匹配。回执不成立仍是红。
+#   本地排查  SKIP_DOCKER=1 → 跳过探测直接实跑，**既不写也不校验回执**（语义是
+#             「我在排查，这次结果不可信」）。它不能用来绕过证据模式：无 docker 的
+#             CI 上被注入只会因 Testcontainers 起不了容器而更红。
+#
+# 证据模式**不等于 exit 0**：它把凭据从「本 runner 刚跑了一遍」换成「仓库里存在与当前
+# 代码严格匹配的门禁证据」。改任何 src/main 或门禁脚本而不重跑门禁 ⇒ 影响面哈希不符 ⇒ 红。
+# ⚠️ **不得**把 Docker 探测或 verify 改成 exit 0 式跳过——那是假绿，触碰 P-5 红线。
+#    证据模式是**换凭据**，不是取消门禁；后来人不要再把 verify 也去掉。
 # 逻辑放脚本而不是写进 YAML 的 commands，原因有两个：
 #   1) 本仓库已验证的 commands 写法是 `>-` 单行折叠，多行 `|-` 块标量在 Gitee Go
 #      上是否被支持无法本地核实；写成脚本后 YAML 只剩一行调用，语法风险归零。
@@ -41,8 +50,14 @@
 #     MAVEN_REPO_LOCAL  本地 Maven 仓库路径；非空时追加 -Dmaven.repo.local（与
 #                    scripts/verify.sh / scripts/walkthrough-run-app.sh 同一约定）。
 #                    未设置则完全不传该参数，行为与旧版一致。
-#     SKIP_DOCKER=1  跳过 Docker 探测（仅本地排查用；CI 上不要用）
-#   退出码：0 门禁通过；1 任一步失败（含 runner 无 Docker）
+#     SKIP_DOCKER=1  跳过 Docker 探测，直接实跑；**不写也不校验回执**（仅本地排查用；
+#                    CI 上不要用，也不要写进流水线 YAML —— 与 GATE_RECEIPT_FILE 同一条禁令）
+#   退出码：
+#     0 门禁通过（实跑全绿并已写回执 / 证据模式校验通过 / SKIP_DOCKER 下实跑全绿）
+#     1 任一步失败：实跑失败、回执不可产出，或证据模式下回执不成立 / 探测失效
+#   注：Gitee Go 的 stage 只区分 0 与非 0，所以 gate-receipt.sh 的 rc=2（探测失效）
+#       在这里**统一折成 1**。四态的区分靠**日志措辞**（runbook §1.2 按前缀匹配），
+#       不靠退出码 —— 别指望用退出码区分「证据不成立」和「探测失效」。
 #
 # 注意：本脚本刻意不使用 `set -e`。需要分别采集 maven 与断言的退出码，
 # 任何一个非 0 都要在末尾统一报出，不能让脚本在中途静默退出。
@@ -82,20 +97,47 @@ fi
 echo "[approval-gate-it] 门禁 IT（$(( $(printf '%s' "$GATE_IT_CLASSES" | tr ',' '\n' | grep -c .) )) 个）：$GATE_IT_CLASSES"
 echo "[approval-gate-it] 门禁模块：$GATE_MODULES"
 
-# ---- 2) Docker 探测：没有可用 daemon 就明确失败，绝不静默跳过 ----
-# Testcontainers 起真 PG 依赖 docker daemon。若这里只是 warn 后跳过，流水线会报绿，
-# 而灰度前门禁实际一例未跑 —— 比没有门禁更危险。
+# ---- 2) 模式判定：实跑 / 证据 / 本地排查 ----
+# Testcontainers 起真 PG 依赖 docker daemon。这里的分支只决定**凭据从哪来**，
+# 不决定「要不要判绿」：三条路径都必须产出一份可核验的凭据，任何一条都不许
+# 退化成 warn 后跳过（那正是 P-5 红线：比没有门禁更危险）。
+#   evidence —— 无 docker：不跑测试，改为校验签入回执（凭据 = 仓库里的证据）
+#   run       —— 有 docker：真跑，绿了写回执（凭据 = 本轮实跑）
+#   skip      —— SKIP_DOCKER=1：真跑但不碰回执（凭据 = 无，结果仅供排查）
+GATE_MODE=""
 if [ "${SKIP_DOCKER:-0}" = "1" ]; then
-    echo "[approval-gate-it] 警告：SKIP_DOCKER=1，跳过 Docker 探测（本地排查用，CI 不要用）"
+    GATE_MODE="skip"
+    echo "[approval-gate-it] 警告：SKIP_DOCKER=1，跳过 Docker 探测直接实跑（本地排查用，CI 不要用）"
+    echo "[approval-gate-it] 本次**不写也不校验回执**：SKIP_DOCKER 的语义是「这次结果不可信」。"
 elif ! command -v docker >/dev/null 2>&1; then
-    echo "[approval-gate-it] 失败：runner 未提供 docker 命令，集成测试无法执行。" >&2
-    echo "[approval-gate-it] 请改用具备 Docker 的 runner，或把该 stage 迁到自建 runner。" >&2
-    exit 1
+    GATE_MODE="evidence"
+    echo "[approval-gate-it] runner 未提供 docker 命令 → 进入**证据模式**（不跑测试，校验签入回执）"
 elif ! docker info >/dev/null 2>&1; then
-    echo "[approval-gate-it] 失败：docker 命令存在但访问不到 daemon，Testcontainers 起不了容器。" >&2
-    exit 1
+    GATE_MODE="evidence"
+    echo "[approval-gate-it] docker 命令存在但访问不到 daemon → 进入**证据模式**（不跑测试，校验签入回执）"
 else
+    GATE_MODE="run"
     echo "[approval-gate-it] docker daemon 可用：$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
+fi
+
+if [ "$GATE_MODE" = "evidence" ]; then
+    # 证据模式：门禁的强制力完全来自这里，verify 非 0 必须判红，绝不 exit 0。
+    # rc=2 也 exit 1：Gitee Go stage 只区分 0/非 0，四态的区分靠**日志措辞**
+    # （runbook §1.2 用前缀 [gate-receipt] 探测失效 / 证据不成立 命中不同处置），
+    # 不靠退出码。透传 2 不会让 stage 变成另一种颜色，只会让退出码语义多余。
+    bash scripts/gate-receipt.sh verify "$GATE_IT_CLASSES"
+    VERIFY_RC=$?
+    if [ "$VERIFY_RC" -eq 0 ]; then
+        echo "[approval-gate-it] 证据模式通过：scripts/approval-gate-receipt.properties 与当前代码哈希匹配"
+        exit 0
+    elif [ "$VERIFY_RC" -eq 2 ]; then
+        echo "[gate-receipt] 探测失效，不给绿：见上方 gate-receipt.sh 输出" >&2
+        echo "[approval-gate-it] 注意：这一态**重跑门禁完全无效**，必须按 runbook §1.2 第四态单独处置环境。" >&2
+        exit 1
+    else
+        echo "[approval-gate-it] 证据模式未通过：回执与当前代码不匹配，需在有 Docker 的机器重跑门禁并提交新回执" >&2
+        exit 1
+    fi
 fi
 
 # ---- 3) 跑前清掉门禁类的陈旧 surefire 报告（§42 防假绿）----
@@ -136,5 +178,25 @@ if [ "$MVN_RC" -ne 0 ] || [ "$ASSERT_RC" -ne 0 ]; then
     exit 1
 fi
 
-echo "[approval-gate-it] 门禁通过：审批域集成测试已实跑且零失败"
+# ---- 6) 实跑全绿 → 写回执（仅 run 模式）----
+# write 内部先做「索引 == 工作树」三条干净度断言，不干净会 rc=2 拒写：
+# 那时**不能**把门禁判绿。绿 = 本轮实跑通过 **且** 凭据落盘成功；写不出凭据的绿
+# 在 CI 上无法复现，等于把常驻红换成不可复现的绿（spec §6.3）。
+# skip 模式刻意跳过这一步：SKIP_DOCKER 的语义就是「这次结果不可信」，
+# 让它能写回执等于给绕过证据模式开一条路。
+if [ "$GATE_MODE" = "run" ]; then
+    bash scripts/gate-receipt.sh write "$GATE_IT_CLASSES"
+    WRITE_RC=$?
+    if [ "$WRITE_RC" -ne 0 ]; then
+        echo "[approval-gate-it] 门禁已实跑通过，但回执不可产出：<见上方 gate-receipt 输出>" >&2
+        if [ "$WRITE_RC" -eq 2 ]; then
+            echo "[approval-gate-it] 常见原因：影响面内有未暂存改动 / 未跟踪文件 / 未提交的删除。" >&2
+            echo "[approval-gate-it] 处置：先 git add 影响面内的全部改动，再重跑本门禁。" >&2
+        fi
+        exit 1
+    fi
+    echo "[approval-gate-it] 门禁通过：审批域集成测试已实跑且零失败，回执已更新（记得 git add 并与代码变更同提交）"
+else
+    echo "[approval-gate-it] 门禁通过（SKIP_DOCKER 排查模式）：实跑全绿，但**未写回执**，该结果不构成 CI 证据"
+fi
 exit 0
