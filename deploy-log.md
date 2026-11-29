@@ -1768,3 +1768,33 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 - result:                   推送证据完整（gitee 侧）：本地提交哈希 ae60b69、push exit=0、分支 main、gitee ls-remote 远端 tip 与本地 ae60b69 完全一致、暂存文件清单（仅实施计划文档）与本记录一致，pre-push 门禁实跑通过（module-deps + 受影响模块 test + 部署前预检）。github(origin) 因连接重置推送失败（exit=128），网络可达时已确认 ls-remote 返回 f692f8aa（本地包含该提交，为 fast-forward 关系），按用户明确指示不再重试，待网络恢复可补推 `git push origin main`。交付实体：Agent 工具审批异步化「方案 C」实施计划定稿 v7（M1/Q1 等全部评审项收口）。本记录仅为 Git Push 证据，不构成发布/部署证据。
 
 
+### Git Push #43
+
+- record_no:                43
+- push_time:                2026-11-29T22:46:57+08:00
+- commit_type:              Feature + Docs（两个提交一并推送）
+- task_id:                  0000
+- task_name:                文档入库主链路步骤级/任务级指标（R10 收口）
+- commit_hash:              647d4ad（feat(document) 指标实现+测试+告警规则，7 files changed, 459 insertions(+), 12 deletions(-)）；3ce6e24（docs(deployment) spec 回写+plan+灰度清单，3 files changed, 994 insertions(+)）
+- branch:                   main
+- remote:                   gitee（成功：3ed46ba..3ce6e24）；github(origin)（成功：8728887..3ce6e24）
+- staged_files:
+  - company-rag-document/src/main/java/com/company/rag/document/pipeline/DocumentPipelineMetrics.java（新增 - 步骤级 Timer `rag_document_pipeline_step_duration_seconds{step,outcome}` + 任务级 Counter `rag_document_pipeline_tasks_total{outcome}`；构造期以注入的 List<DocumentPipelineStep> 为唯一事实源预注册序列；outcome 白名单校验；禁止 tenant/schema 标签）
+  - company-rag-document/src/main/java/com/company/rag/document/pipeline/PipelineStepExecutorTemplate.java（步骤计时包住整轮重试；runSteps 的 PipelineNotFoundAfterDelete 分支排在 RuntimeException 之前；recordTask(SUCCESS) 落在 markPublished 之后）
+  - company-rag-document/src/test/java/com/company/rag/document/pipeline/DocumentPipelineMetricsTest.java（新增 7 例，锁定指标名/标签键/预注册/改名自动注册/取值校验）
+  - company-rag-document/src/test/java/com/company/rag/document/pipeline/PipelineStepExecutorTemplateTest.java（+7 例：步骤级 4 + 任务级 3）
+  - company-rag-document/src/test/java/com/company/rag/document/pipeline/ResumeVectorizeTest.java（仅构造点适配，断言零改动）
+  - company-rag-document/src/test/java/com/company/rag/document/pipeline/DocumentPublishApprovalPipelineIT.java（仅构造点适配，断言零改动）
+  - prometheus-rules.yml（新增组 company-rag-document-pipeline 与告警 CompanyRagDocumentPipelineFailing；分母用 =~"success|failed" 而非 !=aborted，避免批量删除稀释失败率）
+  - docs/superpowers/specs/2026-11-29-document-pipeline-step-metrics-design.md（新增 - 设计 spec，状态已实施，含 §十一 在线验证记录）
+  - docs/superpowers/plans/2026-11-29-document-pipeline-step-metrics.md（新增 - 实施计划 Task 0-7）
+  - docs/deployment/document-pipeline-metrics-gray-release.md（新增 - 灰度清单，仅登记本地覆盖不到的两项生产确认）
+- commit_message:           feat(document): 文档入库主链路收口步骤级/任务级指标，补 R10 缺口 / docs(deployment): 补文档管道指标灰度清单，spec 回写实施结论与在线验证记录
+- commit_exit_code:         0（647d4ad）、0（3ce6e24）
+- push_command:             bash scripts/verify.sh; git push gitee main; git push origin main; git ls-remote gitee/origin 校验
+- push_exit_code:           gitee=0（3ed46ba..3ce6e24 main -> main，pre-push 门禁 scripts/verify.sh 通过）；origin=0（8728887..3ce6e24 main -> main，pre-push 门禁二次实跑通过）
+- remote_head_check_command: git rev-parse HEAD && git ls-remote gitee refs/heads/main && git ls-remote origin refs/heads/main && git rev-parse refs/remotes/origin/main
+- remote_head:              本地 3ce6e24e033a0140dcc10ac7bd735dc116e1cc53；gitee ls-remote 实测 3ce6e24 与本地完全一致；github 侧 push 返回 8728887..3ce6e24 且 refs/remotes/origin/main 已更新为 3ce6e24（reflog 记 update by push @22:46:57），但 push 之后的 ls-remote 复核因 443 连接失败未取回远端值（Failed to connect after 21134ms / Recv failure: Connection was reset，共 4 次尝试均失败），故 github 远端 tip 为「push 成功输出 + 本地 tracking ref」双证，缺 ls-remote 独立复核
+- result:                   推送证据完整（gitee 侧）：本地提交 3ce6e24、push exit=0、分支 main、ls-remote 远端 tip 与本地完全一致、暂存文件清单与本记录一致、pre-push 门禁实跑通过（module-deps + IT 标签纪律 + 受影响模块 company-rag-document 测试 + 部署前预检 8 项）。github(origin) 侧本次推送成功（exit=0，8728887..3ce6e24，为 fast-forward，推送前已用 git merge-base --is-ancestor 验证远端 tip 8728887 是 HEAD 祖先，不存在覆盖风险），唯网络在推送完成后再次抖动导致 ls-remote 独立复核未取得，按用户指示不做额外推送重试（推送本身已成功，无需重试），tracking ref 已正确更新可作辅助证据。变更内容：文档解析主链路可观测性收口——新增 DocumentPipelineMetrics 为 PARSE/CHUNK/INGEST/VECTORIZE 四步提供请求数/延迟/错误率三类数据并配套 1 条 critical 告警，填补 R10 的文档解析缺口。验证（窄范围）：DocumentPipelineMetricsTest 7 + PipelineStepExecutorTemplateTest 13 + ResumeVectorizeTest 13 + RetryStepRoutingTest 4 全绿；DocumentPublishApprovalPipelineIT 8 绿（-Pintegration-test 仅该类）；check-it-tags 与 check-module-deps exit 0；promtool check rules 得 15 rules found；check-alert-metrics.sh 打真实实例 exit 0；告警经合成端点实测 inactive→pending→firing（走完 for: 10m）。未跑全仓 mvn test 与全量 -Pintegration-test。本记录仅为 Git Push 证据，不构成发布/部署证据；生产环境仍需按 docs/deployment/document-pipeline-metrics-gray-release.md 第 2 节完成两项确认。
+
+
