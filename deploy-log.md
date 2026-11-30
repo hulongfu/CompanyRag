@@ -1820,3 +1820,31 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 - note:                     本条记录描述的是 dd40d8a 自身的推送，而 dd40d8a 的内容就是 #43 记录，故本条无法随 dd40d8a 一同推送（循环依赖）。仓库既有惯例（见 :443、:641、:1160 等条目）是把 deploy-log 记录与被记录内容放在同一次推送中，本次因 dd40d8a 是纯日志提交而无法自洽，特此显式登记循环点，避免被误读为「证据缺失」。本条将随下一次实际改动一并推送。
 
 
+### Git Push #45
+
+- record_no:                45
+- push_time:                2026-11-30T16:02:22+08:00
+- commit_type:              Test + Refactor + Docs
+- task_id:                  0000
+- task_name:                启动迁移兜底通道的骨架收敛与测试覆盖（spec v8）—— 推送证据登记
+- commit_hash:              93d2311（test(bootstrap)，8 files changed, 3429 insertions(+), 422 deletions(-)；其中 SchemaMigrationConfig 为 341 insertions / 421 deletions）
+- branch:                   main
+- remote:                   gitee（成功：c8d5000..93d2311）；github(origin)（失败：exit=128，按既有指示不重试）
+- staged_files:
+  - company-rag-bootstrap/src/main/java/com/company/rag/bootstrap/SchemaMigrationConfig.java（修改 - 633 行收敛到 553 行，删除 forAllTenantSchemas / isOwnerPrivilegeError 两个私有方法，9 个 runner 改走骨架）
+  - company-rag-bootstrap/src/main/java/com/company/rag/bootstrap/TenantSchemaMigration.java（新增 - per-schema 迁移骨架，OwnerPolicy / SchemaFailure / EnumerationFailure 三态 + Result）
+  - company-rag-bootstrap/src/test/java/com/company/rag/bootstrap/TenantSchemaMigrationTest.java（新增 - 骨架契约 21 例）
+  - company-rag-bootstrap/src/test/java/com/company/rag/bootstrap/SchemaMigrationRunnerCoverageTest.java（新增 - 9 个 runner 行为覆盖 24 例）
+  - company-rag-bootstrap/src/test/java/com/company/rag/bootstrap/DdlSyncGuardTest.java（新增 - D2 同步守卫 8 例）
+  - docs/known-improvements-inventory.md（修改 - D2 一行按 spec §5.3 定稿文案替换）
+  - docs/superpowers/specs/2026-11-30-schema-migration-runner-test-coverage-design.md（新增 - 设计 spec，状态 v8 已实施，含 V1/V2 实测回填与两处实施偏差登记）
+  - docs/superpowers/plans/2026-11-30-schema-migration-runner-test-coverage.md（新增 - 实施计划 Task 1-7）
+- commit_message:           test(bootstrap): 收敛启动迁移兜底通道骨架并补齐 9 个 runner 的行为覆盖
+- commit_exit_code:         0（93d2311）
+- push_command:             git push gitee main; git push origin main; git rev-parse HEAD && git ls-remote gitee refs/heads/main && git rev-parse refs/remotes/origin/main && git merge-base --is-ancestor refs/remotes/origin/main HEAD
+- push_exit_code:           gitee=0（c8d5000..93d2311 main -> main，pre-push 钩子实跑 scripts/verify.sh，输出「[verify] 门禁通过」）；origin=128（fatal: unable to access ... HTTP/2 stream 1 was not closed cleanly before end of the underlying stream；按仓库既有指示未做重试）
+- remote_head:              本地 93d2311eaeefbed033aee03bd9d8e0cb4b74c3b5；gitee ls-remote 实测 93d2311 与本地完全一致；github 侧 refs/remotes/origin/main 仍为 3ce6e24，落后本地 4 个提交（dd40d8a、17b01b4、c8d5000、93d2311），已用 git merge-base --is-ancestor 验证 origin/main 是 HEAD 祖先（ANCESTOR_OK=fast-forward），补推无任何覆盖风险
+- result:                   推送证据完整（gitee 侧）：本地提交 93d2311、push exit=0、分支 main、ls-remote 远端 tip 与本地完全一致、暂存文件清单与本记录逐条一致、pre-push 门禁实跑通过（模块依赖方向 R1 + IT 标签纪律 P-4 + 受影响模块 company-rag-bootstrap 安装与测试 + 部署前必填项预检 8 项），未使用 --no-verify。变更内容：启动期 9 个迁移兜底 runner 的公共样板收敛为 TenantSchemaMigration 骨架，并补齐此前完全缺失的 runner 行为覆盖与 D2 同步守卫；**零 DDL 语义改动**，sql/ 目录、TenantServiceImpl、init.sql、V*.sql 全部零改动（git diff --stat 为空）。验证（窄范围）：5 个测试类 Tests run: 64, Failures: 0（DdlSyncGuardTest 8 + SchemaMigrationRunnerCoverageTest 24 + SchemaMigrationToolApprovalInterruptTest 4 + TenantSchemaMigrationTest 21 + ToolApprovalDdlConsistencyTest 7）；全模块 mvn -o -pl company-rag-bootstrap test 实测 Tests run: 77, Failures: 0, Errors: 0, BUILD SUCCESS；V0 三步式取证到位（骨架未入场时恰好 4 红 / 20 绿，骨架入场后 24 全绿）；DdlSyncGuardTest 两处变异探针（列名漂移、feedback 类型/默认值漂移）均正确变红后已恢复原状。未跑全仓 mvn test、未跑 -Pintegration-test、未跑任何 *IT.java。github 侧本次未推送成功，待网络恢复后手工补推 git push origin main 即可。本记录仅为 Git Push 证据，不构成发布/部署证据。
+- note:                     两处实施偏差已在 spec §六 对应判据内显式登记，此处再列一次以免被验收表漏读：(1) V2 要求「守卫落地前后各跑一次全模块 mvn test」，实际只在落地后取了一次 77，落地前只取了窄范围 4 类 = 56，故中间值 69 属推导值而非实测值；(2) V1 判据③「9 段 runner javadoc 逐字不变」未 100% 满足——migrateToolApprovalTable 段内 {@link #isOwnerPrivilegeError} 指向已被骨架吸收的私有方法，链接目标不存在会产生 javadoc 告警，故该 3 行改写为 {@code OwnerPolicy.STRICT} 表述，结论（本 runner 不适用 warn 降级）逐字保留；另删除的 14 行 javadoc 全部属于已不存在的两个私有方法本体，不属 runner javadoc。另：#44 登记的循环点已在本条闭合——17b01b4（#44 记录本体）已随本次推送到达 gitee。本条 #45 自身的循环点同 #43/#44：本记录所在提交（deploy-log 单文件提交）在 93d2311 之后，无法随 93d2311 一同推送，将由下一次实际改动一并推送。
+
+
