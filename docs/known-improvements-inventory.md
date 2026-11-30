@@ -51,7 +51,7 @@
 | # | 观察 | 说明 |
 |---|------|------|
 | D1 | 模块可观测性文档与实现存在序号漂移 | deploy-log 中提交序与文件简述偶有"待推送/已推送"重复记录，易造成追溯歧义 |
-| D2 | `sql/init.sql` 与运行时建表逻辑需保持同步 | 历史上出现过"部署漂移"（Flyway 被 exclude），虽已用 `SchemaMigrationConfig` 兜底，后续新增列仍需三处同步（init.sql / TenantServiceImpl / 存档 V4 SQL） |
+| D2 | `sql/init.sql` 与运行时建表逻辑需保持同步 | 历史上出现过"部署漂移"（Flyway 被 exclude），虽已用 `SchemaMigrationConfig` 兜底，但真实同步面是 **4 类 5 处**：`TenantServiceImpl.buildCreateTableSql`（8 张表）/ `buildCreateIndexSql`（14 个索引，含 1 个 UNIQUE）、`SchemaMigrationConfig` 的 9 个 runner、`sql/init.sql`（业务表模板段 + 纯注释存档段）、`sql/migrations/V1–V9`（DBA 手动通道），以及 `WorkflowDdl` / `EvalRegressionReportDdl` 两个单一 DDL 源类。`answer_eval_result` / `document_pipeline_state` 两张表**无** Ddl 源类，由 `DdlSyncGuardTest` 机器守卫列名/索引名/RLS/GRANT 角色一致性；`tool_approval_request` 由既有 `ToolApprovalDdlConsistencyTest`（7 个用例）守卫，本轮不重复覆盖。已知有意差异（守卫均已在测试类 javadoc 显式登记、不做机器全等）：`rag_session.feedback` 可空性差异只比代码两侧、不纳入 `init.sql`；`feedback` 索引列差异只比索引名、不比列；`document_pipeline_state` 的表级 GRANT 只在 runner 侧（tenant 侧走 `createTenantSchema` 的 schema 级批量授权、不可反射），守卫对该表只比 runner 侧 |
 
 ---
 
