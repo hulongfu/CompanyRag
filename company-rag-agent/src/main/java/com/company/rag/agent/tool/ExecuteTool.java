@@ -387,29 +387,50 @@ public class ExecuteTool implements AgentTool {
      * @param allowedScriptRoots 信任锚：各技能 scripts 目录的 canonical 路径
      */
     private Path resolveSkillScript(String clean, List<Path> allowedScriptRoots) {
-        // 候选：绝对路径直接取；相对路径按技能根与工作目录分别解析
-        // （调用方已保证 skillBase 已配置）
-        java.io.File wd = resolveWorkingDirectory(clean);
-        java.io.File skillBaseFile = new java.io.File(skillBaseDir());
+        List<java.io.File> candidates = buildScriptCandidates(clean);
+        Path trusted = firstTrustedCandidate(candidates, allowedScriptRoots);
+        if (trusted != null) {
+            return trusted;
+        }
+        // 绝对路径没有「技能目录相对写法」这一层兜底，直接失败
+        if (new java.io.File(clean).isAbsolute()) {
+            return null;
+        }
+        return resolveBySkillDirRelative(clean, allowedScriptRoots);
+    }
+
+    /**
+     * 构造脚本候选文件：绝对路径直接取；相对路径按技能根与工作目录分别解析。
+     * 调用方已保证 skillBase 已配置。
+     */
+    private List<java.io.File> buildScriptCandidates(String clean) {
         List<java.io.File> candidates = new ArrayList<>();
         java.io.File rawFile = new java.io.File(clean);
         if (rawFile.isAbsolute()) {
             candidates.add(rawFile);
-        } else {
-            // 命令形如 {配置技能根目录名}/{name}/scripts/x.py，
-            // 需剥掉配置目录名前缀再定位到技能目录；无此前缀则原样保留。
-            String stripped = clean;
-            String prefix = skillDirName();
-            if (!prefix.isEmpty() && stripped.startsWith(prefix + "/")) {
-                stripped = stripped.substring(prefix.length() + 1);
-            }
-            candidates.add(new java.io.File(skillBaseFile, stripped));
-            candidates.add(new java.io.File(skillBaseFile, clean));
-            if (wd != null) {
-                candidates.add(new java.io.File(wd, clean));
-            }
+            return candidates;
         }
+        // 命令形如 {配置技能根目录名}/{name}/scripts/x.py，
+        // 需剥掉配置目录名前缀再定位到技能目录；无此前缀则原样保留。
+        java.io.File skillBaseFile = new java.io.File(skillBaseDir());
+        String stripped = clean;
+        String prefix = skillDirName();
+        if (!prefix.isEmpty() && stripped.startsWith(prefix + "/")) {
+            stripped = stripped.substring(prefix.length() + 1);
+        }
+        candidates.add(new java.io.File(skillBaseFile, stripped));
+        candidates.add(new java.io.File(skillBaseFile, clean));
+        java.io.File wd = resolveWorkingDirectory(clean);
+        if (wd != null) {
+            candidates.add(new java.io.File(wd, clean));
+        }
+        return candidates;
+    }
 
+    /**
+     * 返回第一个「真实存在且 canonical 后落在信任锚内」的候选，未命中返回 null。
+     */
+    private Path firstTrustedCandidate(List<java.io.File> candidates, List<Path> allowedScriptRoots) {
         for (java.io.File candidate : candidates) {
             if (!candidate.exists()) {
                 continue;
@@ -424,30 +445,31 @@ public class ExecuteTool implements AgentTool {
                 return real;
             }
         }
-        // 技能目录相对写法（如 scripts/x.py）：cwd 之外的兜底，按「技能目录名 + 相对路径」在
-        // 所有技能目录内查找，唯一命中才放行。多技能同名脚本视为歧义，fail-closed 拒绝。
-        // 信任锚不变：命中项仍必须 canonical 后落在某技能 scripts 目录内。
-        if (!rawFile.isAbsolute()) {
-            List<Path> matched = new ArrayList<>();
-            for (Path scriptsRoot : allowedScriptRoots) {
-                Path candidate = scriptsRoot.getParent().resolve(clean).normalize();
-                if (!Files.isRegularFile(candidate)) {
-                    continue;
-                }
-                try {
-                    Path real = candidate.toRealPath();
-                    if (isWithinAny(real, allowedScriptRoots) && !matched.contains(real)) {
-                        matched.add(real);
-                    }
-                } catch (IOException e) {
-                    // 忽略无法解析的候选
-                }
+        return null;
+    }
+
+    /**
+     * 技能目录相对写法（如 scripts/x.py）：cwd 之外的兜底，按「技能目录名 + 相对路径」在
+     * 所有技能目录内查找，唯一命中才放行。多技能同名脚本视为歧义，fail-closed 拒绝。
+     * 信任锚不变：命中项仍必须 canonical 后落在某技能 scripts 目录内。
+     */
+    private Path resolveBySkillDirRelative(String clean, List<Path> allowedScriptRoots) {
+        List<Path> matched = new ArrayList<>();
+        for (Path scriptsRoot : allowedScriptRoots) {
+            Path candidate = scriptsRoot.getParent().resolve(clean).normalize();
+            if (!Files.isRegularFile(candidate)) {
+                continue;
             }
-            if (matched.size() == 1) {
-                return matched.get(0);
+            try {
+                Path real = candidate.toRealPath();
+                if (isWithinAny(real, allowedScriptRoots) && !matched.contains(real)) {
+                    matched.add(real);
+                }
+            } catch (IOException e) {
+                // 忽略无法解析的候选
             }
         }
-        return null;
+        return matched.size() == 1 ? matched.get(0) : null;
     }
 
     /**
