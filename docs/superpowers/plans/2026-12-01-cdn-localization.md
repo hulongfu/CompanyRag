@@ -11,7 +11,8 @@
 ---
 
 Spec: `docs/superpowers/specs/2026-12-01-cdn-localization-design.md`（v3，用户已复核通过，commit `15bcef7`）
-起点：HEAD `15bcef7`，工作区干净。
+Plan: **v2**（按第二轮审核修订：回滚范围/工作目录陷阱/许可生成失败中断/扫描口径；v1 commit `fb0fa56`）
+起点：HEAD `fb0fa56`（计划 v1），工作区干净。
 验证策略：窄范围——只跑本次新增/改动的测试类与 `frontend-tests` 的 `node --test`；不跑全仓套件。
 边界：本计划只新增静态资源与测试、改 8 个模板的属性值、改 2 处后端放行、改 1 条 `.gitattributes`；**不 push**，不动数据库，不改任何页面内联脚本。
 
@@ -55,7 +56,7 @@ Spec: `docs/superpowers/specs/2026-12-01-cdn-localization-design.md`（v3，用�
 6. **login 页版本跨度实测**（2026-12-01，实施前基线）：`https://unpkg.com/vue@3/dist/vue.global.prod.js` → `vue@3.5.46`；`https://unpkg.com/element-plus/dist/index.full.min.js` 与 `index.css` → `element-plus@2.14.9`。本地固定为 3.4.21 / 2.6.1，跨度大于 spec §七.1 预估的"可能 2.8+"。按 spec 判据照常固定，但**手工清单把登录流程与样式列为重点验收项**；若验收发现明显错位，需回到 spec 讨论，不在实施中擅自换版本。
 7. **fat jar 冒烟分两层**：jar 内字节/SHA 校验（Task 7，可自动化，必做）；HTTP `curl 200`（依赖 PG/Redis 等运行环境，本轮若无可用环境则如实记为"未实测"，不假绿）。`VendorAssetsTest` 只覆盖 `target/classes → web jar`，覆盖不到 `app.jar!/BOOT-INF/lib/` 嵌套解析。
 8. **注释文案不改**：`index.html:7` "使用国内 CDN 镜像"、`:11` "Element Plus Icons 使用独立的包" 按 §0 逐字等价判据保留；要改需先改 spec。
-9. **基线环境**：`cd frontend-tests && node --test` 实测 **42/42 全绿**（Node v22.22.2）；`mvn -o -q -pl company-rag-bootstrap -am package -Dmaven.test.skip=true` 实测 **EXIT=0**（56 秒），产出 `company-rag-bootstrap/target/company-rag-bootstrap-1.0.0-SNAPSHOT.jar`；本机 Python 3.14.3、unzip 6.00、`core.autocrlf=true` 均可用。
+9. **基线环境**：`(cd frontend-tests && node --test)` 实测 **42/42 全绿**（Node v22.22.2）；`mvn -o -q -pl company-rag-bootstrap -am package -Dmaven.test.skip=true` 实测 **EXIT=0**（56 秒），产出 `company-rag-bootstrap/target/company-rag-bootstrap-1.0.0-SNAPSHOT.jar`；本机 Python 3.14.3、unzip 6.00、`core.autocrlf=true` 均可用。
 
 ---
 
@@ -165,7 +166,7 @@ for (const [file, [bytes, sha256]] of Object.entries(BASELINE)) {
 
 - [ ] **Step 2: 跑测试确认红**
 
-Run: `cd frontend-tests && node --test`
+Run: `(cd frontend-tests && node --test)`
 Expected: 既有 42 用例全绿；新增 8 个用例中「9 页零 http(s)」「指向 /vendor」「精确同名」与 4 个 SHA256 用例 **FAIL**（模板仍是 CDN URL、`static/vendor/` 不存在）；「覆盖 9 模板 / 29 引用」「正则自测」应为绿——它们专门防"正则零匹配即通过"的假绿。
 
 - [ ] **Step 3: 提交**
@@ -339,6 +340,8 @@ Expected: `144109 / 951787 / 319600 / 217769`，SHA256 与前置决策 2 表格�
 - [ ] **Step 4: 生成 `NOTICE.txt`**（三个 LICENSE URL 均实测 200；Element Plus 的 npm 包内无 LICENSE，取官方仓库 v2.6.1 标签）
 
 ```bash
+set -e
+NOTICE_TMP=$(mktemp)
 {
   printf 'Third-party notices for bundled frontend assets (CompanyRag)\n\n'
   printf '%s\n' '=== Vue 3.4.21 — MIT ==='
@@ -348,10 +351,12 @@ Expected: `144109 / 951787 / 319600 / 217769`，SHA256 与前置决策 2 表格�
   printf '\n%s\n' '=== Element Plus Icons Vue 2.3.1 — MIT ==='
   curl -sS -L --fail https://unpkg.com/@element-plus/icons-vue@2.3.1/LICENSE
   printf '\n%s\n' 'Note: element-plus.full.min.js is distributed byte-for-byte as published. Third-party license notices bundled inside that file (lodash, underscore, openjsf, etc.) are preserved verbatim; no byte of the four vendor assets was modified.'
-} > NOTICE.txt
+} > "$NOTICE_TMP"
+[ "$(grep -c 'MIT License' "$NOTICE_TMP")" -eq 3 ] || { echo 'NOTICE 许可段不足 3 段，停止' >&2; exit 1; }
+mv "$NOTICE_TMP" NOTICE.txt
 ```
 
-Expected: `NOTICE.txt` 非空、含 3 段 MIT 全文；用 `.txt` 是因为 `.dockerignore` 有 `*.md` + `!README.md` 排除规则。**不要把版权头写进 4 个资源文件本体。**
+Expected: `set -e` + `--fail` 保证任一 URL 失败立即中止（不会留下残缺 `NOTICE.txt`）；`grep -c 'MIT License'` 实测为 3（Vue/Icons 为 `The MIT License (MIT)`、Element Plus 为 `MIT License`，三者均含该子串）；用 `.txt` 是因为 `.dockerignore` 有 `*.md` + `!README.md` 排除规则。**不要把版权头写进 4 个资源文件本体。**
 
 - [ ] **Step 5: `git add` 后校验 index 内 blob 哈希**（防 stat 缓存导致 `-text` 未生效）
 
@@ -375,7 +380,7 @@ git add company-rag-web/src/main/resources/static/vendor
 
 - [ ] **Step 6: 确认 SHA256 相关用例转绿**
 
-Run: `cd frontend-tests && node --test`
+Run: `(cd frontend-tests && node --test)`
 Expected: Task 1 里 4 个 SHA256 用例转绿；「零 http(s)」「指向 /vendor」「精确同名」仍红（由 Task 5 负责）。
 Run: `mvn -o -q -pl company-rag-web -am test -Dtest=VendorAssetsTest -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: `VendorAssetsTest` 转绿（4 组字节/SHA 断言全过）。
@@ -442,7 +447,7 @@ Expected: 打印 8 个文件名（admin / approval-center / audit-log / document
 - [ ] **Step 3: 三条静态校验**
 
 ```bash
-grep -rn -E '(src|href)="https?://' company-rag-web/src/main/resources/templates/ || echo "零外链 OK"
+grep -rn -E "(src|href)=['\"]https?://" company-rag-web/src/main/resources/templates/ || echo "零外链 OK"
 grep -rho -E '(src|href)="/vendor/[^"]*"' company-rag-web/src/main/resources/templates/ | wc -l
 git diff --stat -- company-rag-web/src/main/resources/templates/
 ```
@@ -451,7 +456,7 @@ Expected: 第一条只输出「零外链 OK」；第二条输出 `29`；第三�
 
 - [ ] **Step 4: 前端测试转绿 + 模板同步**
 
-Run: `cd frontend-tests && node --test`
+Run: `(cd frontend-tests && node --test)`
 Expected: **50/50 全绿**（42 既有 + 8 新增）。
 Run: `mvn -o -q -pl company-rag-web resources:resources`
 Expected: EXIT=0，`target/classes/templates/` 与源模板一致。
@@ -502,7 +507,7 @@ git commit -m "feat(security): 放行 /vendor/** 静态资源并排除租户拦�
 - [ ] **Step 1: 三层自动化守卫全绿**
 
 ```bash
-cd frontend-tests && node --test
+(cd frontend-tests && node --test)
 mvn -o -q -pl company-rag-bootstrap test -Dtest=SecurityConfigPageWhitelistTest
 mvn -o -q -pl company-rag-web -am test -Dtest=VendorAssetsTest -Dsurefire.failIfNoSpecifiedTests=false
 ```
@@ -592,7 +597,7 @@ Expected: 工作区干净（无未提交改动），8 个左右新 commit，**�
 
 | 层 | 命令 | 绿的标准 |
 |---|---|---|
-| 前端 | `cd frontend-tests && node --test` | 50/50 全绿（42 既有 + 8 新增）；基线实测 42/42 |
+| 前端 | `(cd frontend-tests && node --test)` | 50/50 全绿（42 既有 + 8 新增）；基线实测 42/42 |
 | bootstrap | `mvn -o -q -pl company-rag-bootstrap test -Dtest=SecurityConfigPageWhitelistTest` | 6/6 全绿；本机基线实测 EXIT=0 |
 | web | `mvn -o -q -pl company-rag-web -am test -Dtest=VendorAssetsTest -Dsurefire.failIfNoSpecifiedTests=false` | 4 组字节/SHA 断言全绿；**`-am` 必带**，不带实测 EXIT=1 |
 | 模板同步 | `mvn -o -q -pl company-rag-web resources:resources` | EXIT=0 |
@@ -623,11 +628,16 @@ Expected: 工作区干净（无未提交改动），8 个左右新 commit，**�
 ## 回滚方案
 
 ```bash
-# 回滚全部实施提交（保留 spec v3 与之前的文档管道提交）
-git revert --no-commit 15bcef7..HEAD && git commit -m "revert: 回滚 CDN 本地化实施"
+# 回滚全部实施提交（保留 spec v3、计划 v1/v2 与更早的文档管道提交）
+# 起点必须取「计划 v2 提交」，不能取 spec v3 的 15bcef7 —— 否则会把计划文档本身一起 revert
+PLAN_V2=$(git log --format='%H' --fixed-strings --grep='docs(plans): CDN 本地化实施计划 v2' -1)
+[ -n "$PLAN_V2" ] || { echo '未找到计划 v2 提交，请手工确认回滚起点' >&2; exit 1; }
+git revert --no-commit "${PLAN_V2}..HEAD" && git commit -m "revert: 回滚 CDN 本地化实施"
 ```
 
-`git revert` 会自动删除本次新增的 4 个 vendor 文件与 `NOTICE.txt`，无需手工删目录。回滚后模板恢复 CDN 引用、两处放行撤销，离线环境回到"整站白屏"的现状；无数据库变更、无数据丢失。`.gitattributes` 的 `-text` 规则一并 revert（若保留，对未来再引入 vendor 目录无害）。若只想回退单个环节，用 `git checkout 15bcef7 -- <具体文件路径>`。
+`git revert` 会自动删除本次新增的 4 个 vendor 文件、`NOTICE.txt` 与 2 个新增测试类，无需手工删目录。回滚后模板恢复 CDN 引用、两处放行撤销，离线环境回到"整站白屏"的现状；无数据库变更、无数据丢失。`.gitattributes` 的 `-text` 规则一并 revert（若保留，对未来再引入 vendor 目录无害）。
+
+若只想回退单个环节，按文件类型区分：**修改类**文件（8 个模板、`SecurityConfig.java`、`WebMvcConfig.java`、`.gitattributes`、`SecurityConfigPageWhitelistTest.java`）用 `git checkout "$PLAN_V2" -- <文件路径>` 还原；**新增类**文件（4 个 vendor 资源、`NOTICE.txt`、`VendorAssetsTest.java`、`vendor-localization.test.js`）在该基准点不存在，`git checkout` 会报 `pathspec did not match`，须用 `git rm <文件路径>` 删除。
 
 ## 自审记录
 
