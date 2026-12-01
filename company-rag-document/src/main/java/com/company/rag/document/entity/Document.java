@@ -15,7 +15,7 @@ public class Document {
     private Long id;
     private Long tenantId;
     private String fileName;
-    private String fileType;       // pdf / docx / txt / md / html
+    private String fileType;       // pdf / docx / doc / txt / md / html（解析走 Tika 自动识别）
     private Long fileSize;
     private String filePath;       // 存储路径
     private String title;

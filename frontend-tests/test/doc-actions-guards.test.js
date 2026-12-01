@@ -133,6 +133,40 @@ for (const [name, html] of [['index.html', indexHtml], ['documents.html', docume
     });
 }
 
+// ---------- 2.1 重跑闭环：触顶放弃后重跑必须能重新跟踪 ----------
+
+const RETRY_ENTRIES = [
+    ['index.html', indexHtml, 'async function retryTask', 'function onVisibilityChange'],
+    ['documents.html', documentsHtml, 'async function retryTask', 'function onVisibilityChange'],
+];
+
+for (const [name, html, signature, next] of RETRY_ENTRIES) {
+    test(`${name}: 重跑成功后必须清除「状态未知」标记`, () => {
+        const body = bodyAfter(html, signature, next);
+        // 触顶会 markStale；重跑若不清，loadDocuments 里 isStale 会跳过该任务，
+        // 既不重新入轮询、行内也永远显示「状态未知」——补跑闭环断裂
+        assert.match(body, /clearStale\(doc\.taskId\)/,
+            '重跑成功未清 stale：任务不会重新进入轮询，状态永久停在「状态未知」');
+    });
+}
+
+// ---------- 2.2 终态优先于「状态未知」 ----------
+
+const LIST_ENTRIES = [
+    ['index.html', indexHtml, 'async function loadDocuments', 'function refreshDocuments'],
+    ['documents.html', documentsHtml, 'async function loadDocs', 'function refreshDocs'],
+];
+
+for (const [name, html, signature, next] of LIST_ENTRIES) {
+    test(`${name}: 已终态文档必须清除「状态未知」，不得掩盖真实结果`, () => {
+        const body = bodyAfter(html, signature, next);
+        // 触顶后任务若已 FAILED/SUCCESS，isStale 分支会优先渲染「状态未知」，
+        // 把成功结果与失败原因一起藏起来。拉列表时对非轮询态文档必须清 stale。
+        assert.match(body, /!combineStatus\(doc\)\.poll[\s\S]{0,160}clearStale\(/,
+            '终态文档未清 stale：「状态未知」会覆盖真实的成功/失败结果');
+    });
+}
+
 test('documents.html 必须有手动刷新入口（放弃轮询后用户才有自救手段）', () => {
     assert.match(documentsHtml, /@click="refreshDocs"/, '页面缺少刷新按钮');
     // 主动刷新必须清掉 stale 标记，否则用户点了刷新也回不到自动跟踪
@@ -175,6 +209,13 @@ test('index.html 不得残留未接后端的切分策略控件', () => {
 test('admin.html 不得残留空壳配置（保存按钮不发请求却提示成功）', () => {
     assert.doesNotMatch(adminHtml, /splitStrategy/, '默认切分策略未接后端，不得作为可配置项展示');
     assert.doesNotMatch(adminHtml, /配置已保存/, '不得保留「假成功」提示');
+});
+
+test('admin.html 统计必须来自真实接口，不得写死演示数字', () => {
+    // 与假配置同类：写死的 12/256/1080/3 会让管理员把演示数据当成线上实况。
+    assert.doesNotMatch(adminHtml, /documents:\s*12\b/, '文档总数仍是写死的演示值');
+    assert.doesNotMatch(adminHtml, /queries:\s*1080\b/, '查询次数仍是写死的演示值');
+    assert.match(adminHtml, /\/api\/document\/list/, '统计未接真实接口');
 });
 
 // ---------- 5. 语法守卫 ----------

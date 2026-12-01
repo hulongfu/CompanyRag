@@ -26,10 +26,10 @@ cd frontend-tests && node --test          # 或 npm test
 | --- | --- |
 | `test/approval-frontend.test.js` | 审批轮询纯判定：`isStreamTerminatedNormally`（DONE/SUSPENDED 后断连不得报「网络错误」）、`resolveMaxResumeAttempts`（续跑上限以服务端下发值为准，非法值回落 3）、`decidePollTimeout`、`decidePollStep`、`decideResumeFollowUp`、锚点缺失必须抛错、内联脚本语法守卫 |
 | `test/document-status-frontend.test.js` | 文档管道状态（index.html / documents.html 双页同跑）：审批拒绝/过期优先、历史文档不轮询、八态文案与终态判定、viewer 不可重跑、轮询上限 600、`/status` 必须经 `adaptStatus` 适配、`taskId` 键统一防重复轮询、双页加载器参数生效守卫 |
-| `test/doc-actions-guards.test.js` | 页面动作守卫（源码级断言）：删除入口对 viewer 隐藏、删除二次确认且确认早于请求、轮询触顶必须提示并拉一次真实状态、两页上限与文案一致、「已停止跟踪」与「解析中」可区分、手动刷新入口存在、上传格式文案与白名单一致、无空壳配置 |
+| `test/doc-actions-guards.test.js` | 页面动作守卫（源码级断言）：删除入口对 viewer 隐藏、删除二次确认且确认早于请求、轮询触顶必须提示并拉一次真实状态、两页上限与文案一致、「已停止跟踪」与「解析中」可区分、手动刷新入口存在、重跑后清 stale、终态不被「状态未知」掩盖、上传格式文案与白名单一致、admin 无空壳配置且统计有真实数据源 |
 | `test/vendor-localization.test.js` | 第三方资源本地化：9 个模板零 `http(s)://` 外链、全部指向 `/vendor/` 且文件同名存在、4 个 vendor 文件字节数与 SHA256 等于 spec §3.1 基线 |
 
-当前共 **69 个用例**（`node --test` 实测全绿）。
+当前共 **74 个用例**（`node --test` 实测全绿）。
 
 ## 不覆盖（必须靠真机走查）
 

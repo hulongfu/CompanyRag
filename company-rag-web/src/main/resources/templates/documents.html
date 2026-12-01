@@ -265,7 +265,11 @@ createApp({
                 const next = new Map(activeTasks.value);
                 for (const doc of documents.value) {
                     // 已触顶放弃的任务不再自动拉回轮询，否则「放弃」会被下一次刷新立刻撤销
-                    if (isStale(doc.taskId, staleTaskIds.value)) continue;
+                    if (isStale(doc.taskId, staleTaskIds.value)) {
+                        // 已到终态：清掉标记让真实成败露出来，否则「状态未知」会盖住结果
+                        if (!combineStatus(doc).poll) clearStale(doc.taskId);
+                        continue;
+                    }
                     if (combineStatus(doc).poll && !next.has(String(doc.taskId))) {
                         next.set(String(doc.taskId), { taskId: doc.taskId, fileName: doc.fileName, status: null });
                         attemptCounts.value = new Map(attemptCounts.value).set(doc.taskId, 0);

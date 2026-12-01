@@ -11,7 +11,7 @@
         .hdr-btn{display:inline-flex;align-items:center;justify-content:center;padding:5px 15px;height:32px;border-radius:16px;border:1px solid rgba(255,255,255,.5);background:rgba(255,255,255,.15);color:#fff !important;font-size:13px;cursor:pointer;transition:all .2s;white-space:nowrap;line-height:1;margin-left:8px}
         .hdr-btn:hover{background:rgba(255,255,255,.3);border-color:rgba(255,255,255,.8);color:#fff !important}
         .container { max-width: 1200px; margin: 24px auto; padding: 0 16px; }
-        .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 24px; }
+        .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 24px; }
         .stat-item { background: white; border-radius: 12px; padding: 20px; text-align: center; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
         .stat-item .num { font-size: 28px; font-weight: 700; color: #1a73e8; }
         .stat-item .label { font-size: 13px; color: #909399; margin-top: 4px; }
@@ -31,7 +31,6 @@
         <div class="stats-grid">
             <div class="stat-item"><div class="num">{{ stats.documents }}</div><div class="label">文档总数</div></div>
             <div class="stat-item"><div class="num">{{ stats.chunks }}</div><div class="label">切分块数</div></div>
-            <div class="stat-item"><div class="num">{{ stats.queries }}</div><div class="label">查询次数</div></div>
             <div class="stat-item"><div class="num">{{ stats.tenants }}</div><div class="label">租户数</div></div>
         </div>
     </div>
@@ -40,10 +39,44 @@
 <script src="/vendor/element-plus.full.min.js"></script>
 <script src="/vendor/element-plus-icons.global.min.js"></script>
 <script>
-const { createApp, ref } = Vue;
+const { createApp, ref, onMounted } = Vue;
 createApp({
     setup() {
-        const stats = ref({ documents: 12, chunks: 256, queries: 1080, tenants: 3 });
+        // 全部来自真实接口，加载中显示「—」而不是演示数字：写死的统计会被当成线上实况。
+        // 「查询次数」当前没有对应接口（/api/eval/stats 是评估统计，口径不同），故不展示。
+        const stats = ref({ documents: '—', chunks: '—', tenants: '—' });
+        function authHeaders(extra) {
+            const h = { 'X-Tenant-Id': localStorage.getItem('currentTenantId') || '1', ...(extra || {}) };
+            const token = localStorage.getItem('token');
+            if (token) h['Authorization'] = 'Bearer ' + token;
+            return h;
+        }
+        async function loadStats() {
+            try {
+                const tenantId = localStorage.getItem('currentTenantId') || '1';
+                const [docRes, tenantRes] = await Promise.all([
+                    fetch('/api/document/list?tenantId=' + encodeURIComponent(tenantId), { headers: authHeaders() }),
+                    fetch('/api/tenant/list', { headers: authHeaders() })
+                ]);
+                const docJson = await docRes.json();
+                if (docJson && docJson.code === 200) {
+                    const docs = docJson.data || [];
+                    stats.value = {
+                        ...stats.value,
+                        documents: docs.length,
+                        chunks: docs.reduce((sum, d) => sum + (Number(d.chunkCount) || 0), 0)
+                    };
+                }
+                const tenantJson = await tenantRes.json();
+                if (tenantJson && tenantJson.code === 200) {
+                    // 普通用户拿到的是「自己关联的租户」，标签仍叫「租户数」在该口径下成立
+                    stats.value = { ...stats.value, tenants: (tenantJson.data || []).length };
+                }
+            } catch (e) {
+                ElementPlus.ElMessage.error('统计加载失败：' + ((e && e.message) || '网络异常'));
+            }
+        }
+        onMounted(loadStats);
         function goHome() { window.location.href = '/'; }
         function goEval() { window.location.href = '/eval'; }
         function goWorkflow() { window.location.href = '/workflow-definitions'; }
