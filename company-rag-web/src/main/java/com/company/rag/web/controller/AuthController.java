@@ -9,6 +9,7 @@ import com.company.rag.common.service.AuditLogService;
 import com.company.rag.tenant.service.TenantService;
 import com.company.rag.web.model.AuthRequest;
 import com.company.rag.web.model.AuthResponse;
+import com.company.rag.web.security.RefreshTokenStore;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -43,6 +44,7 @@ public class AuthController {
     private final JwtProperties jwtProperties;
     private final TenantService tenantService;
     private final AuditLogService auditLogService;
+    private final RefreshTokenStore refreshTokenStore;
     private final SecurityContextRepository securityContextRepository = new HttpSessionSecurityContextRepository();
 
     /**
@@ -71,9 +73,13 @@ public class AuthController {
             Long currentTenantId = tenantIds != null && !tenantIds.isEmpty() ? tenantIds.get(0) : null;
             String role = securityUser.getRole();
 
-            // 3. 生成 Access Token 和 Refresh Token
-            String accessToken = jwtTokenProvider.generateAccessToken(userId, securityUser.getUsername(), tenantIds, role);
-            String refreshToken = jwtTokenProvider.generateRefreshToken(userId);
+            // 3. 生成 Access Token 和 Refresh Token（同一会话共用一个 jti）
+            // jti 进 Redis 白名单：刷新时原子删旧写新，旧 token 再用直接 401。
+            String sessionJti = java.util.UUID.randomUUID().toString();
+            String accessToken = jwtTokenProvider.generateAccessToken(
+                    userId, securityUser.getUsername(), tenantIds, role, sessionJti);
+            String refreshToken = jwtTokenProvider.generateRefreshToken(userId, sessionJti);
+            refreshTokenStore.register(sessionJti, userId, jwtProperties.getRefreshTokenExpiration());
 
             // 4. 记录审计日志（同步，登录成功即留痕；归属从 SecurityUser 取，不依赖切面）
             auditLogService.record(AuditLogContext.builder()
@@ -131,35 +137,49 @@ public class AuthController {
                 return R.fail(401, "Refresh Token 无效或已过期");
             }
 
-            // 2. 从 Refresh Token 中获取用户 ID
+            // 2. 取 jti 与 userId。无 jti 的旧 token（修复前签发）一律 fail-closed。
+            String oldJti = jwtTokenProvider.getJtiFromToken(refreshToken);
+            if (oldJti == null) {
+                log.warn("Refresh Token 缺 jti，拒绝换取新凭证");
+                return R.fail(401, "Refresh Token 无效或已过期");
+            }
             Long userId = jwtTokenProvider.getUserIdFromToken(refreshToken);
 
-            // 3. 加载用户信息
+            // 3. 原子轮换：校验旧 jti 归属 → 删旧 → 写新。旧 token 再用（重放）返回 false。
+            //    只作用于当前会话，不吊销该用户其它会话，避免多 tab 误杀。
+            String newJti = java.util.UUID.randomUUID().toString();
+            if (!refreshTokenStore.rotate(oldJti, newJti, userId, jwtProperties.getRefreshTokenExpiration())) {
+                log.warn("Refresh Token 已被使用或已失效：userId={}", userId);
+                return R.fail(401, "Refresh Token 已被使用或已失效，请重新登录");
+            }
+
+            // 4. 加载用户信息
             SecurityUser securityUser = tenantService.loadSecurityUserById(userId);
             if (securityUser == null) {
                 log.warn("用户不存在：{}", userId);
                 return R.fail(404, "用户不存在");
             }
 
-            // 4. 获取租户列表和当前租户
+            // 5. 获取租户列表和当前租户
             List<Long> tenantIds = securityUser.getTenantIds();
             Long currentTenantId = tenantIds != null && !tenantIds.isEmpty() ? tenantIds.get(0) : null;
 
-            // 5. 生成新的 Access Token
+            // 6. 新 Access Token 与新 Refresh Token 共用 newJti，与刚写入的白名单一致
             String newAccessToken = jwtTokenProvider.generateAccessToken(
                     securityUser.getUserId(),
                     securityUser.getUsername(),
                     tenantIds,
-                    securityUser.getRole()
+                    securityUser.getRole(),
+                    newJti
             );
 
             log.info("刷新令牌成功：userId={}", userId);
 
-            // 6. 返回新的认证响应
+            // 7. 返回新的认证响应
             AuthResponse response = AuthResponse.builder()
                     .token(newAccessToken)
-                    // 轮换：每次刷新签发新的 Refresh Token，旧 token 随自然过期失效，降低长期泄露风险
-                    .refreshToken(jwtTokenProvider.generateRefreshToken(securityUser.getUserId()))
+                    // 真轮换：旧 jti 已删，旧 token 再用返回 401；新 token 的 jti 已写白名单
+                    .refreshToken(jwtTokenProvider.generateRefreshToken(securityUser.getUserId(), newJti))
                     .expireIn(jwtProperties.getAccessTokenExpiration())
                     .userId(securityUser.getUserId())
                     .tenantIds(tenantIds)
@@ -191,6 +211,17 @@ public class AuthController {
             if (authentication != null && authentication.getPrincipal() instanceof SecurityUser) {
                 SecurityUser securityUser = (SecurityUser) authentication.getPrincipal();
                 Long userId = securityUser.getUserId();
+
+                // 1a. 吊销当前会话的 refresh 白名单。从 Authorization 头的 access token 取 jti
+                //     （与 refresh token 共用同一 jti），无需前端改请求体；缺 jti 则跳过，不影响登出。
+                String bearer = request != null ? request.getHeader("Authorization") : null;
+                if (bearer != null && bearer.startsWith("Bearer ")) {
+                    String accessToken = bearer.substring(7);
+                    String jti = jwtTokenProvider.getJtiFromToken(accessToken);
+                    if (refreshTokenStore.revoke(jti, userId)) {
+                        log.info("登出已吊销 refresh 白名单：userId={}", userId);
+                    }
+                }
 
                 // 2. 记录审计日志（同步；归属从当前认证主体取）
                 auditLogService.record(AuditLogContext.builder()

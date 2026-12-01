@@ -74,4 +74,52 @@ class JwtTokenProviderTest {
         assertFalse(tokenProvider.validateRefreshToken(""));
         assertNull(tokenProvider.getTokenType("garbage"));
     }
+
+    // ---- refreshToken 状态化：jti 唯一性与提取 ----
+
+    @Test
+    void generateRefreshToken_shouldCarryUniqueJti() {
+        // 同用户同一秒连续签发必须不同（原实现只有 sub/type/iat/exp，同秒字节相同）
+        String a = tokenProvider.generateRefreshToken(1L, "jti-a");
+        String b = tokenProvider.generateRefreshToken(1L, "jti-b");
+        assertNotEquals(a, b, "jti 不同则整个 token 必须不同");
+        assertEquals("jti-a", tokenProvider.getJtiFromToken(a));
+        assertEquals("jti-b", tokenProvider.getJtiFromToken(b));
+        assertTrue(tokenProvider.validateRefreshToken(a));
+    }
+
+    @Test
+    void getJtiFromToken_withoutJti_shouldReturnNull() {
+        // 修复前签发的旧 refresh token（只有 sub/type/iat/exp，无 jti）：
+        // 必须 fail-closed 返回 null，让它走「无白名单键 → 401 重新登录」而不是被当成有效会话
+        io.jsonwebtoken.JwtBuilder legacyBuilder = io.jsonwebtoken.Jwts.builder()
+                .subject("1")
+                .claim("type", "refresh")
+                .issuedAt(new java.util.Date())
+                .expiration(new java.util.Date(System.currentTimeMillis() + 60000));
+        JwtProperties p = new JwtProperties();
+        p.setSecret("dGVzdC1zZWNyZXQta2V5LWZvci1qd3QtdG9rZW4tZ2VuZXJhdGlvbi0xMjM0NTY=");
+        String legacy = legacyBuilder.signWith(io.jsonwebtoken.security.Keys.hmacShaKeyFor(
+                io.jsonwebtoken.io.Decoders.BASE64.decode(p.getSecret()))).compact();
+
+        assertTrue(tokenProvider.validateRefreshToken(legacy));
+        assertNull(tokenProvider.getJtiFromToken(legacy));
+    }
+
+    @Test
+    void generateRefreshToken_withoutExplicitJti_shouldStillGenerateUniqueJti() {
+        // 保留的原方法不能退回「无 jti」；否则登录路径一不小心就会签发不可追踪凭证
+        String a = tokenProvider.generateRefreshToken(1L);
+        String b = tokenProvider.generateRefreshToken(1L);
+        assertNotNull(tokenProvider.getJtiFromToken(a));
+        assertNotNull(tokenProvider.getJtiFromToken(b));
+        assertNotEquals(tokenProvider.getJtiFromToken(a), tokenProvider.getJtiFromToken(b));
+    }
+
+    @Test
+    void generateAccessToken_shouldCarryJtiForLogoutRevocation() {
+        String token = tokenProvider.generateAccessToken(1L, "u", java.util.List.of(1L), "user", "jti-x");
+        assertEquals("jti-x", tokenProvider.getJtiFromToken(token));
+        assertTrue(tokenProvider.validateAccessToken(token));
+    }
 }

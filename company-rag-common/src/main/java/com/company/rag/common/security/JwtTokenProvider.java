@@ -22,7 +22,18 @@ public class JwtTokenProvider {
     /**
      * 生成 Access Token（携带 userId、username、tenantIds、role）
      */
+    /** 生成 Access Token（自动分配 jti）。 */
     public String generateAccessToken(Long userId, String username, List<Long> tenantIds, String role) {
+        return generateAccessToken(userId, username, tenantIds, role, java.util.UUID.randomUUID().toString());
+    }
+
+    /**
+     * 生成带指定 jti 的 Access Token。
+     *
+     * <p>与同一会话的 refresh token 共用 jti：登出时从 access token 解析 jti 即可吊销白名单，
+     * 无需前端额外传 refreshToken。刷新时两个 token 一起换新 jti。</p>
+     */
+    public String generateAccessToken(Long userId, String username, List<Long> tenantIds, String role, String jti) {
         Date now = new Date();
         Date expiryDate = new Date(now.getTime() + jwtProperties.getAccessTokenExpiration());
 
@@ -33,23 +44,50 @@ public class JwtTokenProvider {
                 .claim("username", username)
                 .claim("tenantIds", tenantIds != null ? tenantIds : Collections.emptyList())
                 .claim("role", role)
+                .claim("jti", jti)
                 .issuedAt(now)
                 .expiration(expiryDate)
                 .signWith(getSigningKey())
                 .compact();
     }
 
+    /**
+     * 生成 Refresh Token（自动分配 jti）。
+     *
+     * <p>jti 是服务端白名单的键：每次刷新原子删旧写新，旧 token 再用返回 401。
+     * 没有 jti 就无法区分「本次登录」与「上一次登录」，轮换形同虚设。</p>
+     */
     public String generateRefreshToken(Long userId) {
+        return generateRefreshToken(userId, java.util.UUID.randomUUID().toString());
+    }
+
+    /** 生成带指定 jti 的 Refresh Token（登录签发新会话 / 刷新轮换时传新 jti）。 */
+    public String generateRefreshToken(Long userId, String jti) {
         Date now = new Date();
         Date expiryDate = new Date(now.getTime() + jwtProperties.getRefreshTokenExpiration());
 
         return Jwts.builder()
                 .subject(String.valueOf(userId))
                 .claim("type", "refresh")
+                // jti：服务端白名单键，参与签名不可伪造；缺 jti 的旧 token 一律 fail-closed
+                .claim("jti", jti)
                 .issuedAt(now)
                 .expiration(expiryDate)
                 .signWith(getSigningKey())
                 .compact();
+    }
+
+    /**
+     * 从 Token 取 jti；缺声明/签名无效返回 null（fail-closed）。
+     * Access 与 Refresh 都带 jti，登出时从 access token 取它吊销对应白名单。
+     */
+    public String getJtiFromToken(String token) {
+        try {
+            return parseToken(token).get("jti", String.class);
+        } catch (JwtException | IllegalArgumentException e) {
+            log.warn("JWT jti 解析失败：{}", e.getMessage());
+            return null;
+        }
     }
 
     public Long getUserIdFromToken(String token) {

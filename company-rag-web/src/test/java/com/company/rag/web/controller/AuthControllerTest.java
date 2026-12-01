@@ -8,6 +8,7 @@ import com.company.rag.common.service.AuditLogService;
 import com.company.rag.tenant.service.TenantService;
 import com.company.rag.web.model.AuthRequest;
 import com.company.rag.web.model.AuthResponse;
+import com.company.rag.web.security.RefreshTokenStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -21,6 +22,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -38,6 +40,7 @@ class AuthControllerTest {
     private com.company.rag.common.security.JwtProperties jwtProperties;
     private TenantService tenantService;
     private AuditLogService auditLogService;
+    private RefreshTokenStore refreshTokenStore;
     private AuthController controller;
 
     @BeforeEach
@@ -47,8 +50,9 @@ class AuthControllerTest {
         jwtProperties = mock(com.company.rag.common.security.JwtProperties.class);
         tenantService = mock(TenantService.class);
         auditLogService = mock(AuditLogService.class);
-        // @RequiredArgsConstructor 生成的构造参数顺序：authenticationManager, jwtTokenProvider, jwtProperties, tenantService, auditLogService
-        controller = new AuthController(authenticationManager, jwtTokenProvider, jwtProperties, tenantService, auditLogService);
+        refreshTokenStore = mock(RefreshTokenStore.class);
+        // @RequiredArgsConstructor 生成的构造参数顺序：authenticationManager, jwtTokenProvider, jwtProperties, tenantService, auditLogService, refreshTokenStore
+        controller = new AuthController(authenticationManager, jwtTokenProvider, jwtProperties, tenantService, auditLogService, refreshTokenStore);
         SecurityContextHolder.clearContext();
     }
 
@@ -60,7 +64,7 @@ class AuthControllerTest {
         when(authentication.getPrincipal()).thenReturn(securityUser);
         when(authenticationManager.authenticate(any(UsernamePasswordAuthenticationToken.class))).thenReturn(authentication);
         when(jwtTokenProvider.generateAccessToken(any(), any(), any(), any())).thenReturn("access-token");
-        when(jwtTokenProvider.generateRefreshToken(any())).thenReturn("refresh-token");
+        when(jwtTokenProvider.generateRefreshToken(any(), anyString())).thenReturn("refresh-token");
         when(jwtProperties.getAccessTokenExpiration()).thenReturn(7200000L);
 
         AuthRequest request = new AuthRequest();

@@ -1414,6 +1414,10 @@ Authorization: Bearer <your-token>
 
 Token 通过登录接口 `/api/auth/login` 获取，有效期 2 小时。过期后使用刷新令牌 `/api/auth/refresh` 刷新。
 
+> **Refresh Token 为真轮换（一次性）**：登录时签发 `jti`，并写 Redis 白名单 `auth:refresh:jti:<jti> → userId`（TTL 与 refresh 有效期一致，7 天）。刷新时原子执行「校验旧 jti 归属 → 删旧 → 写新」，旧 token 再用返回 401——因此泄露的 refreshToken 无法在 7 天内无限续期。登出会吊销当前 `jti`（从 access token 取，与 refresh 共用）。
+> 前端 `static/auth-client.js` 统一处理 401：静默刷新 → 用新 token 重试一次；并发 401 单飞；多 tab 同时过期时，若另一 tab 已抢先轮换，失败方重读 `localStorage` 视为成功，不踢用户下线。
+> 修复前签发的**无 jti 旧 refreshToken 一律失效**，需重新登录一次。
+
   [POST] [/api/document/upload] -> DocumentController.upload()
   [POST] [/api/rag/search] -> ChatController.ragSearch()
   [POST] [/api/chat] -> ChatController.chat()

@@ -166,6 +166,55 @@ test('没有 refreshToken 时直接跳登录，不打 refresh 接口', async () 
     assert.equal(navigated(), '/login');
 });
 
+// ---------- 服务端真轮换后的多 tab 竞态 ----------
+
+test('刷新失败但 localStorage 已被其它 tab 轮换：视为成功，不踢登录', async () => {
+    // 场景：tab A 与 tab B 同时发 401。A 先刷新成功写回新 token，B 的 refresh 请求
+    // 因旧 jti 已被服务端删掉而返回 401。此时 B 重读 localStorage 应发现新凭证，
+    // 用新 token 重试即可；直接 forceLogout 会把无辜用户踢下线。
+    const OLD = { token: 'old-access', refreshToken: 'old-refresh' };
+    const NEW = { token: 'new-access', refreshToken: 'new-refresh' };
+    let refreshCalls = 0;
+    const env2 = createEnv(async (url, opts) => {
+        if (url === '/api/auth/refresh') {
+            refreshCalls++;
+            // tab A 已写回：此时 localStorage 里的 refreshToken 已不是本次发出去的那个
+            env2.store.token = NEW.token;
+            env2.store.refreshToken = NEW.refreshToken;
+            return { ok: false, status: 401, json: async () => ({ code: 401, msg: '已被使用' }) };
+        }
+        if (url === '/api/test') {
+            if ((opts.headers || {})['Authorization'] === 'Bearer new-access') {
+                return { ok: true, status: 200, json: async () => ({ code: 200 }) };
+            }
+            return { ok: false, status: 401, json: async () => ({ code: 401 }) };
+        }
+        throw new Error('unexpected url ' + url);
+    });
+    env2.store.token = OLD.token;
+    env2.store.refreshToken = OLD.refreshToken;
+
+    const res = await env2.client.apiFetch('/api/test', { method: 'POST', body: '{}' });
+    assert.equal(res.status, 200, '应用新凭证重试成功');
+    assert.equal(env2.navigated(), null, '不得跳登录');
+    assert.equal(refreshCalls, 1, '只发一次刷新请求');
+    assert.equal(env2.store.refreshToken, NEW.refreshToken, '保留 tab A 写回的新凭证');
+});
+
+test('刷新失败且 localStorage 仍是旧凭证：才清凭证跳登录', async () => {
+    const { client, store, navigated } = createEnv(async (url) => {
+        if (url === '/api/auth/refresh') {
+            return { ok: false, status: 401, json: async () => ({ code: 401 }) };
+        }
+        return unauthResponse();
+    });
+    store.token = 'old-access';
+    store.refreshToken = 'old-refresh';
+    await client.apiFetch('/api/test');
+    assert.equal(navigated(), '/login', '真失败必须跳登录');
+    assert.equal(store.refreshToken, undefined, '真失败必须清凭证');
+});
+
 // ---------- 接线守卫 ----------
 
 test('所有受保护页面必须引入共享续期脚本', () => {

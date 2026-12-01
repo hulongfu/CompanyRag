@@ -73,6 +73,13 @@
             });
             var json = await res.json();
             if (!res.ok || !json || json.code !== 200 || !json.data || !json.data.token) {
+                // 服务端真轮换后旧 jti 会被删：多 tab 同时 401 时，另一个 tab 可能已抢先
+                // 刷新成功并写回同源 localStorage。本 tab 的刷新必然失败，但凭证已经是新的。
+                // 重读一次：若 refreshToken 已变且 token 非空，视为刷新成功，绝不踢用户下线。
+                var latest = localStorage.getItem('refreshToken');
+                if (latest && latest !== refreshToken && localStorage.getItem('token')) {
+                    return true;
+                }
                 return false;
             }
             applyAuthResponse(json.data);
