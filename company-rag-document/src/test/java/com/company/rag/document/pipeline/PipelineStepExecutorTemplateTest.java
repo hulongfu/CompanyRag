@@ -344,4 +344,40 @@ class PipelineStepExecutorTemplateTest {
         assertThat(taskCount("success")).isZero();
         assertThat(taskCount("failed")).isEqualTo(1.0);
     }
+
+    /**
+     * 补跑成功后必须清空 error_step/error_msg：updateById 跳过 null 字段，
+     * 只清实体会让 /api/document/status 继续返回上一轮熔断错误（前端显示「已完成但报错」）。
+     */
+    @Test
+    void successMustClearResidualErrorColumns() {
+        template.processPostFlow(task());
+
+        // 断言清空语句被下发且带 error_step / error_msg 两列
+        ArgumentCaptor<com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper> captor =
+                ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper.class);
+        verify(stateMapper, org.mockito.Mockito.atLeastOnce()).update(any(), captor.capture());
+        String sqlSet = captor.getAllValues().stream()
+                .map(w -> w.getSqlSet())
+                .filter(java.util.Objects::nonNull)
+                .reduce("", String::concat);
+        assertThat(sqlSet).contains("error_step").contains("error_msg");
+    }
+
+    /** 失败路径不得清空错误列：否则失败原因会被随后的状态推进抹掉。 */
+    @Test
+    void failureMustNotClearErrorColumns() {
+        doThrow(new IllegalStateException("向量化失败")).when(vectorizeStep).execute(any());
+
+        assertThatThrownBy(() -> template.processPostFlow(task()))
+                .isInstanceOf(IllegalStateException.class);
+
+        ArgumentCaptor<DocumentPipelineState> captor = ArgumentCaptor.forClass(DocumentPipelineState.class);
+        verify(stateMapper, org.mockito.Mockito.atLeastOnce()).updateById(captor.capture());
+        DocumentPipelineState failed = captor.getAllValues().stream()
+                .filter(s -> PipelineStatus.FAILED.name().equals(s.getStatus()))
+                .findFirst().orElseThrow();
+        assertThat(failed.getErrorStep()).isEqualTo("VECTORIZE");
+        assertThat(failed.getErrorMsg()).isEqualTo("向量化失败");
+    }
 }

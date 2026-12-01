@@ -1,6 +1,8 @@
 package com.company.rag.agent.executor;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -134,6 +136,35 @@ class StreamingAgentExecutorTest {
             assertTrue(snapshot instanceof TenantContextSnapshot);
             assertEquals(7L, ((TenantContextSnapshot) snapshot).getTenantId());
             assertEquals("tenant_x", ((TenantContextSnapshot) snapshot).getSchema());
+        } finally {
+            TenantContext.clear();
+        }
+    }
+
+    @Test
+    void execute_usesUniqueThreadIdPerCall() throws Exception {
+        // 回归点：阻塞链路曾不设 threadId，框架落到固定 $default 线程，
+        // 第二次调用从上一轮 checkpoint 恢复 state，messages 反序列化成 LinkedHashMap
+        // 后在 AgentLlmNode#renderTemplatedUserMessage 处 ClassCastException。
+        // 每轮必须新建 ag:{tenantId}:{UUID}，且格式可被孤儿 checkpoint 回收任务识别。
+        TenantContext.setTenantId(7L);
+        try {
+            when(reactAgent.call(eq(List.of(new UserMessage("hi"))), any(RunnableConfig.class)))
+                    .thenReturn(new AssistantMessage("hello"));
+
+            executor.execute(List.of(new UserMessage("hi")));
+            executor.execute(List.of(new UserMessage("hi")));
+
+            ArgumentCaptor<RunnableConfig> config = ArgumentCaptor.forClass(RunnableConfig.class);
+            org.mockito.Mockito.verify(reactAgent, org.mockito.Mockito.times(2))
+                    .call(eq(List.of(new UserMessage("hi"))), config.capture());
+            String first = config.getAllValues().get(0).threadId().orElse(null);
+            String second = config.getAllValues().get(1).threadId().orElse(null);
+
+            assertNotNull(first);
+            assertNotNull(second);
+            assertNotEquals(first, second);
+            assertTrue(first.matches("^ag:7:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"));
         } finally {
             TenantContext.clear();
         }

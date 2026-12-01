@@ -89,8 +89,9 @@ mcp:
     # 本地测试 MCP Server（端口 9001）
     - id: custom
       name: 本地测试 MCP Server
-      url: http://localhost:9001/mcp
-      enabled: true
+      # 地址可注入：容器内 localhost 指向容器自己，Docker 部署需覆盖为 host.docker.internal
+      url: ${MCP_CUSTOM_URL:http://localhost:9001/mcp}
+      enabled: ${MCP_CUSTOM_ENABLED:true}
       timeout: 30000
 #
 #    # 文件系统 MCP Server（可选）

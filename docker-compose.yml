@@ -1,4 +1,4 @@
-version: '3.8'
+# Compose v2 已废弃 version 属性（写了会被忽略并告警），此处不再声明。
 
 services:
   # 默认不启动：本机已有 dify 的 pgvector / redis 在跑并占用 5432 / 6379，
@@ -55,29 +55,22 @@ services:
     image: company-rag:latest
     container_name: company-rag-app
     # 凭据/开关类：唯一契约源（设计 §1.2）
-    env_file: .env
-    # 拓扑类：容器内网固定值，服务级 environment 优先级高于 env_file，写死覆盖（设计 §4.4）
+    # .env 面向 IDE 本地直跑（含 Windows 宿主路径），.env.docker 只放容器内差异项（拓扑/路径/时区），
+    # 后者后加载、同 key 优先。required: false 让缺少该文件的机器仍能 up（回退到 .env 原值）。
+    env_file:
+      - .env
+      - path: .env.docker
+        required: false
+    # 服务级 environment 优先级最高，仅保留「必须与 compose 内端口映射/网络拓扑强绑定」的值：
+    # 这类值一旦允许在 env 文件里改，就会与 ports 映射、dify_default 网络别名脱钩。
     environment:
       # 复用 dify 已有的 pgvector / redis：走 docker_default 网络内的服务别名与容器内端口。
       # 宿主机看到的 5433 是 dify 的端口映射，容器间互访必须用容器内端口 5432。
-      SPRING_PROFILES_ACTIVE: dev
+      # 与 .env.docker 重复声明属有意为之：这是网络拓扑契约，不允许被 env 文件覆盖。
       POSTGRES_HOST: pgvector
       POSTGRES_PORT: "5432"
       REDIS_HOST: redis
       REDIS_PORT: "6379"
-      # 文件系统路径类：.env 里存的是宿主（Windows）开发路径，供 IDE 内 dotenv 直接运行使用。
-      # 这些值若原样注入 Linux 容器，会被当作「相对路径」在 /app 下建出字面量目录（实测 /app/D:），
-      # 且 PYTHON_EXEC_PATH 指向不存在的 .exe 导致技能脚本必然执行失败。
-      # 故此处按镜像内实际布局覆盖（服务级 environment 优先级高于 env_file）。
-      PYTHON_EXEC_PATH: /usr/bin/python
-      SKILLS_PATH: /app/agent_skills
-      AGENT_SKILL_BASE: /app/agent_skills
-      AGENT_WORK_DIR: /app/workspace
-      DOWNLOAD_BASE_DIR: /app/downloads
-      UPLOAD_TEMP_DIR: /app/data/uploads
-      LOG_PATH: /app/logs
-      # 生产容器内不存在待搜索的源码仓库，置空即禁用 code-search（dev profile 另有取值）
-      CODE_SEARCH_SRC_BASE: ""
     ports:
       # 沿用既有开发端口：18080→业务 8081（.env SERVER_PORT），19081→metrics 9081
       - "18080:8081"

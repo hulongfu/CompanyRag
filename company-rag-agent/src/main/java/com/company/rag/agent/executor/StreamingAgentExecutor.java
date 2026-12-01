@@ -89,8 +89,12 @@ public class StreamingAgentExecutor {
             Long tenantId = TenantContext.getTenantId();
             ReactAgent reactAgent = tenantReactAgentProvider.agentFor(tenantId);
             // 工具节点跑在 graph 框架线程上，ThreadLocal 租户上下文跟不过去，
-            // 统一通过 RunnableConfig metadata 把快照显式传给 ToolCallback
-            AssistantMessage response = reactAgent.call(messages, configWithTenantSnapshot());
+            // 统一通过 RunnableConfig metadata 把快照显式传给 ToolCallback。
+            // threadId 必须每轮唯一：saver 是构建期冻结的，缺省 threadId 会让框架落到
+            // 固定的 `$default` 线程，第二次调用即从上一轮 checkpoint 恢复 state，
+            // 而 state 里的 messages 反序列化成 LinkedHashMap，在
+            // AgentLlmNode#renderTemplatedUserMessage 处 ClassCastException
+            AssistantMessage response = reactAgent.call(messages, configWithTenantSnapshot(newAgentThreadId(tenantId)));
             String content = response != null ? response.getText() : "";
 
             log.info("[AGENT-EXEC] Agent 调用完成，响应长度={}", content.length());
@@ -421,12 +425,19 @@ public class StreamingAgentExecutor {
     }
 
     /**
-     * 阻塞链路的运行配置：与流式一致携带租户快照，threadId 由调用方语义决定（此处不需要会话检查点）。
+     * 阻塞链路每轮新建的 graph 业务键，格式与流式链路一致（{@code ag:{tenantId}:{UUID}}）。
+     *
+     * <p>为什么不能省：saver 是构建期冻结的，缺省 threadId 时框架会落到固定的
+     * {@code $default} 线程，第二次调用即从上一轮 checkpoint 恢复 state；state 里的
+     * messages 反序列化成 {@code LinkedHashMap}，在
+     * {@code AgentLlmNode#renderTemplatedUserMessage} 处必然 ClassCastException。
+     * 每轮唯一键让阻塞链路天然不复用历史 checkpoint，与流式链路口径对齐。
+     *
+     * <p>命名带 {@code ag:} 前缀，孤儿 checkpoint 回收任务（{@code CheckpointReclaimJob}）
+     * 才能按 {@code thread_name LIKE 'ag:%'} 兜底清理。
      */
-    private RunnableConfig configWithTenantSnapshot() {
-        return RunnableConfig.builder()
-                .addMetadata(TenantContextSnapshot.METADATA_KEY, TenantContextSnapshot.captureNow())
-                .build();
+    private String newAgentThreadId(Long tenantId) {
+        return "ag:" + (tenantId == null ? "0" : tenantId) + ":" + java.util.UUID.randomUUID();
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.company.rag.document.pipeline;
 
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.company.rag.common.event.DocumentChunkReadyEvent;
 import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.tenant.context.TenantContext;
@@ -279,6 +280,8 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         s.setUpdateTime(LocalDateTime.now());
         // 按主键精确更新（避免整表/其他行误更）
         stateMapper.updateById(s);
+        // error_* 需单独清空：updateById 跳过 null 字段，setErrorStep(null) 写不进库
+        stateMapper.update(null, clearErrors(taskId));
     }
 
     private void success(PipelineTask task, UUID taskId) {
@@ -290,7 +293,26 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         s.setStatus(PipelineStatus.SUCCESS.name());
         s.setRetryCount(0);
         s.setUpdateTime(LocalDateTime.now());
+        // 成功是终态：error_step/error_msg 必须清空，否则补跑成功后 /api/document/status
+        // 仍返回上一轮的熔断/重试错误，前端会显示「已完成但报错」
         stateMapper.updateById(s);
+        stateMapper.update(null, clearErrors(taskId));
+    }
+
+    /**
+     * 进入新步骤或成功收尾时清空错误列。
+     *
+     * <p>MyBatis-Plus 的 updateById 默认跳过 null 字段，setErrorStep(null) 写不进库，
+     * 必须用 UpdateWrapper 的 set 显式写 null。</p>
+     *
+     * <p>用列名字符串而非 Lambda：LambdaUpdateWrapper 依赖 TableInfo 的 lambda 缓存，
+     * 纯 Mockito 单测（不启动 MyBatis）里未注册会抛 "can not find lambda cache"。</p>
+     */
+    private UpdateWrapper<DocumentPipelineState> clearErrors(UUID taskId) {
+        return new UpdateWrapper<DocumentPipelineState>()
+                .eq("task_id", taskId)
+                .set("error_step", null)
+                .set("error_msg", null);
     }
 
     private void fail(PipelineTask task, UUID taskId, String lastStep, Exception e) {

@@ -70,8 +70,7 @@ docker run -d \
 创建 `docker-compose.yml`:
 
 ```yaml
-version: '3.8'
-
+# Compose v2 已废弃 version 属性，无需声明
 services:
   company-rag:
     build:

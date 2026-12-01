@@ -760,6 +760,13 @@ copy .env.example .env   # Windows
 cp .env.example .env     # Linux/Mac
 ```
 
+容器专用的拓扑 / 路径差异项放在 `.env.docker`（compose 里 `.env` 之后加载，同 key 优先）：
+
+```bash
+copy .env.docker.example .env.docker   # Windows
+cp .env.docker.example .env.docker     # Linux/Mac
+```
+
 需要在 `.env` 里填的只有凭据与开关类：
 
 ```bash
@@ -783,12 +790,19 @@ GRAFANA_ADMIN_PASSWORD=your_grafana_password
 SERVER_PORT=8081
 ```
 
-> **不要在 `.env` 里配 `POSTGRES_HOST` / `REDIS_HOST` 等拓扑值。**
-> `docker-compose.yml` 的 app 服务用服务级 `environment` 覆盖了 `POSTGRES_HOST=pgvector`、
-> `POSTGRES_PORT=5432`、`REDIS_HOST=redis`、`REDIS_PORT=6379`，以及 `PYTHON_EXEC_PATH`、
-> `SKILLS_PATH`、`AGENT_WORK_DIR` 等容器内路径（服务级 `environment` 优先级高于 `env_file`）。
-> `.env` 里那些 Windows 宿主路径是给 IDE 内直接跑 Java 用的；原样注入 Linux 容器会在
-> `/app` 下建出字面量目录并让技能脚本找不到解释器。
+> **容器拓扑与路径不要写进 `.env`，写 `.env.docker`。**
+> `.env` 面向 IDE 内直接跑 Java（含 Windows 宿主路径）；`.env.docker` 只放容器内差异项：
+> `PYTHON_EXEC_PATH=/usr/bin/python`、`SKILLS_PATH`、`AGENT_WORK_DIR`、`UPLOAD_TEMP_DIR`、
+> `TZ=Asia/Shanghai`、`MCP_CUSTOM_URL` 等。原样把 Windows 路径注入 Linux 容器会在
+> `/app` 下建出字面量目录（实测 `/app/D:`）并让技能脚本找不到解释器。
+>
+> 唯一例外是 `POSTGRES_HOST` / `POSTGRES_PORT` / `REDIS_HOST` / `REDIS_PORT`：
+> 这四项属**网络拓扑契约**，`docker-compose.yml` 的 app 服务用服务级 `environment` 写死
+> （`pgvector` / `5432` / `redis` / `6379`），优先级高于任何 env 文件，改 `.env.docker` 也不会生效。
+> 这么设计是因为它们必须与 `ports` 映射和 `dify_default` 网络别名保持一致，放开覆盖只会制造不一致。
+>
+> `.env.docker` 缺失时 compose 仍可启动（该条目声明了 `required: false`），此时容器退回 `.env` 原值，
+> 会出现上面说的字面量目录问题，故首次部署务必创建。
 
 #### 3. 准备 PostgreSQL 与 Redis
 

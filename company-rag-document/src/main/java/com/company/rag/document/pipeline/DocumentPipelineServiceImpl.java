@@ -1,6 +1,7 @@
 package com.company.rag.document.pipeline;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.company.rag.document.entity.Document;
 import com.company.rag.document.mapper.DocumentMapper;
 import com.company.rag.document.service.DocumentPublishService;
@@ -148,7 +149,9 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
             // 人工补跑视为重新给一轮自愈额度；同时状态已离开 FAILED，自愈收敛器的 CAS 自然让路
             state.setRetryCount(0);
             state.setUpdateTime(LocalDateTime.now());
+            // updateById 会跳过 null 字段，error_* 必须用 UpdateWrapper 显式写 null，否则补跑后仍残留上轮错误
             stateMapper.updateById(state);
+            stateMapper.update(null, clearErrors(taskId));
             submitVectorize(taskId, tenantId);
             return;
         }
@@ -172,6 +175,7 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
         state.setErrorMsg(null);
         state.setUpdateTime(LocalDateTime.now());
         stateMapper.updateById(state);
+        stateMapper.update(null, clearErrors(taskId));
 
         PipelineTask task = PipelineTask.builder()
                 .taskId(taskId)
@@ -267,8 +271,25 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
         state.setErrorMsg(null);
         state.setUpdateTime(LocalDateTime.now());
         stateMapper.updateById(state);
+        stateMapper.update(null, clearErrors(taskId));
         log.info("重新送审复位管道状态 | taskId={} | documentId={} | {} -> PENDING_APPROVAL",
                 taskId, state.getDocumentId(), current);
+    }
+
+    /**
+     * 清空 error_step / error_msg。
+     *
+     * <p>updateById 默认跳过 null 字段，直接 setErrorStep(null) 不会写库，
+     * 必须用 UpdateWrapper 的 set 显式置空，否则复位/补跑后仍残留上一轮错误。</p>
+     *
+     * <p>用列名字符串而非 Lambda：LambdaUpdateWrapper 依赖 TableInfo 的 lambda 缓存，
+     * 纯 Mockito 单测（不启动 MyBatis）里未注册会抛 "can not find lambda cache"。</p>
+     */
+    private UpdateWrapper<DocumentPipelineState> clearErrors(UUID taskId) {
+        return new UpdateWrapper<DocumentPipelineState>()
+                .eq("task_id", taskId)
+                .set("error_step", null)
+                .set("error_msg", null);
     }
 
     private String suffixOf(String fileName) {

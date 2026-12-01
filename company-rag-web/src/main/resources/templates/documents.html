@@ -25,6 +25,10 @@
     <div class="container">
         <div class="doc-table">
             <div class="page-title">📄 文档列表</div>
+            <!-- 过期提示：EXPIRED 是审批超时终态，不会自动恢复；不显式提示用户会一直等 -->
+            <el-alert v-if="expiredCount > 0" type="warning" :closable="false" show-icon
+                :title="'有 ' + expiredCount + ' 个文档的发布审批已超时（已过期），需点击「重新送审」再次发起审批'"
+                style="margin-bottom:12px;"></el-alert>
             <el-table :data="documents" stripe style="width:100%">
                 <el-table-column prop="fileName" label="文件名" min-width="200"></el-table-column>
                 <el-table-column prop="fileType" label="类型" width="80"></el-table-column>
@@ -44,9 +48,13 @@
                         </el-tag>
                     </template>
                 </el-table-column>
-                <el-table-column label="操作" width="260">
+                <el-table-column label="操作" width="300">
                     <template #default="scope">
-                        <el-button v-if="canSubmit(scope.row.publishStatus)" size="small" type="primary" text
+                        <!-- 已过期不是「排队中」，而是审批超时终态：必须给独立按钮和文案，
+                             否则用户看到「已过期」标签却找不到任何恢复入口 -->
+                        <el-button v-if="scope.row.publishStatus === 'EXPIRED'" size="small" type="warning"
+                            @click="submitApproval(scope.row.id)">重新送审</el-button>
+                        <el-button v-else-if="canSubmit(scope.row.publishStatus)" size="small" type="primary" text
                             @click="submitApproval(scope.row.id)">送审发布</el-button>
                         <el-button v-if="isAdmin && scope.row.publishStatus === 'PUBLISHED'" size="small"
                             type="warning" text @click="unpublishDoc(scope.row)">下架</el-button>
@@ -61,7 +69,7 @@
 <script src="https://cdn.staticfile.net/element-plus/2.6.1/index.full.min.js"></script>
 <script src="https://cdn.staticfile.net/element-plus-icons-vue/2.3.1/global.min.js"></script>
 <script>
-const { createApp, ref, onMounted } = Vue;
+const { createApp, ref, computed, onMounted } = Vue;
 createApp({
     setup() {
         const documents = ref([]);
@@ -110,9 +118,9 @@ createApp({
             if (json.code === 200) documents.value = json.data || [];
         }
         // 送审白名单：仅未发布/已拒绝/已过期可发起，其余状态由后端幂等兜底
+        // EXPIRED 走独立的「重新送审」按钮，这里只判首次送审与驳回后重提
         function canSubmit(publishStatus) {
-            return !publishStatus || publishStatus === 'NONE'
-                || publishStatus === 'REJECTED' || publishStatus === 'EXPIRED';
+            return !publishStatus || publishStatus === 'NONE' || publishStatus === 'REJECTED';
         }
         async function submitApproval(id) {
             const res = await fetch('/api/document/' + id + '/publish-approval',
@@ -166,8 +174,10 @@ createApp({
             loadDocs();
         }
         function goBack() { window.location.href = '/'; }
+        // 已过期文档数：用于列表顶部提示条，避免用户看到「已过期」标签却不知道要做什么
+        const expiredCount = computed(() => documents.value.filter(d => d.publishStatus === 'EXPIRED').length);
         onMounted(loadDocs);
-        return { documents, fmtSize, deleteDoc, goBack, publishStatusText, publishStatusTagType, canSubmit, submitApproval, isAdmin, unpublishDoc };
+        return { documents, fmtSize, deleteDoc, goBack, publishStatusText, publishStatusTagType, canSubmit, submitApproval, isAdmin, unpublishDoc, expiredCount };
     }
 }).use(ElementPlus).mount('#app');
 </script>

@@ -30,6 +30,9 @@
         .doc-item .doc-info { flex: 1; min-width: 0; }
         .doc-item .doc-name { font-size: 13px; color: #303133; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .doc-item .doc-meta { font-size: 11px; color: #909399; }
+        /* 已过期提示行：可点击直接重新送审，颜色用 warning 与普通 meta 区分 */
+        .doc-item .doc-expired-tip { font-size: 11px; color: #e6a23c; cursor: pointer; margin-top: 2px; }
+        .doc-item .doc-expired-tip:hover { text-decoration: underline; color: #f56c6c; }
         .doc-item .doc-delete { font-size: 12px; color: #c0c4cc; cursor: pointer; padding: 2px 4px; border-radius: 3px; display: none; }
         .doc-item:hover .doc-delete { display: inline-block; }
         .doc-item .doc-delete:hover { color: #f56c6c; background: #fef0f0; }
@@ -445,6 +448,11 @@
                     <div class="doc-info">
                         <div class="doc-name">{{ doc.fileName }}</div>
                         <div class="doc-meta">{{ formatSize(doc.fileSize) }} · {{ doc.chunkCount || 0 }} 块 · {{ publishStatusText(doc.publishStatus) }}</div>
+                        <!-- 已过期是审批超时终态，不会自动恢复：必须在列表里给出可点入口 -->
+                        <div v-if="doc.publishStatus === 'EXPIRED'" class="doc-expired-tip"
+                             @click.stop="submitApproval(doc)" title="审批已超时，点击重新送审">
+                            ⚠ 审批已超时，点击重新送审
+                        </div>
                     </div>
                     <el-tag size="small" :type="doc.status === 2 ? 'success' : 'warning'" style="height:20px;line-height:18px;font-size:10px;">
                         {{ doc.status === 2 ? '已完成' : '处理中' }}
@@ -761,6 +769,25 @@ createApp({
         }
 
         // ========== 文档管理函数 ==========
+
+        // 重新送审：EXPIRED/REJECTED/NONE 都可发起，后端 DocPublishSubmitGuard 会做终态复位。
+        // 已过期文档不会自动恢复，必须由用户显式触发，故此处必须给出入口。
+        async function submitApproval(doc) {
+            const json = await apiRequest('/api/document/' + doc.id + '/publish-approval', {
+                method: 'POST',
+                headers: { 'X-Tenant-Id': currentTenantId.value }
+            });
+            if (json && json.code === 200 && json.data) {
+                if (json.data.started) {
+                    ElementPlus.ElMessage.success('已重新发起发布审批，等待审批人处理');
+                } else {
+                    ElementPlus.ElMessage.info('该文档已在流程中，当前状态：' + publishStatusText(json.data.publishStatus));
+                }
+                loadDocuments();
+            } else if (json) {
+                ElementPlus.ElMessage.error('送审失败：' + (json.msg || json.code));
+            }
+        }
 
         async function deleteDocument(doc) {
             try {
@@ -1781,6 +1808,7 @@ createApp({
             metrics, uploadUrl, uploadHeaders, formatSize, renderMarkdown, publishStatusText,
             sendMessage, loadDocuments, beforeUpload, onUploadSuccess,
             deleteDocument,
+            submitApproval,
             // 会话管理
             sessions, currentSessionId, createNewSession, switchSession, deleteSession, formatTime,
             setFeedback,
