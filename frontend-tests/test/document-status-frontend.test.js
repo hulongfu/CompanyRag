@@ -92,6 +92,16 @@ for (const [name, html] of PAGES) {
     });
 }
 
+test('轮询集键统一用 taskId（防 uid/taskId 混用导致同一任务重复轮询）', () => {
+    // activeTasks 的键必须统一为 String(taskId)；onUploadSuccess 与 loadDocuments 入集键不一致
+    // 会让同一任务被轮询两遍。语法守卫查不到这类运行时错误，故做源码级断言。
+    assert.doesNotMatch(indexHtml, /activeTasks\.value\s*=\s*new Map\(activeTasks\.value\)\.set\(uploadFile\.uid/);
+    assert.doesNotMatch(documentsHtml, /activeTasks\.value\s*=\s*new Map\(activeTasks\.value\)\.set\(uploadFile\.uid/);
+    // tickPoll 循环体不得残留已重命名的循环变量
+    const pollBody = indexHtml.slice(indexHtml.indexOf('async function tickPoll'), indexHtml.indexOf('async function retryTask'));
+    assert.doesNotMatch(pollBody, /\buid\b/, 'tickPoll 内不得残留 uid（循环键已改为 taskId）');
+});
+
 test('双页加载器参数必须生效（防传参遗漏导致假绿）', () => {
     const i = loadPureFunctions(indexHtml, DOC_STATUS_EXPORTED);
     const d = loadPureFunctions(documentsHtml, DOC_STATUS_EXPORTED);

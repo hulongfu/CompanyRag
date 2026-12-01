@@ -799,7 +799,7 @@ createApp({
                                 taskId: doc.taskId, fileName: doc.fileName, status: null,
                                 fromList: true
                             });
-                            attemptCounts.value = new Map(attemptCounts.value).set(doc.taskId, 0);
+                            attemptCounts.value = new Map(attemptCounts.value).set(String(doc.taskId), 0);
                             changed = true;
                         }
                     }
@@ -1553,11 +1553,15 @@ createApp({
         }
 
         // ========== 文档管道进度轮询 ==========
-        // activeTasks: uid -> {taskId, fileName, status}；fileList 由 on-change 维护，作为批次真值源
+        // activeTasks: String(taskId) -> {taskId, fileName, status}
+        // key 统一用 taskId（而非 uploadFile.uid），否则 onUploadSuccess 与 loadDocuments 会把同一任务入集两次
+        // uploadFileList 由 on-change 维护，作为批次关闭的真值源；file.taskId 在 onUploadSuccess 回填
         const activeTasks = ref(new Map());
         const pollTimer = ref(null);
         const attemptCounts = ref(new Map());
         let uploadFileList = [];
+        // uid -> taskId：批次关闭判定用，不依赖 el-upload 的 fileList 与 uploadFile 是否同引用
+        const uploadTaskIds = new Map();
 
         function stopPolling() {
             if (pollTimer.value !== null) {
@@ -1583,10 +1587,12 @@ createApp({
             if (res.code === 200) {
                 const taskId = res.data;
                 if (taskId && uploadFile) {
-                    // 不立即关弹窗：加入轮询集，弹窗切步骤条视图（批次真值源是 fileList）
-                    activeTasks.value = new Map(activeTasks.value).set(uploadFile.uid,
+                    // 不立即关弹窗：加入轮询集，弹窗切步骤条视图
+                    activeTasks.value = new Map(activeTasks.value).set(String(taskId),
                         { taskId: taskId, fileName: uploadFile.name || '未命名文件', status: null });
-                    attemptCounts.value = new Map(attemptCounts.value).set(taskId, 0);
+                    attemptCounts.value = new Map(attemptCounts.value).set(String(taskId), 0);
+                    // 回填 uid -> taskId，供批次关闭判定使用
+                    uploadTaskIds.set(uploadFile.uid, taskId);
                     startPolling();
                 }
                 loadDocuments();
@@ -1599,8 +1605,10 @@ createApp({
         function allBatchTerminal() {
             return uploadFileList.every(f => {
                 if (f.status === 'error' || f.status === 'fail') return true;
-                const entry = activeTasks.value.get(f.uid);
-                if (!entry) return false;
+                const tid = uploadTaskIds.get(f.uid);
+                if (!tid) return false; // 上传失败的已在上面排除，此处无 taskId 视为未到终态
+                const entry = activeTasks.value.get(String(tid));
+                if (!entry) return true; // 已从轮询集移出 = 已到终态
                 const s = combineStatus(adaptStatus(entry.status, entry.taskId));
                 return s.terminal || !s.poll;
             });
@@ -1610,8 +1618,9 @@ createApp({
             if (allBatchTerminal()) return done();
             ElementPlus.ElMessageBox.confirm(
                 '仍有文档在处理中，关闭后进度将由文档列表承接。确定关闭？',
-                '上传任务未完成', { type: 'warning' }).then(() => {
+                '上传任务未完成', { type: 'warning'                 }).then(() => {
                     uploadFileList = [];
+                    uploadTaskIds.clear();
                     done();
                 }).catch(() => {});
         }
@@ -1619,7 +1628,7 @@ createApp({
         async function tickPoll() {
             if (!activeTasks.value.size) { stopPolling(); return; }
             const docs = documents.value || [];
-            for (const [uid, entry] of [...activeTasks.value.entries()]) {
+            for (const [key, entry] of [...activeTasks.value.entries()]) {
                 let json;
                 try {
                     // 只用 apiRequest：已自动加 X-Tenant-Id + Authorization，且返回已解析的 json
@@ -1639,17 +1648,17 @@ createApp({
                         console.warn('文档仍在列表但 /status 返回 null | taskId=' + entry.taskId);
                     }
                     const next = new Map(activeTasks.value);
-                    next.delete(uid);
+                    next.delete(key);
                     activeTasks.value = next;
                     if (s.terminal) loadDocuments();
                     continue;
                 }
                 entry.status = json.data;
-                const attempts = (attemptCounts.value.get(entry.taskId) || 0) + 1;
-                attemptCounts.value = new Map(attemptCounts.value).set(entry.taskId, attempts);
+                const attempts = (attemptCounts.value.get(String(entry.taskId)) || 0) + 1;
+                attemptCounts.value = new Map(attemptCounts.value).set(String(entry.taskId), attempts);
                 if (attempts >= DOC_POLL_MAX_ATTEMPTS) {
                     const next = new Map(activeTasks.value);
-                    next.delete(uid);
+                    next.delete(key);
                     activeTasks.value = next;
                     ElementPlus.ElMessage.warning('状态长时间未更新，可刷新查看');
                 }
@@ -1662,7 +1671,7 @@ createApp({
                 const json = await apiRequest('/api/document/' + doc.taskId + '/retry-step', { method: 'POST' });
                 if (json && json.code === 200) {
                     ElementPlus.ElMessage.success('已重新提交，等待处理');
-                    const next = new Map(attemptCounts.value).set(doc.taskId, 0);
+                    const next = new Map(attemptCounts.value).set(String(doc.taskId), 0);
                     attemptCounts.value = next;
                     loadDocuments();
                     startPolling();
