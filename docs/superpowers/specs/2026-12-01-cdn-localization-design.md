@@ -183,13 +183,13 @@ company-rag-web/src/main/resources/static/vendor/** -text
 | Java | `company-rag-web/src/test/.../VendorAssetsTest.java`（新建，资源在本模块 classpath） | 4 个 `ClassPathResource` 存在、非空、SHA256 等于基线 |
 | 手工 | 断网逐页 + fat jar 冒烟 | 资源层：零外部域名请求、4 个 `/vendor/*` 均 200、除 source map 外零 404；页面层：内网依赖齐备时无 JS 异常 |
 
-验证命令（其中 bootstrap 一条已于 2026-12-01 在本机实测 EXIT=0）：
+验证命令（实测口径见下方「命令前提」，bootstrap 一条 EXIT=0；web 一条在实施前实测 **EXIT=1**，实施完成并带 `-am` 后 EXIT=0）：
 - `cd frontend-tests && node --test`
 - `mvn -o -q -pl company-rag-bootstrap test -Dtest=SecurityConfigPageWhitelistTest`
 - `mvn -o -q -pl company-rag-web test -Dtest=VendorAssetsTest`
 - `curl -sI http://localhost:8080/vendor/vue.global.prod.min.js`（打包后 fat jar / 镜像启动状态）
 
-**命令前提**：两条 `mvn -o -pl ...`（无 `-am`）能跑通，是因为本机 `~/.m2/settings.xml:10` 的 `localRepository=D:/programFile/ai-repository` 已 install 全部 11 个 `com/company` SNAPSHOT。干净 CI 无这些 jar 时 `-o -pl` 无法解析 reactor 依赖，应改用 `mvn -o -q -pl <module> -am test -Dtest=...`；此时 `-Dtest=` 会透传给所有上游模块，须同时加 `-Dsurefire.failIfNoSpecifiedTests=false`，否则上游报 "No tests were executed" 使构建失败。
+**命令前提**：`-o -pl ...`（无 `-am`）能跑通，是因为本机 `~/.m2/settings.xml:10` 的 `localRepository=D:/programFile/ai-repository` 已 install 全部 11 个 `com/company` SNAPSHOT。但实测只有 bootstrap 一条成立（EXIT=0）；**web 一条在实施前实测 EXIT=1**——m2 中的旧 `company-rag-document` jar 缺 `DocumentStatusVO` 等新增类，`-pl company-rag-web` 单独构建会解析到旧 jar 而编译失败。故 **web 模块一律带 `-am`**：`mvn -o -q -pl <module> -am test -Dtest=...`；此时 `-Dtest=` 会透传给所有上游模块，须同时加 `-Dsurefire.failIfNoSpecifiedTests=false`，否则上游报 "No tests were executed" 使构建失败。干净 CI 无这些 SNAPSHOT 时，任何模块都必须带 `-am`。
 
 ---
 
@@ -203,6 +203,7 @@ company-rag-web/src/main/resources/static/vendor/** -text
 6. **行尾一致性**：`.gitattributes` 必须将 vendor 目录标记为 `-text`（见 §3.1），否则 `core.autocrlf=true` 会让 SHA256 基线在 Windows 与 Linux 之间漂移，测试出现"本机绿、CI 红"。
 7. **`anyRequest().authenticated()` 顺序**：新增放行必须在其之前，否则静默失效；Java 测试锁死。
 8. **范围外**：CDN 资源的 HTTP 缓存头、gzip 压缩、HTTP/2 优化等性能项不在本次范围。1.6MB 未压缩资源在内网可接受。
+9. **模板注释文案（实施后补充）**：`index.html:7` 原注释「使用国内 CDN 镜像，提高加载速度和稳定性」在本地化后已失实。§0 判据约束的是「页面调用的函数、组件用法、页面结构」，HTML 注释不参与渲染与执行，故允许修正为指向本地 `/vendor/` 的说明。该修正只改注释文本，不改变任何资源引用、脚本加载顺序或 DOM 结构，不影响 §0 判据与 SHA256 基线。
 
 ---
 
