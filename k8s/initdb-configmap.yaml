@@ -354,12 +354,18 @@ data:
     -- ========== RLS 辅助函数（用于所有 Schema） ==========
     CREATE OR REPLACE FUNCTION set_tenant_id(p_tenant_id BIGINT) RETURNS VOID AS $$
     BEGIN
-        EXECUTE format('SET LOCAL app.tenant_id = %L', p_tenant_id);
+        -- 用会话级 SET 而非 SET LOCAL：本函数在事务外也会被调用（历史归档 fix_set_tenant_id_function.sql 有据），
+        -- SET LOCAL 只在事务块内生效，事务外调用后 current_tenant_id() 读不到值，RLS 静默过滤为空。
+        -- 常规路径 TenantSchemaInterceptor 直接执行 SET app.tenant_id，本函数仅为外部/手工调用兜底。
+        EXECUTE format('SET app.tenant_id = %L', p_tenant_id);
     END;
     $$ LANGUAGE plpgsql;
 
     CREATE OR REPLACE FUNCTION current_tenant_id() RETURNS BIGINT AS $$
     BEGIN
-        RETURN COALESCE(current_setting('app.tenant_id', true)::BIGINT, 0);
+        -- RESET app.tenant_id / SET LOCAL 事务结束后 GUC 是空串 '' 而非 NULL，
+        -- 直接 ::BIGINT 会抛 "invalid input syntax for type bigint"，导致所有 RLS 查询 500。
+        -- NULLIF 把空串折成 NULL，再 COALESCE 落到 0（fail-closed：看不到任何租户行，但不报错）。
+        RETURN COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::BIGINT, 0);
     END;
     $$ LANGUAGE plpgsql STABLE;

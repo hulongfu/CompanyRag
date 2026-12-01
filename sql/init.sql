@@ -330,7 +330,10 @@ WHERE u.username = 'admin' AND t.tenant_code = 'default'
 -- ========== RLS 辅助函数（用于所有 Schema） ==========
 CREATE OR REPLACE FUNCTION set_tenant_id(p_tenant_id BIGINT) RETURNS VOID AS $$
 BEGIN
-    EXECUTE format('SET LOCAL app.tenant_id = %L', p_tenant_id);
+    -- 用会话级 SET 而非 SET LOCAL：本函数在事务外也会被调用（历史归档 fix_set_tenant_id_function.sql 有据），
+    -- SET LOCAL 只在事务块内生效，事务外调用后 current_tenant_id() 读不到值，RLS 静默过滤为空。
+    -- 常规路径 TenantSchemaInterceptor 直接执行 SET app.tenant_id，本函数仅为外部/手工调用兜底。
+    EXECUTE format('SET app.tenant_id = %L', p_tenant_id);
 END;
 $$ LANGUAGE plpgsql;
 
