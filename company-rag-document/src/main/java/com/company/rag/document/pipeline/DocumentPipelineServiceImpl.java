@@ -1,6 +1,7 @@
 package com.company.rag.document.pipeline;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.company.rag.document.entity.Document;
 import com.company.rag.document.mapper.DocumentMapper;
@@ -20,8 +21,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * 文档管道服务实现。
@@ -121,6 +126,57 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
         vo.setErrorMsg(state.getErrorMsg());
         vo.setRetryCount(state.getRetryCount());
         return vo;
+    }
+
+    @Override
+    public List<DocumentStatusVO> listStatuses(Long tenantId) {
+        // 字符串列名 QueryWrapper：避开 LambdaQueryWrapper 在纯 Mockito 单测下的 lambda 缓存依赖
+        List<Document> docs = documentMapper.selectList(
+                new QueryWrapper<Document>()
+                        .eq("tenant_id", tenantId)
+                        .orderByDesc("create_time"));
+        // 空集合守卫：MP 3.5.9 的 in(empty) 会生成 IN ()，PostgreSQL 直接语法错误
+        if (docs == null || docs.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Long> docIds = docs.stream().map(Document::getId).toList();
+        List<DocumentPipelineState> states = stateMapper.selectList(
+                new QueryWrapper<DocumentPipelineState>()
+                        .eq("tenant_id", tenantId)
+                        .in("document_id", docIds));
+        // 表上无 document_id 唯一约束：多条时取 create_time 最大的一条
+        Map<Long, DocumentPipelineState> byDoc = states.stream().collect(Collectors.toMap(
+                DocumentPipelineState::getDocumentId, Function.identity(),
+                (a, b) -> {
+                    LocalDateTime ta = a.getCreateTime();
+                    LocalDateTime tb = b.getCreateTime();
+                    return (ta != null && (tb == null || !ta.isBefore(tb))) ? a : b;
+                }));
+        return docs.stream().map(doc -> {
+            DocumentStatusVO vo = new DocumentStatusVO();
+            vo.setId(doc.getId());
+            vo.setFileName(doc.getFileName());
+            vo.setFileType(doc.getFileType());
+            vo.setFileSize(doc.getFileSize());
+            vo.setChunkCount(doc.getChunkCount());
+            vo.setPublishStatus(doc.getPublishStatus());
+            vo.setCreateTime(doc.getCreateTime());
+            vo.setUpdateTime(doc.getUpdateTime());
+            // 审批拒绝/过期由 publishStatus 表达终态；ETL 粗粒度 status 同步回落，避免调试误导
+            boolean approvalTerminal = "REJECTED".equals(doc.getPublishStatus())
+                    || "EXPIRED".equals(doc.getPublishStatus());
+            vo.setStatus(approvalTerminal ? -1 : doc.getStatus());
+            DocumentPipelineState st = byDoc.get(doc.getId());
+            if (st != null) {
+                vo.setTaskId(st.getTaskId());
+                vo.setPipelineStatus(st.getStatus());
+                vo.setStep(st.getStep());
+                vo.setErrorStep(st.getErrorStep());
+                vo.setErrorMsg(st.getErrorMsg());
+                vo.setRetryCount(st.getRetryCount());
+            }
+            return vo;
+        }).toList();
     }
 
     @Override

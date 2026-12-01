@@ -2,6 +2,7 @@ package com.company.rag.document.pipeline;
 
 import org.springframework.web.multipart.MultipartFile;
 
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -22,6 +23,14 @@ public interface DocumentPipelineService {
      * 查询管道任务状态（跨租户不可见：非本租户 taskId 返回 null）。
      */
     PipelineStatusVO getStatus(UUID taskId, Long tenantId);
+
+    /**
+     * 文档列表状态视图：两次查询（文档 + 管道 state）在 Java 侧按 document_id 装配。
+     *
+     * <p>跨租户过滤由查询条件保证；无文档的租户直接返回空列表，不发起 state 查询
+     * （避免 MyBatis-Plus 3.5.9 对空集合生成 {@code IN ()} 触发 PostgreSQL 语法错误）。</p>
+     */
+    List<DocumentStatusVO> listStatuses(Long tenantId);
 
     /**
      * 失败补跑：仅 FAILED 状态可重跑，幂等重放整条管道（已成功的 chunk/向量跳过）。
