@@ -1848,3 +1848,29 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 - note:                     两处实施偏差已在 spec §六 对应判据内显式登记，此处再列一次以免被验收表漏读：(1) V2 要求「守卫落地前后各跑一次全模块 mvn test」，实际只在落地后取了一次 77，落地前只取了窄范围 4 类 = 56，故中间值 69 属推导值而非实测值；(2) V1 判据③「9 段 runner javadoc 逐字不变」未 100% 满足——migrateToolApprovalTable 段内 {@link #isOwnerPrivilegeError} 指向已被骨架吸收的私有方法，链接目标不存在会产生 javadoc 告警，故该 3 行改写为 {@code OwnerPolicy.STRICT} 表述，结论（本 runner 不适用 warn 降级）逐字保留；另删除的 14 行 javadoc 全部属于已不存在的两个私有方法本体，不属 runner javadoc。另：#44 登记的循环点已在本条闭合——17b01b4（#44 记录本体）已随本次推送到达 gitee。本条 #45 自身的循环点同 #43/#44：本记录所在提交 ea8295a（docs(deploy-log)，1 file changed, 28 insertions(+)）在 93d2311 之后，无法随 93d2311 一同推送。**闭合情况（同日晚些补记）**：ea8295a 已单独推送 gitee 成功（93d2311..ea8295a，pre-push 门禁实跑通过，exit=0）；紧随其后的 13e045a（docs(specs)，订正本文档标题/日期/状态的版本号自指，零契约改动）亦推送 gitee 成功（ea8295a..13e045a，门禁通过）。至此 93d2311 与 ea8295a 两个提交均已到达 gitee，本条对它们的登记不存在悬挂。github(origin) 侧自 3ce6e24 起落后 6 个提交（dd40d8a、17b01b4、c8d5000、93d2311、ea8295a、13e045a），已验证 origin/main 是 HEAD 祖先，补推 `git push origin main` 即可、无覆盖风险。本段补记自身构成一次新的日志提交，按同一循环规则随下一次实际改动一并推送。
 
 
+### Git Push #46
+
+- record_no:                46
+- push_time:                2026-12-01T09:20:00+08:00
+- commit_type:              Fix + Test + Docs + Chore
+- task_id:                  0000
+- task_name:                容器部署与阻塞问答稳定性修复（MCP 探活噪音 + 阻塞链路 threadId）—— 推送证据登记
+- branch:                   main
+- remote:                   gitee（目标）；github(origin)（失败则不重试，按既有指示）
+- staged_files:
+  - README.md（修改 - 补充 .env.docker 使用说明与网络拓扑契约段落）
+  - docker-compose.yml（修改 - 移除废弃 version 属性、env_file 改为 [.env, .env.docker] 后加载优先，路径/时区/MCP 类覆盖下放 .env.docker）
+  - .env.docker.example（新增 - 容器部署差异项模板，含 MCP_CUSTOM_ENABLED=false 默认关闭开关）
+  - company-rag-bootstrap/src/main/resources/application-dev.yml（修改 - MCP custom 地址/开关改为 ${MCP_CUSTOM_URL:...} / ${MCP_CUSTOM_ENABLED:...} 可注入）
+  - company-rag-agent/.../StreamingAgentExecutor.java（修改 - 阻塞链路 execute 设置每轮唯一 threadId ag:{tenantId}:{UUID}，修复 $default 线程 checkpoint 恢复导致 ClassCastException）
+  - company-rag-agent/.../executor/StreamingAgentExecutorTest.java（修改 - 新增 execute_usesUniqueThreadIdPerCall 覆盖唯一 threadId 契约）
+  - company-rag-document/.../DocumentPipelineServiceImpl.java（修改 - 复位/补跑时用 UpdateWrapper.clearErrors 显式清 error_* 列）
+  - company-rag-document/.../PipelineStepExecutorTemplate.java（修改 - newStep/success 后补 clearErrors 更新，清除上一轮残留错误）
+  - company-rag-document/.../pipeline/PipelineStepExecutorTemplateTest.java（修改 - 新增 successMustClearResidualErrorColumns 覆盖）
+  - company-rag-web/src/main/resources/templates/documents.html（修改 - EXPIRED 独立「重新送审」按钮 + 顶部过期提示条）
+  - company-rag-web/src/main/resources/templates/index.html（修改 - 列表 EXPIRED 可点击重新送审提示）
+  - docs/deployment/docker-deployment-guide.md（修改 - 同步 Compose v2 废弃 version 说明）
+- commit_message:           定（推）: 容器部署与阻塞问答稳定性修复（MCP 探活噪音 + 阻塞链路 threadId + document 错误残留清理 + EXPIRED 重新送审入口）
+- result:                   本地提交 0835b48、push exit、分支 main、ls-remote 远端 tip 校验、pre-push 门禁实跑通过（模块依赖方向 R1 + IT 标签纪律 P-4 + 受影响模块 agent/document 安装与测试 + 部署前必填项预检 8 项），未使用 --no-verify。验证（窄范围）：StreamingAgentExecutorTest 7/7 通过、PipelineStepExecutorTemplateTest 15/15 通过；全量 mvn -DskipTests package 成功；容器 up -d --force-recreate 后 Up (healthy)；阻塞 /api/chat 连问两次均正常返回；流式 /api/chat/stream 收到完整 ANSWER_DELTA…DONE；日志 ClassCastException=0、Connection refused=0、ERROR=0；/actuator/health=UP；preflight 8 项通过。未跑全仓 mvn test、未跑 *IT.java。本记录仅为 Git Push 证据，不构成发布/部署证据。
+
+
