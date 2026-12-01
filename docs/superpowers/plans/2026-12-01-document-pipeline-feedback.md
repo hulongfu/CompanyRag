@@ -119,7 +119,7 @@ public List<DocumentStatusVO> listStatuses(Long tenantId) {
   - 前两处需要在测试类里新增 `@Mock DocumentMapper documentMapper`（若尚无）；IT 里需要真实/模拟 DocumentMapper（看该文件现有 mapper 获取方式，优先复用，不新起 DB 连接）。
 - 在 `PipelineStepExecutorTemplateTest` 追加 2 条用例：
   - `failShouldWriteDocStatusMinusOneAndErrorMessage`：mock `documentMapper.update(any(), any(UpdateWrapper.class))`；触发一次步骤异常走 `fail()`；用 `ArgumentCaptor<UpdateWrapper>` 断言 set 了 `status=-1`、`error_msg` 非空、`update_time` 非空，且**不含** `publish_status`。
-  - `successShouldClearDocErrorMsg`：先造失败态，再走成功；断言同一 wrapper 里 `error_msg` 被显式 set 为 null（`UpdateWrapper` 的 `set("error_msg", null)` 唯一能写 null 的写法）。
+  - `successShouldClearDocErrorMsg`：走一次成功路径；用 `ArgumentCaptor` 分别捕获 `documentMapper.update` 的调用（成功路径只有一次 `syncDocState(..., 2, null)`），断言该 wrapper 里 `status=2`、`error_msg` 被显式 set 为 null（`UpdateWrapper` 的 `set("error_msg", null)` 是唯一能写 null 的写法）。**注意：`fail()` 与 `success()` 各调一次 `update`，是两次独立调用，不要写成"同一 wrapper"。**
 - 跑 `mvn -o -q -pl company-rag-document test -Dtest=PipelineStepExecutorTemplateTest` → 编译失败（构造器参数不匹配）= 红。
 
 ### Task 4 — 绿：构造器 + `syncDocState` + fail/success 调用
@@ -158,7 +158,7 @@ private void syncDocState(Long docId, Long tenantId, int status, String errorMsg
 4. `viewerShouldNotReceiveErrorMsgFromStatus`（#2，关键）：同样 VIEWER，调 `controller.status(taskId)`；断言 `PipelineStatusVO.errorMsg == null`。**这条防止只修 `/list` 漏 `/status`**。
 5. `adminShouldReceiveTruncatedErrorMsg`：塞 ADMIN 认证，构造 200 字符 `errorMsg`；断言长度 ≤ 120。
 
-跑 `mvn -o -q -pl company-rag-web test -Dtest=DocumentControllerStatusTest` → 编译失败 = 红。
+跑 `mvn -o -q -pl company-rag-web -am test -Dtest=DocumentControllerStatusTest -Dsurefire.failIfNoSpecifiedTests=false` → 编译失败 = 红（`-am` 理由见验证收口）。
 
 ### Task 6 — 绿：`list()` 改 VO + `applyErrorMsgPolicy`
 
@@ -202,7 +202,7 @@ private void applyErrorMsgPolicy(PipelineStatusVO vo) {
   4. 八态表逐一断言文案与 `poll/terminal`：仅 `SUCCESS/FAILED` 为 terminal；`PENDING_APPROVAL` 的 `poll=false`；其余非终态 `poll=true`（前提 `taskId` 非空）。
   5. `canRetry({pipelineStatus:'FAILED', taskId:'x'}, 'viewer') === false`；`'admin' === true`；`taskId=null` → false。
   6. `DOC_POLL_MAX_ATTEMPTS === 100`。
-  7. 语法守卫：`extractInlineScripts(path)` 每段 `new vm.Script(code)` 不抛（两页都要）。
+  7. 语法守卫：`extractInlineScripts(readFileSync(path, 'utf8'))` 每段 `new vm.Script(code)` 不抛（两页都要），并断言 `scripts.length > 0`。**注意 `extractInlineScripts` 的参数是 HTML 文本不是路径（见 `pure-module.js:52`）——传 path 会返回空数组让守卫静默空跑。**
 - 跑 `cd frontend-tests && node --test` → 导入 `DOCUMENTS_HTML_PATH` 失败 = 红。
 
 ### Task 8 — 绿：加载器参数化 + 两页锚点纯函数
@@ -210,7 +210,8 @@ private void applyErrorMsgPolicy(PipelineStatusVO vo) {
 - `frontend-tests/src/pure-module.js`：
   - 加 `DOCUMENTS_HTML_PATH = join(HERE, '..', '..', 'company-rag-web', 'src', 'main', 'resources', 'templates', 'documents.html')`。
   - `export const DOC_STATUS_EXPORTED = ['DOC_POLL_MAX_ATTEMPTS','combineStatus','isTerminal','statusText','statusTagType','canRetry'];`
-  - 改 `loadPureFunctions(html = readFileSync(INDEX_HTML_PATH), exportedNames = EXPORTED)`：函数体用 `exportedNames.join(', ')` 与遍历 `exportedNames`，错误信息改为通用"未导出 X"（不再硬编码 index.html）。
+  - 改 `loadPureFunctions(html = readFileSync(INDEX_HTML_PATH, 'utf8'), exportedNames = EXPORTED)`：函数体用 `exportedNames.join(', ')` 与遍历 `exportedNames`，错误信息改为通用"未导出 X"（不再硬编码 index.html）。
+  - **同步把 `extractPureBlock` 的错误信息里的 "index.html" 改为通用措辞**（`:33/:36/:39/:43`）——documents.html 锚点异常时会误报文件名。
   - 现有 `approval-frontend.test.js` 的 `loadPureFunctions()` 调用无需改（默认参数兼容）。
 - `index.html`：在既有 `FRONTEND-PURE-START/END` 锚点块内（`:1201-1262`）**追加**以下纯函数（不新起锚点，复用同一块）：
 
@@ -235,7 +236,10 @@ function combineStatus(vo) {
 function isTerminal(vo) { return combineStatus(vo).terminal; }
 function statusText(vo) { return combineStatus(vo).text; }
 function statusTagType(vo) { return combineStatus(vo).tag; }
-function canRetry(vo, role) { return role !== 'viewer' && combineStatus(vo).retry; }
+function canRetry(vo, role) {
+    const r = role && typeof role === 'object' && 'value' in role ? role.value : role;
+    return r !== 'viewer' && combineStatus(vo).retry;
+}
 ```
 
 - `documents.html`：新建 `FRONTEND-PURE-START/END` 锚点块，**只放上面这一组函数**（不复制既有 6 个审批流式函数——那正是第二轮 #5 指出的退化）。位置建议 `:100` 附近（`publishStatusTagType` 之后）。
@@ -247,8 +251,8 @@ function canRetry(vo, role) { return role !== 'viewer' && combineStatus(vo).retr
 **index.html**：
 - `:457-459` 状态标签改为 `:type="statusTagType(doc)"` / `{{ statusText(doc) }}`；旁边加失败详情 `el-tooltip`（`content` 取 `doc.errorStep + '：' + (doc.errorMsg || '')`，`errorMsg` 为 null 时只显示 `errorStep`）。
 - `:460` 旁追加紧凑重跑按钮：`v-if="canRetry(doc, role)"` → `retryTask(doc)`。
-- `:1474-1482` `onUploadSuccess`：保存 `res.data`（taskId）与文件名到 `activeTasks`（`Set`/`Map<uid, taskId>` 以 `on-change` 的 `fileList` 为批次真值源）；**不立即关弹窗**，弹窗切到步骤条视图；`loadDocuments()` 保留。
-- 新增轮询：`activeTasks`、`pollTimer`、`attemptCount`、`startPolling/stopPolling/tickPoll`；每 3s 并发 `GET /api/document/status/{taskId}`（复用 `apiRequest` + `authHeaders`）；终态移出集合；超 `DOC_POLL_MAX_ATTEMPTS` 移出并提示"状态长时间未更新，可刷新查看"；`visibilitychange` 重检；`onUnmounted`（`:1799`）停表。
+- `:1474-1482` `onUploadSuccess`：**签名改为 `(res, uploadFile)`**——el-upload 的 `on-success` 回调是 `(response, uploadFile, uploadFiles)`，当前只收 `res`，拿文件名必须从 `uploadFile.name` 取。保存 `res.data`（taskId）与 `uploadFile.name` 到 `activeTasks`（`Map<uid, {taskId,fileName}>`，uid 取 `uploadFile.uid`；批次真值源用 `on-change` 的 `fileList`）；**不立即关弹窗**，弹窗切到步骤条视图；`loadDocuments()` 保留。
+- 新增轮询：`activeTasks`、`pollTimer`、`attemptCount`、`startPolling/stopPolling/tickPoll`；每 3s 并发 `GET /api/document/status/{taskId}`（**只用 `apiRequest`**——它已自动加 `X-Tenant-Id` + `Authorization`，见 `index.html:696-706`；**index.html 里没有 `authHeaders` 函数，那个只在 documents.html:109，照抄会 ReferenceError**）；终态移出集合；超 `DOC_POLL_MAX_ATTEMPTS` 移出并提示"状态长时间未更新，可刷新查看"；`visibilitychange` 重检；`onUnmounted`（`:1799`）停表。
 - `loadDocuments():764-769` 拿 VO 后把满足 `combineStatus(doc).poll` 的 taskId 加入轮询集。
 - `retryTask(doc)` → `POST /api/document/{taskId}/retry-step`；失败回显 `msg`；成功后重新入轮询集。
 - `return {...}`（`:1804-1810`）补齐新增的模板绑定名。
@@ -275,7 +279,7 @@ function canRetry(vo, role) { return role !== 'viewer' && combineStatus(vo).retr
 | 层 | 命令 | 绿的标准 |
 |---|---|---|
 | document 模块 | `mvn -o -q -pl company-rag-document test -Dtest=DocumentStatusListTest,PipelineStepExecutorTemplateTest,ResumeVectorizeTest` | 4 用例 + 对称性断言全绿，IT 构造编译通过 |
-| web 模块 | `mvn -o -q -pl company-rag-web test -Dtest=DocumentControllerStatusTest,DocumentControllerUnpublishTest` | 5 用例全绿，既有下架测试无回归 |
+| web 模块 | `mvn -o -q -pl company-rag-web -am test -Dtest=DocumentControllerStatusTest,DocumentControllerUnpublishTest -Dsurefire.failIfNoSpecifiedTests=false` | 5 用例全绿，既有下架测试无回归。**必须 `-am`**：web 依赖 document（本轮改了它的 API），本地仓库无已安装 artifact，不加会拉旧 jar 导致 `listStatuses` 找不到；`-Dsurefire.failIfNoSpecifiedTests=false` 防止 `-am` 连带的上游模块因无匹配测试类而报错 |
 | 前端 | `cd frontend-tests && node --test` | 既有审批断言 + 新增两页状态断言 + 两页语法守卫全绿 |
 | 模板同步 | `mvn -o -q -pl company-rag-web resources:resources` | 无编译/资源错误 |
 | 手工 | spec §6.3 清单 1–11 | 逐条打勾 |
@@ -291,3 +295,9 @@ function canRetry(vo, role) { return role !== 'viewer' && combineStatus(vo).retr
 7. **前端双份漂移**：两页函数必须逐字一致；测试对两页跑同一组断言 + 语法守卫（`pure-module.js` 参数化后不再强制 documents.html 复制审批函数）。
 8. **删除死锁体验**：改造后失败文档显示"失败"但 PUBLISHING 仍 409 删不掉，UI 必须给说明文案（spec §8 已登记，本 spec 不改后端）。
 9. **`update_time` 全局通病**：本次只在 `syncDocState` 补，其他写入路径仍不刷新；不要写成"修复了 update_time"。
+10. **前端认证头函数会错抄**：index.html 没有 `authHeaders`（只有 `getAuthHeaders`/`apiRequest`），`authHeaders` 只在 documents.html；轮询一律用 `apiRequest`（自动带头，`:696-706`），照抄 documents.html 的写法会 ReferenceError。
+11. **语法守卫参数类型**：`extractInlineScripts` 收 HTML 文本不是路径，传 path 会返回空数组导致守卫假绿；必须 `readFileSync(path,'utf8')` 且断言非空。
+12. **上传回调签名**：`onUploadSuccess` 现行只收 `res`，取文件名／uid 必须改签名为 `(res, uploadFile)`，否则步骤条文件名 undefined。
+13. **`canRetry` 的 role 解包**：Vue 模板里 `role` 是 ref 会自动解包，但纯函数被直接调用时拿到的是 ref 对象，需 `typeof role === 'object' && 'value' in role` 兜底，否则 viewer 会误判为可重跑。
+
+> 以上 10–13 为计划自审（2026-12-01 10:53）追加，均已写入对应 Task。
