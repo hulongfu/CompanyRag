@@ -71,11 +71,11 @@
 - **响应**：`R<DocumentInfo>`
 
 ### GET /api/document/list
-- **说明**：文档列表（分页）
+- **说明**：文档列表（无分页）
 - **请求头**：`X-Tenant-Id: {tenantId}`
-- **参数**：`page`、`size`
-- **响应**：`R<Page<DocumentInfo>>`
-- **备注**：实际返回 `R<List<Document>>`（实体直出，无列表 VO），因此已含 `publishStatus` 字段，前端发布状态列直接读它
+- **参数**：无（历史文档中的 `page`/`size` 为失真描述，接口从未实现分页）
+- **响应**：`R<List<DocumentStatusVO>>`
+- **备注**：`DocumentStatusVO` 显式字段清单（不含 `filePath` 等内部字段），在 `Document` 基础上新增 `taskId` / `pipelineStatus` / `step` / `errorStep` / `errorMsg` / `retryCount`；`publishStatus` 为发布审批权威态，`status` 为 ETL 粗粒度（仅供调试）。`errorMsg` 按角色下发：VIEWER 为 `null`（仅保留 `errorStep`），ADMIN/USER 为 120 字符摘要（原始文本仍落库供排障）。`/api/document/status/{taskId}` 同策略。无租户上下文 fail-closed（`IllegalArgumentException`）。
 
 ### POST /api/document/{id}/publish-approval
 - **说明**：手动补送发布审批（自动送审失败时的人工兜底入口，D3）

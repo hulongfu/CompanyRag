@@ -20,7 +20,7 @@ public class Document {
     private String filePath;       // 存储路径
     private String title;
     private Integer chunkCount;    // 切分后的块数
-    private Integer status;        // 0-待处理 1-处理中 2-已完成 3-失败
+    private Integer status;        // 0-待处理 1-已切分 2-已完成 -1-失败（权威口径见 sql/init.sql）
     /**
      * 发布审批状态（与 status 的 ETL 进度语义解耦）：NONE/PENDING_APPROVAL/PUBLISHING/PUBLISHED/REJECTED/EXPIRED。
      *
