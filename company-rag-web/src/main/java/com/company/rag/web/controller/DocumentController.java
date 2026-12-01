@@ -2,13 +2,15 @@ package com.company.rag.web.controller;
 
 import com.company.rag.common.annotation.AuditLog;
 import com.company.rag.common.model.R;
-import com.company.rag.document.entity.Document;
 import com.company.rag.document.pipeline.DocumentPipelineService;
+import com.company.rag.document.pipeline.DocumentStatusVO;
 import com.company.rag.document.pipeline.PipelineStatusVO;
 import com.company.rag.document.service.DocumentParseService;
 import com.company.rag.tenant.context.TenantContext;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -47,7 +49,9 @@ public class DocumentController {
     @PreAuthorize("hasAnyRole('ADMIN', 'USER', 'VIEWER')")
     public R<PipelineStatusVO> status(@PathVariable UUID taskId) {
         Long tenantId = requireTenantId();
-        return R.ok(documentPipelineService.getStatus(taskId, tenantId));
+        PipelineStatusVO vo = documentPipelineService.getStatus(taskId, tenantId);
+        applyErrorMsgPolicy(vo);
+        return R.ok(vo);
     }
 
     /**
@@ -64,9 +68,11 @@ public class DocumentController {
     }
 
     @GetMapping("/list")
-    public R<List<Document>> list() {
+    public R<List<DocumentStatusVO>> list() {
         Long tenantId = requireTenantId();
-        return R.ok(documentParseService.listDocuments(tenantId));
+        List<DocumentStatusVO> result = documentPipelineService.listStatuses(tenantId);
+        result.forEach(this::applyErrorMsgPolicy);
+        return R.ok(result);
     }
 
     /**
@@ -111,6 +117,32 @@ public class DocumentController {
      * <p>此前回落 tenantId=1 会让漏传 X-Tenant-Id 的请求静默读写 1 号租户数据，
      * 属跨租户风险；与 ChatController / EvalController 的既有策略保持一致。</p>
      */
+    /**
+     * VIEWER 不下发原始异常文本（常含类名/内部路径），只保留 errorStep 表达失败阶段；
+     * ADMIN/USER 下发 120 字符摘要。原始文本仍落库供排障。
+     * /list 无 @PreAuthorize、/status 显式允许 VIEWER，故两端点统一走这里。
+     */
+    private boolean isViewer() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        return auth != null && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_VIEWER".equals(a.getAuthority()));
+    }
+
+    private String truncateError(String s) {
+        if (s == null) return null;
+        return s.length() <= 120 ? s : s.substring(0, 119) + "…";
+    }
+
+    private void applyErrorMsgPolicy(DocumentStatusVO vo) {
+        if (vo == null) return;
+        vo.setErrorMsg(isViewer() ? null : truncateError(vo.getErrorMsg()));
+    }
+
+    private void applyErrorMsgPolicy(PipelineStatusVO vo) {
+        if (vo == null) return;
+        vo.setErrorMsg(isViewer() ? null : truncateError(vo.getErrorMsg()));
+    }
+
     private Long requireTenantId() {
         Long tenantId = TenantContext.getTenantId();
         if (tenantId == null) {
