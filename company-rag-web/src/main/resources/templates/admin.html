@@ -11,8 +11,6 @@
         .hdr-btn{display:inline-flex;align-items:center;justify-content:center;padding:5px 15px;height:32px;border-radius:16px;border:1px solid rgba(255,255,255,.5);background:rgba(255,255,255,.15);color:#fff !important;font-size:13px;cursor:pointer;transition:all .2s;white-space:nowrap;line-height:1;margin-left:8px}
         .hdr-btn:hover{background:rgba(255,255,255,.3);border-color:rgba(255,255,255,.8);color:#fff !important}
         .container { max-width: 1200px; margin: 24px auto; padding: 0 16px; }
-        .card { background: white; border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
-        .card h3 { font-size: 16px; margin-bottom: 16px; }
         .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 24px; }
         .stat-item { background: white; border-radius: 12px; padding: 20px; text-align: center; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
         .stat-item .num { font-size: 28px; font-weight: 700; color: #1a73e8; }
@@ -36,16 +34,6 @@
             <div class="stat-item"><div class="num">{{ stats.queries }}</div><div class="label">查询次数</div></div>
             <div class="stat-item"><div class="num">{{ stats.tenants }}</div><div class="label">租户数</div></div>
         </div>
-        <div class="card">
-            <h3>🔧 系统配置</h3>
-            <el-form label-width="120px">
-                <el-form-item label="向量维度"><el-input v-model="config.vectorDim" disabled size="small"></el-input></el-form-item>
-                <el-form-item label="默认切分策略"><el-select v-model="config.splitStrategy" size="small"><el-option label="语义切分" value="SEMANTIC_CHUNK"></el-option><el-option label="滑动窗口" value="SLIDING_WINDOW"></el-option><el-option label="固定大小" value="FIXED_SIZE"></el-option></el-select></el-form-item>
-                <el-form-item label="Top-K"><el-input-number v-model="config.topK" :min="1" :max="50" size="small"></el-input-number></el-form-item>
-                <el-form-item label="Rerank Top-K"><el-input-number v-model="config.rerankTopK" :min="1" :max="20" size="small"></el-input-number></el-form-item>
-                <el-form-item><el-button type="primary" size="small" @click="saveConfig">保存配置</el-button></el-form-item>
-            </el-form>
-        </div>
     </div>
 </div>
 <script src="/vendor/vue.global.prod.min.js"></script>
@@ -56,12 +44,10 @@ const { createApp, ref } = Vue;
 createApp({
     setup() {
         const stats = ref({ documents: 12, chunks: 256, queries: 1080, tenants: 3 });
-        const config = ref({ vectorDim: 1024, splitStrategy: 'SEMANTIC_CHUNK', topK: 10, rerankTopK: 5 });
-        function saveConfig() { ElementPlus.ElMessage.success('配置已保存'); }
         function goHome() { window.location.href = '/'; }
         function goEval() { window.location.href = '/eval'; }
         function goWorkflow() { window.location.href = '/workflow-definitions'; }
-        return { stats, config, saveConfig, goHome, goEval, goWorkflow };
+        return { stats, goHome, goEval, goWorkflow };
     }
 }).use(ElementPlus).mount('#app');
 </script>

@@ -81,7 +81,6 @@
         .welcome-tip h2 { font-size: 20px; color: #303133; margin-bottom: 8px; }
         .welcome-tip p { font-size: 14px; }
         .upload-dialog { padding: 20px; }
-        .strategy-select { margin: 16px 0; }
         .metrics-panel { position: fixed; bottom: 80px; right: 24px; background: white; border-radius: 8px; padding: 12px 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); font-size: 12px; color: #606266; display: none; z-index: 100; }
         .metrics-panel.show { display: block; }
         .typing-indicator { display: flex; gap: 4px; padding: 4px 0; }
@@ -435,7 +434,7 @@
             <el-button class="new-session-btn" size="small" plain @click="createNewSession" style="width:calc(100% - 24px);margin:4px 12px 8px;">+ 新建会话</el-button>
             <div class="sidebar-header" style="border-top:1px solid #e4e7ed;">
                 <h3>📄 知识库文档</h3>
-                <el-button size="small" circle @click="loadDocuments">🔄</el-button>
+                <el-button size="small" circle @click="refreshDocuments" title="刷新列表并清除「状态未知」">🔄</el-button>
             </div>
             <div class="doc-list">
                 <div v-if="documents.length === 0" class="empty-state" style="height:200px;">
@@ -454,7 +453,11 @@
                             ⚠ 审批已超时，点击重新送审
                         </div>
                     </div>
-                    <el-tooltip v-if="doc.errorStep" :content="doc.errorMsg ? (doc.errorStep + '：' + doc.errorMsg) : doc.errorStep"
+                    <!-- 触顶后不再跟踪该任务：必须与「解析中」区分，否则用户以为还在处理 -->
+                    <el-tag v-if="isStale(doc.taskId, staleTaskIds)" size="small" type="info"
+                            style="height:20px;line-height:18px;font-size:10px;"
+                            title="已停止自动刷新，点击列表上方 🔄 查看最新状态">状态未知</el-tag>
+                    <el-tooltip v-else-if="doc.errorStep" :content="doc.errorMsg ? (doc.errorStep + '：' + doc.errorMsg) : doc.errorStep"
                                 placement="top" :show-after="300">
                         <el-tag size="small" :type="statusTagType(doc)" style="height:20px;line-height:18px;font-size:10px;">
                             {{ statusText(doc) }}
@@ -549,7 +552,7 @@
             <el-icon style="font-size:48px;margin-bottom:12px;">📁</el-icon>
             <div style="font-size:14px;color:#606266;">拖拽文件到此处，或<em style="color:#1a73e8;">点击上传</em></div>
             <template #tip>
-                <div style="font-size:12px;color:#909399;margin-top:8px;">支持 PDF / DOCX / TXT / MD，单文件最大 50MB</div>
+                <div style="font-size:12px;color:#909399;margin-top:8px;">支持 PDF / DOCX / DOC / TXT / MD / HTML，单文件最大 50MB</div>
             </template>
         </el-upload>
         <!-- 上传后不立即关弹窗：逐文件显示管道进度，全部到终态才允许关闭 -->
@@ -565,14 +568,6 @@
                     <span style="font-size:11px;color:#f56c6c;">{{ entry.status.errorStep }}</span>
                 </el-tooltip>
             </div>
-        </div>
-        <div class="strategy-select">
-            <label style="font-size:13px;color:#606266;margin-right:12px;">切分策略:</label>
-            <el-select v-model="splitStrategy" size="small">
-                <el-option label="语义切分(推荐)" value="SEMANTIC_CHUNK"></el-option>
-                <el-option label="滑动窗口" value="SLIDING_WINDOW"></el-option>
-                <el-option label="固定大小" value="FIXED_SIZE"></el-option>
-            </el-select>
         </div>
     </el-dialog>
 
@@ -648,7 +643,6 @@ createApp({
         const selectedDocId = ref(null);
         const showUpload = ref(false);
         const showMetrics = ref(false);
-        const splitStrategy = ref('SEMANTIC_CHUNK');
         // 从 localStorage 读取用户信息
         const currentTenantId = ref(localStorage.getItem('currentTenantId') || '1');
         const role = ref(localStorage.getItem('role') || 'user');
@@ -794,6 +788,8 @@ createApp({
                     let changed = false;
                     const next = new Map(activeTasks.value);
                     for (const doc of documents.value) {
+                        // 已触顶放弃的任务不再自动拉回轮询，否则「放弃」会被下一次刷新立刻撤销
+                        if (isStale(doc.taskId, staleTaskIds.value)) continue;
                         if (combineStatus(doc).poll && !next.has(String(doc.taskId))) {
                             next.set(String(doc.taskId), {
                                 taskId: doc.taskId, fileName: doc.fileName, status: null,
@@ -806,6 +802,12 @@ createApp({
                     if (changed) { activeTasks.value = next; startPolling(); }
                 }
             } catch(e) { console.error('加载文档失败', e); }
+        }
+
+        // 用户主动刷新：清除「状态未知」标记，允许对仍未终态的任务重新跟踪
+        function refreshDocuments() {
+            staleTaskIds.value = new Set();
+            loadDocuments();
         }
 
         // ========== 文档管理函数 ==========
@@ -1301,7 +1303,15 @@ createApp({
         }
         // ---- 文档管道状态判定（两页逐字一致，仅 DOC_STATUS_PAGE_TAG 值不同）----
         const DOC_STATUS_PAGE_TAG = 'index';
-        const DOC_POLL_MAX_ATTEMPTS = 100;
+        // 3s 一次；600 ≈ 30 分钟。上限只是兜底，触顶后必须提示+立即刷新，不得静默放弃（见 tickPoll）
+        const DOC_POLL_MAX_ATTEMPTS = 600;
+        // 触顶提示要同时说清「已停止自动刷新」与「需要手动刷新」；只说「未更新」用户会继续干等
+        const DOC_POLL_GIVE_UP_TEXT = '已停止自动刷新（等待超过 30 分钟），请点击刷新查看最新状态';
+        function pollExceeded(attempts) { return attempts >= DOC_POLL_MAX_ATTEMPTS; }
+        // 触顶后该 task 不再轮询：行内必须与「解析中」区分，否则用户以为还在处理
+        function isStale(taskId, staleIds) {
+            return !!taskId && !!staleIds && staleIds.has(String(taskId));
+        }
         // /status 返回 PipelineStatusVO（字段 status），/list 返回 DocumentStatusVO（字段 pipelineStatus）。
         // 统一在轮询路径转成标准形状；绝不把 Document.status（0/1/2/-1）当管道态。
         function adaptStatus(res, taskId) {
@@ -1540,7 +1550,8 @@ createApp({
 
         function beforeUpload(file) {
             const ext = file.name.split('.').pop().toLowerCase();
-            const allowed = ['pdf', 'docx', 'txt', 'md', 'html'];
+            // 白名单必须与上传框文案一致，且与后端 Tika 实际能解析的格式对齐（html/doc 均可解析）
+            const allowed = ['pdf', 'docx', 'doc', 'txt', 'md', 'html'];
             if (!allowed.includes(ext)) {
                 ElementPlus.ElMessage.error('不支持的文件格式: ' + ext);
                 return false;
@@ -1559,6 +1570,16 @@ createApp({
         const activeTasks = ref(new Map());
         const pollTimer = ref(null);
         const attemptCounts = ref(new Map());
+        // 轮询触顶后进入「状态未知」集合：只影响展示，真实数据仍以 /list 为准
+        const staleTaskIds = ref(new Set());
+        function markStale(taskId) {
+            staleTaskIds.value = new Set(staleTaskIds.value).add(String(taskId));
+        }
+        function clearStale(taskId) {
+            const next = new Set(staleTaskIds.value);
+            next.delete(String(taskId));
+            staleTaskIds.value = next;
+        }
         let uploadFileList = [];
         // uid -> taskId：批次关闭判定用，不依赖 el-upload 的 fileList 与 uploadFile 是否同引用
         const uploadTaskIds = new Map();
@@ -1656,11 +1677,14 @@ createApp({
                 entry.status = json.data;
                 const attempts = (attemptCounts.value.get(String(entry.taskId)) || 0) + 1;
                 attemptCounts.value = new Map(attemptCounts.value).set(String(entry.taskId), attempts);
-                if (attempts >= DOC_POLL_MAX_ATTEMPTS) {
+                if (pollExceeded(attempts)) {
                     const next = new Map(activeTasks.value);
                     next.delete(key);
                     activeTasks.value = next;
-                    ElementPlus.ElMessage.warning('状态长时间未更新，可刷新查看');
+                    // 不能静默放弃：否则状态永久停在「解析中」，用户以为还在处理
+                    markStale(entry.taskId);
+                    ElementPlus.ElMessage.warning(DOC_POLL_GIVE_UP_TEXT);
+                    loadDocuments();
                 }
             }
             if (!activeTasks.value.size) stopPolling();
@@ -2014,11 +2038,11 @@ createApp({
         return {
             messages, userInput, isLoading, documents, selectedDocId,
             hasStreamingMessage,
-            showUpload, showMetrics, splitStrategy, currentTenantId, role, displayName, chatContainer,
+            showUpload, showMetrics, currentTenantId, role, displayName, chatContainer,
             metrics, uploadUrl, uploadHeaders, formatSize, renderMarkdown, publishStatusText,
-            sendMessage, loadDocuments, beforeUpload, onUploadSuccess, onUploadError, onUploadChange,
+            sendMessage, loadDocuments, refreshDocuments, beforeUpload, onUploadSuccess, onUploadError, onUploadChange,
             retryTask, activeTasks, statusText, statusTagType, combineStatus, canRetry,
-            adaptStatus, beforeCloseUpload,
+            adaptStatus, beforeCloseUpload, staleTaskIds, isStale,
             deleteDocument,
             submitApproval,
             // 会话管理
