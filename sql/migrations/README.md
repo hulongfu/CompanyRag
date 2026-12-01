@@ -293,6 +293,35 @@ psql -h localhost -U postgres -d company_rag -f V8__transfer_tenant_table_owners
 V3 的 `WHERE NOT EXISTS` 命中跳过 —— 靠巧合而非设计。若单独跑 V3（例如跳过 init.sql 的库），
 会直接 `null value in column "tenant_id" violates not-null constraint`。
 
+### 4. `publish_status` 回填 runner 在无租户身份下静默更新 0 行（暂缓，已留痕）
+
+`SchemaMigrationConfig.java:431` 的 `migratePublishStatusBackfill()` 用裸 `jdbcTemplate.update`
+执行 `UPDATE <schema>.rag_document SET publish_status='PUBLISHED' WHERE status=2 AND publish_status='NONE'`，
+执行前未 SET `app.tenant_id`。所有 `tenant_*` 的 `rag_document` 均为 `FORCE RLS=true` +
+策略 `tenant_id = current_tenant_id()`；未设租户身份时函数返回 0，实测该 UPDATE **更新 0 行且不报错**，
+而代码只在 `updated > 0` 时打 info，运维完全看不出回填失败。
+
+**当前影响为零**：2026-12-01 实测 8 个租户 schema 中 `status=2 AND publish_status='NONE'` 存量全为 0 条。
+真正会踩的场景是老库升级（`publish_status` 列上线前入库的文档）或从备份恢复的历史库——
+这类文档会永远卡在 `NONE`，在新发布态判定下被当成「未发布」，检索可见性倒退。
+
+**触发时按此方案修复**（代码内已写同款注释）：
+
+1. schema → tenant_id 用 `SELECT id FROM public.sys_tenant WHERE schema_name = ?`。
+   **不要**用 `tenant_code` 拼 `'tenant_' + tenant_code` 反推——实测 `tenant_code='HufuInSky'`
+   对应 `schema_name='tenant_hufuinsky'`，大小写不一致，拼出来查不到。
+2. 用 `jdbcTemplate.execute(ConnectionCallback)` 保证 SET 与 UPDATE 同连接：
+   `SET app.tenant_id = <id>` → UPDATE → finally `SET app.tenant_id = 0`。
+   不用 `RESET`（会留下空串，见 V10）；bootstrap 模块未引入 `TransactionTemplate`，
+   为这一处引入事务管理器不划算，沿用 P1 的显式置 0 模式。
+3. `sys_tenant.schema_name` 为 NULL 或查不到映射的 schema（如测试残留）应 `log.warn` 后跳过，
+   保持该 runner 的 `ALWAYS_WARN` 策略语义，不中断启动。
+4. 测试同步改造：`SchemaMigrationRunnerCoverageTest` 现 stub 的是 `jdbcTemplate.update(anyString())`，
+   需改 mock `execute(ConnectionCallback)`，并新增断言：SET 的 id 与 schema 匹配、finally 有置 0、
+   查不到映射时 warn 不中断。
+
+留痕提交：`ff4bd6c`（P1/P0 加固）、`86514ff`（k8s 路径同步）。
+
 ## 新增迁移的规矩
 
 1. 版本号只增不减，命名 `V<n>__<snake_case 描述>.sql`，一个文件只做一件事。

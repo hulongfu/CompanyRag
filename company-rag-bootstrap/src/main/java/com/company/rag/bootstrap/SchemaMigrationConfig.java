@@ -429,6 +429,16 @@ public class SchemaMigrationConfig {
             log.info("开始执行 rag_document.publish_status 回填...");
             Result result = runMigration(new Spec("rag_document.publish_status", CONTINUE, ALWAYS_WARN, PROPAGATE),
                     schemaName -> {
+                        // ⚠️ 已知缺口（2026-12-01，存量 0 条时暂缓修复，仅留痕）：
+                        // 本 UPDATE 是裸 jdbcTemplate，执行前未 SET app.tenant_id。所有 tenant_* 的
+                        // rag_document 均为 FORCE RLS + 策略 tenant_id = current_tenant_id()，
+                        // 未设租户身份时 current_tenant_id()=0，本语句实测更新 0 行且不报错，
+                        // 与下方 "updated > 0 才 info" 组合后会静默跳过，运维无从察觉。
+                        // 一旦库里出现 status=2 AND publish_status='NONE' 的存量（老库升级/备份恢复），
+                        // 必须改为：先 SELECT id FROM public.sys_tenant WHERE schema_name=? 拿 tenant_id
+                        //（不要用 tenant_code 拼 'tenant_'+code，实测 HufuInSky→tenant_hufuinsky 大小写不一致），
+                        // 再在同一 ConnectionCallback 上 SET app.tenant_id=<id> → UPDATE → finally SET app.tenant_id=0
+                        //（不用 RESET，见 ff4bd6c）。详见 sql/migrations/README.md 已知缺口 #4。
                         // UPDATE 是 DML 不是 DDL，company_rag_app 有权限，生产也能真正生效
                         int updated = jdbcTemplate.update("UPDATE " + schemaName
                                 + ".rag_document SET publish_status = 'PUBLISHED' "
