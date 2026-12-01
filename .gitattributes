@@ -3,3 +3,6 @@
 # 故对所有 shell 脚本强制 LF。
 *.sh    text eol=lf
 .githooks/* text eol=lf
+
+# vendor 静态资源必须逐字节等于源站（SHA256 守卫），禁止 core.autocrlf=true 做行尾转换
+company-rag-web/src/main/resources/static/vendor/** -text
