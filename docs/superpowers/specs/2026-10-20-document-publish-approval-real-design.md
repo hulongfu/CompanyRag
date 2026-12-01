@@ -127,12 +127,14 @@ v2 把发布态拆在 `document_pipeline_state.status` 与 `rag_document.publish
 | 字段 | 所在表 | 语义 | 唯一合法写入方 | 读取方 |
 |---|---|---|---|---|
 | `status` | `rag_document` | ETL 进度（-1 失败 / 0 待处理 / 1 已切分 / 2 已向量化） | 各 Step（`ChunkStep:67` 置 1、`VectorizeStep:83` 置 2） | ETL 进度列、`VectorizeStep` |
-| `publish_status` | `rag_document` | **发布态 = 唯一权威源** | **`DocumentPublishService`（唯一入口）** | 删除保护、前端发布状态列、送审入口校验 |
+| `publish_status` | `rag_document` | **发布态 = 唯一权威源** | **`DocumentPublishService`（唯一入口）** | 删除保护、前端发布状态列、送审入口校验、`DocumentPipelineServiceImpl` 装配 `DocumentStatusVO`（只读下行，见下方例外） |
 | `status` / `step` | `document_pipeline_state` | 管道执行进度与崩溃恢复定位 | `PipelineStepExecutorTemplate`（pushState/success/fail）、`DocumentPipelineServiceImpl` | 补偿扫描、ETL 进度列、`retryStep` 分流 |
 | `status` | `workflow_approval_task` | 审批单态（PENDING/APPROVED/REJECTED/EXPIRED） | `WorkflowApprovalService`、`WorkflowReconcileJob` | 审批列表/历史、去重、超时扫描 |
 | `status` | `workflow_instance` | 实例态（RUNNING/INTERRUPTED/COMPLETED/FAILED/EXPIRED） | `WorkflowInstanceService`、`WorkflowReconcileJob` | 实例查询 |
 
 **硬约束**：除 `DocumentPublishService` 外，任何类不得写 `publish_status`。
+
+**已登记的只读例外（v3.2，D7 带来的规则冲突）**：D7 要求文档列表 VO 携带 `publishStatus`，装配层必然需要读取并给 VO 赋值；而 §11 原文「Java 侧 `setPublishStatus` 仅允许出现在 `DocumentPublishServiceImpl`」会把它误判为写库。现登记唯一例外：`DocumentPipelineServiceImpl` 的 `vo.setPublishStatus(doc.getPublishStatus())`，不经过 Mapper、不触碰数据库列。守卫按**语句级**白名单放行这一条（不是文件级），并附反向断言确保 `doc.setPublishStatus(...)` / `.set("publish_status", ...)` 等真实写库写法仍被拦、该语句仍存在于生产代码。该字段的 `FieldStrategy.NEVER` 主防线不变。
 
 仅在文档层面约定不足以防漂移（仓库已有 `k8s/initdb-configmap.yaml:139` 缺列这类先例），且**纯文本静态扫描存在一个致命盲区**：`Document.publishStatus` 是普通实体字段（`Document.java:24`），而 `ChunkStep:68`、`VectorizeStep:84` 走 `documentMapper.updateById(doc)` 传**整个实体**；MP 默认更新策略 `NOT_NULL` 意味着任何人 `doc.setPublishStatus(...)` 后调 `updateById` 都会**静默改写权威发布态**，而扫描 `.set("publish_status"` 字面量正好漏掉这条最自然的路径。
 
@@ -586,6 +588,7 @@ DELETE /api/document/{id}
   - 前置条件：`Document.publishStatus` 已标 `@TableField(updateStrategy = FieldStrategy.NEVER)`，使 `updateById(entity)` 无法写该列（覆盖扫描盲区）。断言该注解存在且未被删除。
   - 扫描范围（当前实测除下列外，Java 侧无其他 `publish_status` 赋值点，测试用于防未来扩散）：**Java 侧 `set("publish_status"` / `setPublishStatus` 仅允许出现在 `DocumentPublishServiceImpl`**（`publish_status` 作为 DDL 列名出现在 `TenantServiceImpl`、`sql/init.sql`、V5/V6、`k8s/initdb-configmap.yaml` 属正常声明，不在扫描之列）；mapper XML、`@Update`/`@Insert` 注解 SQL、`sql/**` 之外的资源文件不得出现 `publish_status =` 赋值。主防线是 `FieldStrategy.NEVER`，本扫描仅为兜底。
   - 例外机制：如确需新增写入口，必须同时修改本测试并在 §2.2 所有权表登记，不允许在测试内随意加白名单。
+  - **已登记例外（v3.2）**：`DocumentPipelineServiceImpl` 的 `vo.setPublishStatus(doc.getPublishStatus())` 是给下行 `DocumentStatusVO` 只读装配，不写库；守卫以语句级白名单放行这一条，并有反向断言证明白名单未削弱实体写库检出（详见 §2.2 例外段）。除此之外仍按上条执行。
 - **集成测试**（Testcontainers 真 PG，仿 `WorkflowInfraIntegrationTest` 手动装配）：上传→待审批→approve→异步可见；驳回→不可见；跨租户不可见；删除保护六态；超时 EXPIRED→可补送→再审批；生效失败→retryStep 分流重放。
 - **Mockito 基建**：新增测试类同样需 `mockito-extensions/org.mockito.plugins.MockMaker`（subclass mock maker，对齐仓库既有约定）。
 

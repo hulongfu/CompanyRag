@@ -35,6 +35,16 @@ class PublishStatusOwnershipTest {
     /** 允许出现赋值点的文件（唯一写入口）。 */
     private static final Set<String> ALLOWED_FILES = Set.of("DocumentPublishServiceImpl.java");
 
+    /**
+     * §2.2 已登记的只读装配例外：DocumentStatusVO 是下行视图，此处赋值不经过任何 Mapper，
+     * 不触碰 rag_document.publish_status；主防线 @TableField(updateStrategy = NEVER) 由另一用例守卫。
+     *
+     * <p>语句级白名单（不是文件级）：该文件新增的任何其他 setPublishStatus 仍会被判违规，
+     * 且下方用例断言该语句必须仍存在于生产代码，防止「删掉装配顺便让守卫假绿」。</p>
+     */
+    private static final Set<String> READ_ONLY_VO_ASSIGNMENTS = Set.of(
+            "vo.setPublishStatus(doc.getPublishStatus());");
+
     /** 只匹配真正的赋值写法（带括号/引号），避免被 DDL 列名与 Javadoc 里的裸词误伤。 */
     private static final List<String> WRITE_PATTERNS = List.of(
             ".set(\"publish_status\"",
@@ -52,16 +62,41 @@ class PublishStatusOwnershipTest {
                 continue;
             }
             for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
-                for (String pattern : WRITE_PATTERNS) {
-                    if (line.contains(pattern)) {
-                        violations.add(file + " -> " + line.trim());
-                    }
+                if (isViolation(line)) {
+                    violations.add(file + " -> " + line.trim());
                 }
             }
         }
         assertThat(violations)
                 .as("publish_status 只能由 DocumentPublishService 写（§2.2 所有权）")
                 .isEmpty();
+    }
+
+    @Test
+    void voAssignmentExceptionMustNotWeakenEntityWriteDetection() throws IOException {
+        // 1. 白名单语句必须仍在生产代码里：否则等于删掉 VO 装配还让守卫假绿
+        Path service = javaSources().stream()
+                .filter(p -> p.getFileName().toString().equals("DocumentPipelineServiceImpl.java"))
+                .findFirst().orElseThrow();
+        assertThat(Files.readAllLines(service, StandardCharsets.UTF_8).stream().map(String::trim))
+                .as("§2.2 登记的 VO 只读装配语句必须仍存在")
+                .contains("vo.setPublishStatus(doc.getPublishStatus());");
+
+        // 2. 放宽必须是点状的：任何真实写库写法仍要被拦住
+        assertThat(isViolation("doc.setPublishStatus(\"PUBLISHED\");")).isTrue();
+        assertThat(isViolation("document.setPublishStatus(target);")).isTrue();
+        assertThat(isViolation("wrapper.set(\"publish_status\", PUBLISHED);")).isTrue();
+        assertThat(isViolation("vo.setPublishStatus(doc.getPublishStatus());")).isFalse();
+        assertThat(isViolation("vo.setPublishStatus(\"PUBLISHED\");")).isTrue();
+    }
+
+    /** 单行判定；抽出为纯函数以便直接断言「放宽后仍能拦住实体写库」。 */
+    private static boolean isViolation(String line) {
+        String trimmed = line.trim();
+        if (READ_ONLY_VO_ASSIGNMENTS.contains(trimmed)) {
+            return false;
+        }
+        return WRITE_PATTERNS.stream().anyMatch(trimmed::contains);
     }
 
     @Test
