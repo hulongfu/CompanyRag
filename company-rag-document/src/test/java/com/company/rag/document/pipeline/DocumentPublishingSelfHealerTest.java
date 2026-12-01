@@ -104,7 +104,7 @@ class DocumentPublishingSelfHealerTest {
         ArgumentCaptor<String> tenantSql = ArgumentCaptor.forClass(String.class);
         verify(stmt, atLeastOnce()).execute(tenantSql.capture());
         assertThat(tenantSql.getAllValues()).contains("SET app.tenant_id = " + TENANT_ID);
-        assertThat(tenantSql.getAllValues()).contains("RESET app.tenant_id");
+        assertThat(tenantSql.getAllValues()).contains("SET app.tenant_id = 0");
     }
 
     @Test

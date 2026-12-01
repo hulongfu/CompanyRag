@@ -198,8 +198,10 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                 + "JOIN " + schema + ".rag_document d ON d.id = s.document_id "
                 + "WHERE s.status = 'FAILED' AND d.publish_status = 'PUBLISHING'";
         // SET app.tenant_id 与查询必须在同一连接上执行（ConnectionCallback），否则 SET 落到池里另一条连接，
-        // 扫描仍被 RLS 全量过滤；finally 里 RESET 是必须的：连接归还池后会带着租户身份被复用，
-        // 残留值会让后续别的租户请求读到错误数据。tenantId 是 long，不存在注入面。
+        // 扫描仍被 RLS 全量过滤；finally 里必须显式 SET app.tenant_id = 0：连接归还池后会带着租户身份被复用，
+        // 残留值会让后续别的租户请求读到错误数据。不能用 RESET：实测 RESET 后 GUC 为空串 ''，
+        // current_tenant_id() 的 ''::BIGINT 会抛异常；置 0 是合法且 fail-closed 的空态。
+        // tenantId 是 long，不存在注入面。
         return jdbcTemplate.execute((ConnectionCallback<List<CompensationRow>>) conn -> {
             try (Statement stmt = conn.createStatement()) {
                 stmt.execute("SET app.tenant_id = " + tenantId);
@@ -222,9 +224,9 @@ public class DocumentPipelineCompensation implements ApplicationRunner {
                 return rows;
             } finally {
                 try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("RESET app.tenant_id");
+                    stmt.execute("SET app.tenant_id = 0");
                 } catch (SQLException e) {
-                    log.warn("补偿连接 RESET app.tenant_id 失败，连接可能带着租户身份回到连接池 | schema={}", schema, e);
+                    log.warn("补偿连接重置 app.tenant_id=0 失败，连接可能带着租户身份回到连接池 | schema={}", schema, e);
                 }
             }
         });

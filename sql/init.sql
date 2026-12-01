@@ -336,6 +336,9 @@ $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION current_tenant_id() RETURNS BIGINT AS $$
 BEGIN
-    RETURN COALESCE(current_setting('app.tenant_id', true)::BIGINT, 0);
+    -- RESET app.tenant_id / SET LOCAL 事务结束后 GUC 是空串 '' 而非 NULL，
+    -- 直接 ::BIGINT 会抛 "invalid input syntax for type bigint"，导致所有 RLS 查询 500。
+    -- NULLIF 把空串折成 NULL，再 COALESCE 落到 0（fail-closed：看不到任何租户行，但不报错）。
+    RETURN COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::BIGINT, 0);
 END;
 $$ LANGUAGE plpgsql STABLE;

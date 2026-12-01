@@ -38,6 +38,7 @@
 | V7__workflow_definition.sql | 2026-10-27 | 全部 `tenant_*`（`workflow_definition` 表 + 两列） | ✅ 是 |
 | V8__transfer_tenant_table_ownership.sql | 2026-11-05 | 全部 `tenant_*`（业务表属主 postgres → company_rag_app） | ❌ 必须手工（且只需执行一次） |
 | V9__workflow_instance_idempotency_key.sql | 2026-11-27 | 全部 `tenant_*`（`workflow_instance` 幂等键列 + 部分唯一索引） | ✅ 是 |
+| V10__harden_current_tenant_id.sql | 2026-12-01 | `public.current_tenant_id()` 空串加固 | ❌ 必须手工（存量库函数不会随 init.sql 更新） |
 
 ### V1__fix_tenant_isolation_security.sql
 
@@ -131,6 +132,7 @@ psql -h localhost -U postgres -d company_rag -f V4__rag_etl_pipeline.sql
 psql -h localhost -U postgres -d company_rag -f V5__document_publish_approval.sql
 psql -h localhost -U postgres -d company_rag -f V6__document_approval_readability.sql
 psql -h localhost -U postgres -d company_rag -f V7__workflow_definition.sql
+psql -h localhost -U postgres -d company_rag -f V10__harden_current_tenant_id.sql
 ```
 
 顺序不能调换，尤其注意：
@@ -188,6 +190,8 @@ psql -h localhost -U postgres -d company_rag -f V2__fix_database_query_tool_cros
 # ... 依此类推到 V7
 # V8 在应用首启建完租户 schema 后执行一次
 psql -h localhost -U postgres -d company_rag -f V8__transfer_tenant_table_ownership.sql
+# V10 加固 current_tenant_id()，存量库必须手工执行（init.sql 不会自动重跑）
+psql -h localhost -U postgres -d company_rag -f V10__harden_current_tenant_id.sql
 ```
 
 ## 验证执行结果
@@ -232,6 +236,14 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname LIKE 'tenant\_%'
   AND c.relkind = 'r'
   AND pg_get_userbyid(c.relowner) <> 'company_rag_app';
+
+-- V10：函数体应包含 NULLIF（返回 1 行）
+SELECT pg_get_functiondef('public.current_tenant_id()'::regprocedure) LIKE '%NULLIF%' AS hardened
+FROM pg_proc LIMIT 1;
+-- 或直接实测空串折 0（期望返回 0，不报错）
+SET app.tenant_id = '';
+SELECT current_tenant_id();
+RESET app.tenant_id;
 ```
 
 ## 已知缺口（全新环境会踩，尚未修复）

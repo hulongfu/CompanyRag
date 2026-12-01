@@ -108,8 +108,8 @@ class DocumentPipelineCompensationTest {
         ArgumentCaptor<String> executeSql = ArgumentCaptor.forClass(String.class);
         verify(stmt, org.mockito.Mockito.atLeastOnce()).execute(executeSql.capture());
         assertThat(executeSql.getAllValues()).contains("SET app.tenant_id = " + TENANT_ID);
-        // 连接归还池前必须 RESET，否则租户身份随连接泄漏给后续请求
-        assertThat(executeSql.getAllValues()).contains("RESET app.tenant_id");
+        // 连接归还池前必须显式置 0（不能用 RESET，RESET 后 GUC 为空串会导致 current_tenant_id() 抛异常）
+        assertThat(executeSql.getAllValues()).contains("SET app.tenant_id = 0");
 
         // §4.6 约束：分流依赖 publish_status，必须联表带出
         ArgumentCaptor<String> querySql = ArgumentCaptor.forClass(String.class);

@@ -228,9 +228,11 @@ public class DocumentPublishingSelfHealer {
     }
 
     /**
-     * 在「已 SET app.tenant_id」的同一连接上执行动作，finally RESET。
+     * 在「已 SET app.tenant_id」的同一连接上执行动作，finally 显式置 0。
      * RLS 下同启动补偿：不设租户身份则 current_tenant_id()=0，查询恒空、更新恒 0 行，自愈静默失效；
-     * 不 RESET 则租户身份随连接归还污染其他请求。taskId 是 UUID、tenantId 是 long，无注入面。
+     * 不清理则租户身份随连接归还污染其他请求。用 SET 0 而非 RESET：实测 RESET 后 GUC 为空串 ''，
+     * current_tenant_id() 的 ''::BIGINT 会抛异常；置 0 是合法且 fail-closed 的空态。
+     * taskId 是 UUID、tenantId 是 long，无注入面。
      */
     private <T> T onTenantConnection(Long tenantId, TenantAction<T> action) {
         return jdbcTemplate.execute((ConnectionCallback<T>) conn -> {
@@ -241,9 +243,9 @@ public class DocumentPublishingSelfHealer {
                 return action.apply(conn);
             } finally {
                 try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("RESET app.tenant_id");
+                    stmt.execute("SET app.tenant_id = 0");
                 } catch (SQLException e) {
-                    log.warn("自愈连接 RESET app.tenant_id 失败，连接可能带着租户身份回到连接池 | tenantId={}",
+                    log.warn("自愈连接重置 app.tenant_id=0 失败，连接可能带着租户身份回到连接池 | tenantId={}",
                             tenantId, e);
                 }
             }
