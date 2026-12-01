@@ -20,7 +20,10 @@
 <div id="app">
     <header class="app-header">
         <h1>📚 CompanyRag - 文档管理</h1>
-        <button class="hdr-btn" @click="goBack">← 返回</button>
+        <div>
+            <button class="hdr-btn" @click="refreshDocs" title="重新拉取列表并清除「状态未知」">🔄 刷新</button>
+            <button class="hdr-btn" @click="goBack">← 返回</button>
+        </div>
     </header>
     <div class="container">
         <div class="doc-table">
@@ -36,7 +39,10 @@
                 <el-table-column prop="chunkCount" label="切分块数" width="100"></el-table-column>
                 <el-table-column prop="status" label="状态" width="110">
                     <template #default="scope">
-                        <el-tooltip v-if="scope.row.errorStep" :content="scope.row.errorMsg ? (scope.row.errorStep + '：' + scope.row.errorMsg) : scope.row.errorStep"
+                        <!-- 触顶后不再跟踪该任务：必须与「解析中」区分，否则用户以为还在处理 -->
+                        <el-tag v-if="isStale(scope.row.taskId, staleTaskIds)" type="info" size="small"
+                                title="已停止自动刷新，点击「🔄 刷新」查看最新状态">状态未知</el-tag>
+                        <el-tooltip v-else-if="scope.row.errorStep" :content="scope.row.errorMsg ? (scope.row.errorStep + '：' + scope.row.errorMsg) : scope.row.errorStep"
                                     placement="top" :show-after="300">
                             <el-tag :type="statusTagType(scope.row)" size="small">{{ statusText(scope.row) }}</el-tag>
                         </el-tooltip>
@@ -64,7 +70,9 @@
                             @click="retryTask(scope.row)">重跑</el-button>
                         <el-button v-if="isAdmin && scope.row.publishStatus === 'PUBLISHED'" size="small"
                             type="warning" text @click="unpublishDoc(scope.row)">下架</el-button>
-                        <el-button size="small" type="danger" text @click="deleteDoc(scope.row.id)">删除</el-button>
+                        <!-- 删除不可恢复：必须与聊天页同口径，viewer 不渲染入口 -->
+                        <el-button v-if="role !== 'viewer'" size="small" type="danger" text
+                            @click="deleteDoc(scope.row)">删除</el-button>
                     </template>
                 </el-table-column>
             </el-table>
@@ -108,7 +116,15 @@ createApp({
         // ==== [FRONTEND-PURE-START] 文档管道状态纯判定函数（frontend-tests 用同一份源码做断言，勿移动/删除本行锚点）====
         // ---- 文档管道状态判定（两页逐字一致，仅 DOC_STATUS_PAGE_TAG 值不同）----
         const DOC_STATUS_PAGE_TAG = 'documents';
-        const DOC_POLL_MAX_ATTEMPTS = 100;
+        // 3s 一次；600 ≈ 30 分钟。上限只是兜底，触顶后必须提示+立即刷新，不得静默放弃（见 tickPoll）
+        const DOC_POLL_MAX_ATTEMPTS = 600;
+        // 触顶提示要同时说清「已停止自动刷新」与「需要手动刷新」；只说「未更新」用户会继续干等
+        const DOC_POLL_GIVE_UP_TEXT = '已停止自动刷新（等待超过 30 分钟），请点击刷新查看最新状态';
+        function pollExceeded(attempts) { return attempts >= DOC_POLL_MAX_ATTEMPTS; }
+        // 触顶后该 task 不再轮询：行内必须与「解析中」区分，否则用户以为还在处理
+        function isStale(taskId, staleIds) {
+            return !!taskId && !!staleIds && staleIds.has(String(taskId));
+        }
         // /status 返回 PipelineStatusVO（字段 status），/list 返回 DocumentStatusVO（字段 pipelineStatus）。
         // 统一在轮询路径转成标准形状；绝不把 Document.status（0/1/2/-1）当管道态。
         function adaptStatus(res, taskId) {
@@ -166,6 +182,16 @@ createApp({
         const activeTasks = ref(new Map());
         const pollTimer = ref(null);
         const attemptCounts = ref(new Map());
+        // 轮询触顶后进入「状态未知」集合：只影响展示，真实数据仍以 /list 为准
+        const staleTaskIds = ref(new Set());
+        function markStale(taskId) {
+            staleTaskIds.value = new Set(staleTaskIds.value).add(String(taskId));
+        }
+        function clearStale(taskId) {
+            const next = new Set(staleTaskIds.value);
+            next.delete(String(taskId));
+            staleTaskIds.value = next;
+        }
 
         function stopPolling() {
             if (pollTimer.value !== null) { clearInterval(pollTimer.value); pollTimer.value = null; }
@@ -198,10 +224,14 @@ createApp({
                 }
                 const attempts = (attemptCounts.value.get(entry.taskId) || 0) + 1;
                 attemptCounts.value = new Map(attemptCounts.value).set(entry.taskId, attempts);
-                if (attempts >= DOC_POLL_MAX_ATTEMPTS) {
+                if (pollExceeded(attempts)) {
                     const next = new Map(activeTasks.value);
                     next.delete(uid);
                     activeTasks.value = next;
+                    // 不能静默放弃：否则状态永久停在「解析中」，用户以为还在处理
+                    markStale(entry.taskId);
+                    ElementPlus.ElMessage.warning(DOC_POLL_GIVE_UP_TEXT);
+                    loadDocs();
                 }
             }
             if (!activeTasks.value.size) stopPolling();
@@ -214,6 +244,7 @@ createApp({
                 const json = await res.json();
                 if (json && json.code === 200) {
                     attemptCounts.value = new Map(attemptCounts.value).set(doc.taskId, 0);
+                    clearStale(doc.taskId);
                     loadDocs();
                     startPolling();
                 } else {
@@ -233,6 +264,8 @@ createApp({
                 let changed = false;
                 const next = new Map(activeTasks.value);
                 for (const doc of documents.value) {
+                    // 已触顶放弃的任务不再自动拉回轮询，否则「放弃」会被下一次刷新立刻撤销
+                    if (isStale(doc.taskId, staleTaskIds.value)) continue;
                     if (combineStatus(doc).poll && !next.has(String(doc.taskId))) {
                         next.set(String(doc.taskId), { taskId: doc.taskId, fileName: doc.fileName, status: null });
                         attemptCounts.value = new Map(attemptCounts.value).set(doc.taskId, 0);
@@ -241,6 +274,11 @@ createApp({
                 }
                 if (changed) { activeTasks.value = next; startPolling(); }
             }
+        }
+        // 用户主动刷新：清除「状态未知」标记，允许对仍未终态的任务重新跟踪
+        function refreshDocs() {
+            staleTaskIds.value = new Set();
+            loadDocs();
         }
         // 送审白名单：仅未发布/已拒绝/已过期可发起，其余状态由后端幂等兜底
         // EXPIRED 走独立的「重新送审」按钮，这里只判首次送审与驳回后重提
@@ -286,15 +324,30 @@ createApp({
             }
             loadDocs();
         }
-        async function deleteDoc(id) {
-            const res = await fetch('/api/document/' + id, { method: 'DELETE', headers: authHeaders() });
-            const json = await res.json().catch(() => ({ code: res.status }));
-            // 删除保护会返回 409（待审批/生效中/已上架/已过期禁删），必须回显后端理由，
-            // 否则一律提示「已删除」会让用户以为删除成功
-            if (json.code === 200) {
-                ElementPlus.ElMessage.success('已删除');
-            } else {
-                ElementPlus.ElMessage.error(json.msg || ('删除失败（' + json.code + '）'));
+        async function deleteDoc(row) {
+            // 删除不可恢复：与聊天页同口径先二次确认，取消时静默返回，绝不发请求
+            const label = row && row.fileName ? '「' + row.fileName + '」' : '该文档';
+            try {
+                await ElementPlus.ElMessageBox.confirm(
+                    '确定要删除' + label + '吗？删除后不可恢复。',
+                    '删除确认',
+                    { confirmButtonText: '确定删除', cancelButtonText: '取消', type: 'warning' }
+                );
+            } catch {
+                return; // 用户取消：静默返回，不发请求
+            }
+            try {
+                const res = await fetch('/api/document/' + row.id, { method: 'DELETE', headers: authHeaders() });
+                const json = await res.json().catch(() => ({ code: res.status }));
+                // 删除保护会返回 409（待审批/生效中/已上架/已过期禁删），必须回显后端理由，
+                // 否则一律提示「已删除」会让用户以为删除成功
+                if (json.code === 200) {
+                    ElementPlus.ElMessage.success('已删除');
+                } else {
+                    ElementPlus.ElMessage.error(json.msg || ('删除失败（' + json.code + '）'));
+                }
+            } catch (e) {
+                ElementPlus.ElMessage.error('删除失败：' + ((e && e.message) || '网络异常'));
             }
             loadDocs();
         }
@@ -303,9 +356,10 @@ createApp({
         const expiredCount = computed(() => documents.value.filter(d => d.publishStatus === 'EXPIRED').length);
         onMounted(loadDocs);
         onUnmounted(() => { stopPolling(); document.removeEventListener('visibilitychange', onVisibilityChange); });
-        return { documents, fmtSize, deleteDoc, goBack, publishStatusText, publishStatusTagType,
+        return { documents, fmtSize, deleteDoc, goBack, refreshDocs, publishStatusText, publishStatusTagType,
                  canSubmit, submitApproval, isAdmin, unpublishDoc, expiredCount,
-                 role, retryTask, statusText, statusTagType, combineStatus, canRetry, adaptStatus };
+                 role, retryTask, statusText, statusTagType, combineStatus, canRetry, adaptStatus,
+                 staleTaskIds, isStale };
     }
 }).use(ElementPlus).mount('#app');
 </script>
