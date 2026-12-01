@@ -19,6 +19,9 @@ export const DOCUMENTS_HTML_PATH = join(
 export const DOC_STATUS_EXPORTED = [
     'DOC_STATUS_PAGE_TAG',
     'DOC_POLL_MAX_ATTEMPTS',
+    'DOC_POLL_GIVE_UP_TEXT',
+    'pollExceeded',
+    'isStale',
     'adaptStatus',
     'combineStatus',
     'isTerminal',

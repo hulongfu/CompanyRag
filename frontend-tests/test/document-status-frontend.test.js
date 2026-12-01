@@ -62,8 +62,10 @@ for (const [name, html] of PAGES) {
         assert.equal(fns.canRetry({ pipelineStatus: 'FAILED', taskId: null }, 'admin'), false);
     });
 
-    test(`${name}: 轮询上限常量为 100`, () => {
-        assert.equal(fns.DOC_POLL_MAX_ATTEMPTS, 100);
+    test(`${name}: 轮询上限为 600 次（3s × 600 ≈ 30 分钟）`, () => {
+        // 上限只用于兜底：5 分钟对大文档（解析+切分+向量化）明显不够，
+        // 触顶后的提示与「状态未知」标识由 doc-actions-guards.test.js 覆盖。
+        assert.equal(fns.DOC_POLL_MAX_ATTEMPTS, 600);
     });
 
     test(`${name}: /status 响应必须经 adaptStatus 适配`, () => {
