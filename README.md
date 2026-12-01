@@ -108,11 +108,11 @@
 
 ### 📄 文档管理页（`/documents`）
 - **入口**：该页**没有首页顶栏按钮**，需直达 URL 或从审批中心页的「文档管理」跳转进入。首页侧栏另有轻量文档列表（用于选库对话），功能不及本页完整。
-- **列表**：分页展示本租户文档，同时呈现两个互不替代的状态——ETL 处理进度（`status`：处理中 / 已完成）与发布状态（`publish_status`：NONE / PENDING_APPROVAL / PUBLISHING / PUBLISHED / REJECTED / EXPIRED）。上传解析进度看前者，能否被检索命中看后者。
+- **列表**：`GET /api/document/page?page=&size=&keyword=&pipelineStatus=&publishStatus=` 服务端分页 + 筛选（项目未启用 MyBatis-Plus 分页插件，由 Service 手写 LIMIT/OFFSET + count）。页面提供文件名搜索、处理状态与发布状态筛选、分页控件。`/api/document/list` 仍保留全量返回，供首页侧栏轮询与管理后台统计使用。同时呈现两个互不替代的状态——ETL 处理进度（`status`：处理中 / 已完成）与发布状态（`publish_status`：NONE / PENDING_APPROVAL / PUBLISHING / PUBLISHED / REJECTED / EXPIRED）。上传解析进度看前者，能否被检索命中看后者。首页侧栏只做本地搜索并最多渲染 20 条，全量 `documents` 保留在内存以维持后台任务轮询。
 - **送审发布**：`POST /api/document/{id}/publish-approval`，仅当当前 `publish_status` 允许送审时按钮才出现（前端按状态判定）。审批模式（`publish.approval.enabled=true`）下进入「发布审批」流程；免审模式下走全流程直接生效。
 - **下架**：仅 admin 且文档为 `PUBLISHED` 时可见，`POST /api/document/{id}/unpublish?reason=...`。
 - **删除**：`DELETE /api/document/{id}`。
-- **失败补跑**：页面无按钮，用接口 `POST /api/document/{taskId}/retry-step`（admin/user）。卡在「处理中 / 生效中」的排查见「常见问题排查 → 6」。
+- **失败补跑**：状态为 FAILED 且有 `taskId` 的文档显示「重跑」按钮（viewer 不可见），调 `POST /api/document/{taskId}/retry-step`；重跑成功后自动清除「状态未知」并恢复轮询。直接调接口的写法同样有效（admin/user）。卡在「处理中 / 生效中」的排查见「常见问题排查 → 6」。
 
 ### 👤 用户管理（管理员专属）
 - **多租户关联**：用户可以关联多个租户（通过 `sys_user_tenant_rel` 表多对多关联）

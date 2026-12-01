@@ -2,6 +2,7 @@ package com.company.rag.web.controller;
 
 import com.company.rag.common.annotation.AuditLog;
 import com.company.rag.common.model.R;
+import com.company.rag.document.pipeline.DocumentPageVO;
 import com.company.rag.document.pipeline.DocumentPipelineService;
 import com.company.rag.document.pipeline.DocumentStatusVO;
 import com.company.rag.document.pipeline.PipelineStatusVO;
@@ -72,6 +73,25 @@ public class DocumentController {
         Long tenantId = requireTenantId();
         List<DocumentStatusVO> result = documentPipelineService.listStatuses(tenantId);
         result.forEach(this::applyErrorMsgPolicy);
+        return R.ok(result);
+    }
+
+    /**
+     * 文档列表分页 + 筛选。保留 /list 不改动（admin 统计依赖其全量返回）。
+     * 错误文案脱敏策略与 /list、/status 完全一致。
+     */
+    @GetMapping("/page")
+    @PreAuthorize("hasAnyRole('ADMIN', 'USER', 'VIEWER')")
+    public R<DocumentPageVO> page(
+            @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "20") int size,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String pipelineStatus,
+            @RequestParam(required = false) String publishStatus) {
+        Long tenantId = requireTenantId();
+        DocumentPageVO result = documentPipelineService.pageStatuses(
+                tenantId, page, size, keyword, pipelineStatus, publishStatus);
+        result.getRecords().forEach(this::applyErrorMsgPolicy);
         return R.ok(result);
     }
 

@@ -352,6 +352,7 @@
 </div>
 <script src="/vendor/vue.global.prod.min.js"></script>
 <script src="/vendor/element-plus.full.min.js"></script>
+<script src="/auth-client.js"></script>
 <script>
 const { createApp, ref, reactive, onMounted, onUnmounted } = Vue;
 createApp({
@@ -401,12 +402,8 @@ createApp({
         // ---------- 工具审批（/api/tool-approval，返回 R<T>） ----------
         async function toolRequest(url, options = {}) {
             try {
-                const res = await fetch(url, { ...options, headers: authHeaders(options.headers) });
-                if (res.status === 401) {
-                    ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                    window.location.href = '/login';
-                    return null;
-                }
+                const res = await AuthClient.apiFetch(url, { ...options, headers: authHeaders(options.headers) });
+                if (res.status === 401) return null; // 续期失败已由 AuthClient 跳登录
                 const json = await res.json();
                 if (res.status === 403) {
                     ElementPlus.ElMessage.error(json && json.msg ? json.msg : '无权限执行该操作');
@@ -567,17 +564,13 @@ createApp({
         async function docCall(url, options, okFn) {
             let res, json;
             try {
-                res = await fetch(url, { headers: authHeaders(), ...options });
+                res = await AuthClient.apiFetch(url, { headers: authHeaders(), ...options });
                 json = await res.json().catch(() => null);
             } catch (e) {
                 ElementPlus.ElMessage.error('网络请求失败');
                 return false;
             }
-            if (res.status === 401) {
-                ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                window.location.href = '/login';
-                return false;
-            }
+            if (res.status === 401) return false; // 续期失败已由 AuthClient 跳登录
             if (res.status === 403) {
                 ElementPlus.ElMessage.error((json && json.msg) || '当前账号无审批权限（需 manager 或 admin 角色）');
                 return false;
@@ -602,7 +595,7 @@ createApp({
             doc.loading = true;
             flow.loading = true;
             try {
-                const res = await fetch('/api/approvals', { headers: authHeaders() });
+                const res = await AuthClient.apiFetch('/api/approvals', { headers: authHeaders() });
                 if (res.ok) {
                     const data = await res.json();
                     const rows = Array.isArray(data) ? data : [];
@@ -611,7 +604,7 @@ createApp({
                     loadDocNames();
                     loadFlowGraphs();
                 } else if (res.status === 401) {
-                    window.location.href = '/login';
+                    // 续期失败已由 AuthClient 跳登录，这里不再重复赋值 href
                 }
             } catch (e) { console.error('加载待审批列表失败', e); }
             finally { doc.loading = false; flow.loading = false; }
@@ -623,7 +616,7 @@ createApp({
             if (!missing.length) return;
             await Promise.all(missing.map(async id => {
                 try {
-                    const res = await fetch('/api/workflow/' + id, { headers: authHeaders() });
+                    const res = await AuthClient.apiFetch('/api/workflow/' + id, { headers: authHeaders() });
                     if (res.ok) {
                         const j = await res.json();
                         if (j && j.graphId) instGraph.value = { ...instGraph.value, [id]: j.graphId };
@@ -637,7 +630,7 @@ createApp({
             const need = Object.values(instGraph.value).filter(g => g && defNames.value[g] == null);
             if (!need.length) return;
             try {
-                const res = await fetch('/api/workflow/definitions?page=1&size=200', { headers: authHeaders() });
+                const res = await AuthClient.apiFetch('/api/workflow/definitions?page=1&size=200', { headers: authHeaders() });
                 const json = await res.json();
                 const records = json && json.data && Array.isArray(json.data.records) ? json.data.records : [];
                 const m = {};
@@ -666,7 +659,7 @@ createApp({
             flow.detailVisible = true;
             flow.detailLoading = true;
             try {
-                const res = await fetch('/api/workflow/' + row.instanceId, { headers: authHeaders() });
+                const res = await AuthClient.apiFetch('/api/workflow/' + row.instanceId, { headers: authHeaders() });
                 const json = await res.json().catch(() => null);
                 if (res.ok && json) flow.detailStatus = json;
             } catch (e) {
@@ -707,7 +700,7 @@ createApp({
         // 名称映射只在待办列表变化时刷新一次，不阻塞主表格渲染
         async function loadDocNames() {
             try {
-                const res = await fetch('/api/document/list', { headers: authHeaders() });
+                const res = await AuthClient.apiFetch('/api/document/list', { headers: authHeaders() });
                 const json = await res.json();
                 if (json && json.code === 200 && Array.isArray(json.data)) {
                     const m = {};
@@ -729,7 +722,7 @@ createApp({
             doc.detailVisible = true;
             doc.detailLoading = true;
             try {
-                const res = await fetch('/api/document/' + id, { headers: authHeaders() });
+                const res = await AuthClient.apiFetch('/api/document/' + id, { headers: authHeaders() });
                 const json = await res.json().catch(() => null);
                 if (res.ok && json && json.code === 200) {
                     doc.detail = json.data;
@@ -792,7 +785,7 @@ createApp({
                 if (historyDocId.value && /^\d+$/.test(historyDocId.value)) params.set('documentId', historyDocId.value);
                 params.set('page', page || 1);
                 params.set('size', history.size);
-                const res = await fetch('/api/approvals/history?' + params.toString(), { headers: authHeaders() });
+                const res = await AuthClient.apiFetch('/api/approvals/history?' + params.toString(), { headers: authHeaders() });
                 const json = await res.json();
                 if (json && json.code === 200 && json.data) {
                     history.items = json.data.items || [];

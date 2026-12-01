@@ -33,6 +33,19 @@ public interface DocumentPipelineService {
     List<DocumentStatusVO> listStatuses(Long tenantId);
 
     /**
+     * 文档列表分页 + 筛选视图。与 {@link #listStatuses(Long)} 共用同一套状态装配逻辑，
+     * 仅查询范围不同（LIMIT/OFFSET 由 Service 手写，项目未启用分页插件）。
+     *
+     * @param page           页码，从 1 开始；小于 1 回落为 1
+     * @param size           每页条数；大于 200 收敛到 200，防一次拉全表
+     * @param keyword        文件名模糊匹配，空白视为不过滤
+     * @param pipelineStatus 管道状态精确匹配（null/空白视为不过滤）
+     * @param publishStatus  发布审批态精确匹配（null/空白视为不过滤）
+     */
+    DocumentPageVO pageStatuses(Long tenantId, int page, int size,
+                                String keyword, String pipelineStatus, String publishStatus);
+
+    /**
      * 失败补跑：仅 FAILED 状态可重跑，幂等重放整条管道（已成功的 chunk/向量跳过）。
      *
      * @throws IllegalStateException 非 FAILED 或不属于当前租户时

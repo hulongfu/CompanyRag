@@ -38,6 +38,7 @@
 <script src="/vendor/vue.global.prod.min.js"></script>
 <script src="/vendor/element-plus.full.min.js"></script>
 <script src="/vendor/element-plus-icons.global.min.js"></script>
+<script src="/auth-client.js"></script>
 <script>
 const { createApp, ref, onMounted } = Vue;
 createApp({
@@ -55,8 +56,8 @@ createApp({
             try {
                 const tenantId = localStorage.getItem('currentTenantId') || '1';
                 const [docRes, tenantRes] = await Promise.all([
-                    fetch('/api/document/list?tenantId=' + encodeURIComponent(tenantId), { headers: authHeaders() }),
-                    fetch('/api/tenant/list', { headers: authHeaders() })
+                    AuthClient.apiFetch('/api/document/list?tenantId=' + encodeURIComponent(tenantId), { headers: authHeaders() }),
+                    AuthClient.apiFetch('/api/tenant/list', { headers: authHeaders() })
                 ]);
                 const docJson = await docRes.json();
                 if (docJson && docJson.code === 200) {

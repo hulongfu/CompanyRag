@@ -24,6 +24,7 @@ import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -135,6 +136,11 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
                 new QueryWrapper<Document>()
                         .eq("tenant_id", tenantId)
                         .orderByDesc("create_time"));
+        return assembleStatuses(docs, tenantId);
+    }
+
+    /** 文档 → 状态视图装配：listStatuses 与分页接口共用，避免两套口径漂移。 */
+    private List<DocumentStatusVO> assembleStatuses(List<Document> docs, Long tenantId) {
         // 空集合守卫：MP 3.5.9 的 in(empty) 会生成 IN ()，PostgreSQL 直接语法错误
         if (docs == null || docs.isEmpty()) {
             return Collections.emptyList();
@@ -177,6 +183,55 @@ public class DocumentPipelineServiceImpl implements DocumentPipelineService {
             }
             return vo;
         }).toList();
+    }
+
+    @Override
+    public DocumentPageVO pageStatuses(Long tenantId, int page, int size,
+                                       String keyword, String pipelineStatus, String publishStatus) {
+        int safePage = Math.max(page, 1);
+        int safeSize = Math.min(Math.max(size, 1), 200);
+        int offset = (safePage - 1) * safeSize;
+
+        // 管道状态在 state 表，先按状态筛出文档 ID（distinct 防表上重复记录放大分页）
+        List<Long> pipelineMatchedIds = null;
+        if (pipelineStatus != null && !pipelineStatus.isBlank()) {
+            pipelineMatchedIds = stateMapper.selectList(
+                            new QueryWrapper<DocumentPipelineState>()
+                                    .eq("tenant_id", tenantId)
+                                    .eq("status", pipelineStatus.trim()))
+                    .stream()
+                    .map(DocumentPipelineState::getDocumentId)
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .toList();
+            if (pipelineMatchedIds.isEmpty()) {
+                return new DocumentPageVO(Collections.emptyList(), 0, safePage, safeSize);
+            }
+        }
+
+        Long total = documentMapper.selectCount(
+                buildDocumentQuery(tenantId, keyword, publishStatus, pipelineMatchedIds));
+        if (total == null || total == 0L) {
+            return new DocumentPageVO(Collections.emptyList(), 0, safePage, safeSize);
+        }
+
+        // 项目未注册 PaginationInnerInterceptor，必须手写 LIMIT/OFFSET；
+        // safePage/safeSize 已收敛为 int，无 SQL 注入面
+        List<Document> docs = documentMapper.selectList(
+                buildDocumentQuery(tenantId, keyword, publishStatus, pipelineMatchedIds)
+                        .orderByDesc("create_time")
+                        .last("LIMIT " + safeSize + " OFFSET " + offset));
+        return new DocumentPageVO(assembleStatuses(docs, tenantId), total, safePage, safeSize);
+    }
+
+    /** count 与列表共用同一 WHERE 基，否则分页总数与记录对不上。 */
+    private QueryWrapper<Document> buildDocumentQuery(Long tenantId, String keyword,
+                                                      String publishStatus, List<Long> pipelineMatchedIds) {
+        QueryWrapper<Document> q = new QueryWrapper<Document>().eq("tenant_id", tenantId);
+        if (keyword != null && !keyword.isBlank()) q.like("file_name", keyword.trim());
+        if (publishStatus != null && !publishStatus.isBlank()) q.eq("publish_status", publishStatus.trim());
+        if (pipelineMatchedIds != null) q.in("id", pipelineMatchedIds);
+        return q;
     }
 
     @Override

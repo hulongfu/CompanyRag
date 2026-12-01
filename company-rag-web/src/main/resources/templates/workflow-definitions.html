@@ -109,6 +109,7 @@
 <script src="/vendor/vue.global.prod.min.js"></script>
 <script src="/vendor/element-plus.full.min.js"></script>
 <script src="/vendor/element-plus-icons.global.min.js"></script>
+<script src="/auth-client.js"></script>
 <script>
 const { createApp, ref, onMounted } = Vue;
 createApp({
@@ -134,7 +135,7 @@ createApp({
         async function load() {
             loading.value = true;
             try {
-                const res = await fetch('/api/workflow/definitions?page=' + current.value + '&size=' + size.value,
+                const res = await AuthClient.apiFetch('/api/workflow/definitions?page=' + current.value + '&size=' + size.value,
                     { headers: authHeaders() });
                 const json = await res.json();
                 if (json.code === 200 && json.data) {
@@ -217,7 +218,7 @@ createApp({
                 const url = isCreate.value
                     ? '/api/workflow/definitions'
                     : '/api/workflow/definitions/' + encodeURIComponent(form.value.graphId);
-                const res = await fetch(url, {
+                const res = await AuthClient.apiFetch(url, {
                     method: isCreate.value ? 'POST' : 'PUT',
                     headers: authHeaders(),
                     body: JSON.stringify(form.value)
@@ -237,7 +238,7 @@ createApp({
             }
         }
         async function toggle(row) {
-            const res = await fetch('/api/workflow/definitions/' + encodeURIComponent(row.graphId) + '/toggle',
+            const res = await AuthClient.apiFetch('/api/workflow/definitions/' + encodeURIComponent(row.graphId) + '/toggle',
                 { method: 'POST', headers: authHeaders() });
             const json = await res.json();
             if (json.code === 200) {
@@ -253,7 +254,7 @@ createApp({
                     '删除「' + (row.name || row.graphId) + '」后该工作流将不再可选，确认删除？', '删除确认',
                     { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' });
             } catch (e) { return; }
-            const res = await fetch('/api/workflow/definitions/' + encodeURIComponent(row.graphId),
+            const res = await AuthClient.apiFetch('/api/workflow/definitions/' + encodeURIComponent(row.graphId),
                 { method: 'DELETE', headers: authHeaders() });
             const json = await res.json();
             if (json.code === 200) {

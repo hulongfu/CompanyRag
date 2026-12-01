@@ -10,6 +10,7 @@
     <script src="/vendor/element-plus.full.min.js"></script>
     <!-- Element Plus Icons 使用独立的包 -->
     <script src="/vendor/element-plus-icons.global.min.js"></script>
+    <script src="/auth-client.js"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         html, body { overflow-x: hidden; width: 100%; }
@@ -436,11 +437,15 @@
                 <h3>📄 知识库文档</h3>
                 <el-button size="small" circle @click="refreshDocuments" title="刷新列表并清除「状态未知」">🔄</el-button>
             </div>
+            <!-- 侧栏只展示搜索命中的前 20 条；documents 本身保持全量，轮询依赖其中所有 taskId -->
+            <div style="padding:4px 12px 8px;">
+                <el-input v-model="docSearch" size="small" clearable placeholder="搜索文件名（最多显示 20 条）"></el-input>
+            </div>
             <div class="doc-list">
-                <div v-if="documents.length === 0" class="empty-state" style="height:200px;">
-                    <p style="font-size:13px;">暂无文档，请上传</p>
+                <div v-if="visibleDocuments.length === 0" class="empty-state" style="height:200px;">
+                    <p style="font-size:13px;">{{ docSearch ? '没有匹配的文档' : '暂无文档，请上传' }}</p>
                 </div>
-                <div v-for="doc in documents" :key="doc.id" class="doc-item"
+                <div v-for="doc in visibleDocuments" :key="doc.id" class="doc-item"
                      :class="{ active: selectedDocId === doc.id }"
                      @click="selectedDocId = doc.id">
                     <span class="doc-icon">📄</span>
@@ -640,6 +645,15 @@ createApp({
         const userInput = ref('');
         const isLoading = ref(false);
         const documents = ref([]);
+        // 侧栏搜索与渲染上限：documents 保持全量（轮询靠其中的 taskId 跟踪后台任务），
+        // 只在此处做展示层过滤；真正的文件名搜索与分页在 /documents 页走服务端。
+        const docSearch = ref('');
+        const visibleDocuments = computed(() => {
+            const kw = String(docSearch.value || '').trim().toLowerCase();
+            const all = documents.value || [];
+            const matched = kw ? all.filter(d => String(d.fileName || '').toLowerCase().includes(kw)) : all;
+            return matched.slice(0, 20);
+        });
         const selectedDocId = ref(null);
         const showUpload = ref(false);
         const showMetrics = ref(false);
@@ -710,31 +724,19 @@ createApp({
             return headers;
         }
 
-        // 统一的 API 请求包装函数，自动添加认证头和租户ID，处理 401 认证失败
+        // 统一请求包装：鉴权头与 401 静默续期交给共享 AuthClient，本函数维持「返回已解析 json」
+        // 的原有语义给调用方。HTTP 401 时 apiFetch 已先刷新重试，仍失败才跳登录。
         async function apiRequest(url, options = {}) {
             try {
-                // 自动添加认证头
-                if (!options.headers) options.headers = {};
-                if (!options.headers['X-Tenant-Id']) {
-                    options.headers['X-Tenant-Id'] = currentTenantId.value;
-                }
-                var token = localStorage.getItem('token');
-                if (token && !options.headers['Authorization']) {
-                    options.headers['Authorization'] = 'Bearer ' + token;
-                }
-
-                const res = await fetch(url, options);
-                // 如果是 401，说明未认证或 Token 过期，跳转到登录页
-                if (res.status === 401) {
-                    ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                    window.location.href = '/login';
-                    return null;
-                }
+                const res = await AuthClient.apiFetch(url, {
+                    ...options,
+                    headers: { 'X-Tenant-Id': currentTenantId.value, ...(options.headers || {}) }
+                });
+                if (!res || res.status === 401) return null; // 续期失败已由 AuthClient 跳登录
                 const json = await res.json();
-                // 如果响应体中 code 为 401，也跳转到登录页
+                // 少数接口把未认证放在业务码里（HTTP 200 / code=401），统一走兜底
                 if (json && json.code === 401) {
-                    ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                    window.location.href = '/login';
+                    AuthClient.forceLogout('登录已过期，请重新登录');
                     return null;
                 }
                 return json;
@@ -1116,10 +1118,8 @@ createApp({
                 'Accept': 'text/event-stream',
                 'X-Tenant-Id': currentTenantId.value
             };
-            const token = localStorage.getItem('token');
-            if (token) headers['Authorization'] = 'Bearer ' + token;
-
-            const res = await fetch('/api/chat/stream', {
+            // 401 由 AuthClient 静默续期后重发；SSE 响应体尚未消费，重发安全
+            const res = await AuthClient.apiFetch('/api/chat/stream', {
                 method: 'POST',
                 headers: headers,
                 body: JSON.stringify({
@@ -1133,19 +1133,14 @@ createApp({
                 })
             });
 
-            if (res.status === 401) {
-                ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                window.location.href = '/login';
-                return { ok: false, fallback: false };
-            }
+            if (res.status === 401) return { ok: false, fallback: false }; // 续期失败已跳登录
 
             const contentType = res.headers.get('Content-Type') || '';
             if (contentType.indexOf('text/event-stream') < 0) {
                 // 建流前失败：统一响应体 R<T>。503 = 流式开关关闭 / 线程池满 / 熔断打开 → 降级阻塞端点
                 const json = await res.json().catch(() => null);
                 if (json && json.code === 401) {
-                    ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                    window.location.href = '/login';
+                    AuthClient.forceLogout('登录已过期，请重新登录');
                     return { ok: false, fallback: false };
                 }
                 const code = json && json.code ? json.code : res.status;
@@ -1211,26 +1206,20 @@ createApp({
                 'X-Tenant-Id': currentTenantId.value
             };
             const token = localStorage.getItem('token');
-            if (token) headers['Authorization'] = 'Bearer ' + token;
-
-            const res = await fetch('/api/chat/agent/resume', {
+            // 与 SSE 同链路：401 静默续期后重发
+            const res = await AuthClient.apiFetch('/api/chat/agent/resume', {
                 method: 'POST',
                 headers: headers,
                 body: JSON.stringify({ resumeThreadId: threadId })
             });
 
-            if (res.status === 401) {
-                ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                window.location.href = '/login';
-                return { ok: false, error: '登录已过期' };
-            }
+            if (res.status === 401) return { ok: false, error: '登录已过期' }; // 续期失败已跳登录
             const contentType = res.headers.get('Content-Type') || '';
             if (contentType.indexOf('text/event-stream') < 0) {
                 // 建流前失败（403 越权 / 503 繁忙 / 400 状态不允许）：统一响应体 R<T>，无降级路径
                 const json = await res.json().catch(() => null);
                 if (json && json.code === 401) {
-                    ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                    window.location.href = '/login';
+                    AuthClient.forceLogout('登录已过期，请重新登录');
                     return { ok: false, error: '登录已过期' };
                 }
                 return { ok: false, error: '续跑失败：' + ((json && json.msg) || ('HTTP ' + res.status)) };
@@ -2043,7 +2032,7 @@ createApp({
 
         return {
             messages, userInput, isLoading, documents, selectedDocId,
-            hasStreamingMessage,
+            docSearch, visibleDocuments, hasStreamingMessage,
             showUpload, showMetrics, currentTenantId, role, displayName, chatContainer,
             metrics, uploadUrl, uploadHeaders, formatSize, renderMarkdown, publishStatusText,
             sendMessage, loadDocuments, refreshDocuments, beforeUpload, onUploadSuccess, onUploadError, onUploadChange,

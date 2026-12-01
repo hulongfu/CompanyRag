@@ -292,6 +292,7 @@
 <script src="/vendor/vue.global.prod.min.js"></script>
 <script src="/vendor/element-plus.full.min.js"></script>
 <script src="/vendor/element-plus-icons.global.min.js"></script>
+<script src="/auth-client.js"></script>
 <script>
 const { createApp, ref, onMounted } = Vue;
 createApp({
@@ -402,12 +403,8 @@ createApp({
                 if (!options.headers['X-Tenant-Id']) options.headers['X-Tenant-Id'] = currentTenantId.value;
                 var token = localStorage.getItem('token');
                 if (token && !options.headers['Authorization']) options.headers['Authorization'] = 'Bearer ' + token;
-                const res = await fetch(url, options);
-                if (res.status === 401) {
-                    ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                    window.location.href = '/login';
-                    return null;
-                }
+                const res = await AuthClient.apiFetch(url, options);
+                if (res.status === 401) return null; // 续期失败已由 AuthClient 跳登录
                 const json = await res.json();
                 if (res.status === 403) {
                     ElementPlus.ElMessage.error(json && json.msg ? json.msg : '无权限执行该操作');

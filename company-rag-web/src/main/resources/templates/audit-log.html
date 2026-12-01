@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="/vendor/element-plus.css">
     <script src="/vendor/vue.global.prod.min.js"></script>
     <script src="/vendor/element-plus.full.min.js"></script>
+    <script src="/auth-client.js"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f7fa; height: 100vh; display: flex; flex-direction: column; }
@@ -187,16 +188,11 @@ createApp({
             if (!options.headers['Authorization']) {
                 options.headers['Authorization'] = 'Bearer ' + getToken();
             }
-            const res = await fetch(url, options);
-            if (res.status === 401) {
-                ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                window.location.href = '/login';
-                return null;
-            }
+            const res = await AuthClient.apiFetch(url, options);
+            if (res.status === 401) return null; // 续期失败已由 AuthClient 跳登录
             const json = await res.json();
             if (json && json.code === 401) {
-                ElementPlus.ElMessage.error('登录已过期，请重新登录');
-                window.location.href = '/login';
+                AuthClient.forceLogout('登录已过期，请重新登录');
                 return null;
             }
             if (json && json.code !== 200) {

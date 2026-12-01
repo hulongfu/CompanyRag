@@ -211,6 +211,14 @@ test('admin.html 不得残留空壳配置（保存按钮不发请求却提示成
     assert.doesNotMatch(adminHtml, /配置已保存/, '不得保留「假成功」提示');
 });
 
+test('documents.html 的用户提示必须统一走 Element Plus，不得用原生 alert', () => {
+    // 原生 alert 阻塞渲染线程，且与同页送审/下架/删除的 ElMessage 风格割裂
+    assert.doesNotMatch(documentsHtml, /window\.alert\(|\balert\(/,
+        '页面仍有原生 alert：重跑失败等提示应使用 ElementPlus.ElMessage');
+    assert.match(documentsHtml, /ElMessage\.error\('重跑失败：'/,
+        '重跑失败提示必须改用 ElMessage.error');
+});
+
 test('admin.html 统计必须来自真实接口，不得写死演示数字', () => {
     // 与假配置同类：写死的 12/256/1080/3 会让管理员把演示数据当成线上实况。
     assert.doesNotMatch(adminHtml, /documents:\s*12\b/, '文档总数仍是写死的演示值');
@@ -218,7 +226,27 @@ test('admin.html 统计必须来自真实接口，不得写死演示数字', () 
     assert.match(adminHtml, /\/api\/document\/list/, '统计未接真实接口');
 });
 
-// ---------- 5. 语法守卫 ----------
+// ---------- 5. 文档列表分页与筛选 ----------
+
+test('documents.html 必须走服务端分页接口并提供搜索/筛选/分页控件', () => {
+    assert.match(documentsHtml, /\/api\/document\/page\?/, '文档管理页未使用分页接口');
+    assert.match(documentsHtml, /v-model="filters\.keyword"/, '缺少文件名搜索框');
+    assert.match(documentsHtml, /v-model="filters\.pipelineStatus"/, '缺少处理状态筛选');
+    assert.match(documentsHtml, /v-model="filters\.publishStatus"/, '缺少发布状态筛选');
+    assert.match(documentsHtml, /<el-pagination/, '缺少分页控件');
+    assert.match(documentsHtml, /params\.append\('keyword'/, '筛选条件未传给后端');
+});
+
+test('index 侧栏可搜索且限制渲染条数，但不得改变全量 documents（轮询依赖）', () => {
+    assert.match(indexHtml, /v-model="docSearch"/, '侧栏缺少文件名搜索');
+    assert.match(indexHtml, /v-for="doc in visibleDocuments"/, '侧栏仍全量平铺');
+    // 展示层只做过滤 + 截断，不得回写 documents，否则后台非当前页任务会丢失轮询
+    const body = bodyAfter(indexHtml, 'const visibleDocuments = computed', 'const selectedDocId');
+    assert.match(body, /slice\(0,\s*20\)/, '侧栏渲染未设上限');
+    assert.doesNotMatch(body, /documents\.value\s*=/, '侧栏展示层不得覆盖全量 documents');
+});
+
+// ---------- 6. 语法守卫 ----------
 
 for (const [name, html] of [['index.html', indexHtml], ['documents.html', documentsHtml], ['admin.html', adminHtml]]) {
     test(`${name}: 全部内联脚本语法可解析`, () => {

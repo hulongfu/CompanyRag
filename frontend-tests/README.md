@@ -29,7 +29,9 @@ cd frontend-tests && node --test          # 或 npm test
 | `test/doc-actions-guards.test.js` | 页面动作守卫（源码级断言）：删除入口对 viewer 隐藏、删除二次确认且确认早于请求、轮询触顶必须提示并拉一次真实状态、两页上限与文案一致、「已停止跟踪」与「解析中」可区分、手动刷新入口存在、重跑后清 stale、终态不被「状态未知」掩盖、上传格式文案与白名单一致、admin 无空壳配置且统计有真实数据源 |
 | `test/vendor-localization.test.js` | 第三方资源本地化：9 个模板零 `http(s)://` 外链、全部指向 `/vendor/` 且文件同名存在、4 个 vendor 文件字节数与 SHA256 等于 spec §3.1 基线 |
 
-当前共 **74 个用例**（`node --test` 实测全绿）。
+| `test/auth-refresh.test.js` | 认证静默续期（直接加载生产 `static/auth-client.js`）：200 不刷新、401 刷新后带新 token 重试、refresh token 轮换写回、并发单飞、刷新失败/重试仍 401/无凭证才跳登录、8 个受保护页面均已接线且无裸跳登录 |
+
+当前共 **85 个用例**（`node --test` 实测全绿）。
 
 ## 不覆盖（必须靠真机走查）
 

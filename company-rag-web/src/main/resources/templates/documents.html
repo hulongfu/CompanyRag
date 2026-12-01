@@ -11,6 +11,8 @@
         .app-header h1 { font-size: 18px; }
         .hdr-btn{display:inline-flex;align-items:center;justify-content:center;padding:5px 15px;height:32px;border-radius:16px;border:1px solid rgba(255,255,255,.5);background:rgba(255,255,255,.15);color:#fff !important;font-size:13px;cursor:pointer;transition:all .2s;white-space:nowrap;line-height:1}
         .hdr-btn:hover{background:rgba(255,255,255,.3);border-color:rgba(255,255,255,.8);color:#fff !important}
+        .filter-bar{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+        .pager-bar{display:flex;justify-content:flex-end;margin-top:16px}
         .container { max-width: 1000px; margin: 24px auto; padding: 0 16px; }
         .doc-table { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
         .page-title { font-size: 18px; font-weight: 600; margin-bottom: 16px; }
@@ -30,8 +32,33 @@
             <div class="page-title">📄 文档列表</div>
             <!-- 过期提示：EXPIRED 是审批超时终态，不会自动恢复；不显式提示用户会一直等 -->
             <el-alert v-if="expiredCount > 0" type="warning" :closable="false" show-icon
-                :title="'有 ' + expiredCount + ' 个文档的发布审批已超时（已过期），需点击「重新送审」再次发起审批'"
+                :title="'当前页有 ' + expiredCount + ' 个文档的发布审批已超时（已过期），需点击「重新送审」再次发起审批'"
                 style="margin-bottom:12px;"></el-alert>
+            <!-- 服务端分页 + 筛选：文档上百后不再靠肉眼翻页找文件 -->
+            <div class="filter-bar">
+                <el-input v-model="filters.keyword" placeholder="搜索文件名" clearable size="small"
+                          style="width:220px" @keyup.enter="applyFilters" @clear="applyFilters"></el-input>
+                <el-select v-model="filters.pipelineStatus" placeholder="全部处理状态" clearable size="small"
+                           style="width:160px" @change="applyFilters">
+                    <el-option label="解析中" value="PARSING"></el-option>
+                    <el-option label="切分中" value="CHUNKING"></el-option>
+                    <el-option label="向量化中" value="VECTORIZING"></el-option>
+                    <el-option label="待审批" value="PENDING_APPROVAL"></el-option>
+                    <el-option label="成功" value="SUCCESS"></el-option>
+                    <el-option label="失败" value="FAILED"></el-option>
+                </el-select>
+                <el-select v-model="filters.publishStatus" placeholder="全部发布状态" clearable size="small"
+                           style="width:160px" @change="applyFilters">
+                    <el-option label="未发布" value="NONE"></el-option>
+                    <el-option label="待审批" value="PENDING_APPROVAL"></el-option>
+                    <el-option label="生效中" value="PUBLISHING"></el-option>
+                    <el-option label="已上架" value="PUBLISHED"></el-option>
+                    <el-option label="已拒绝" value="REJECTED"></el-option>
+                    <el-option label="已过期" value="EXPIRED"></el-option>
+                </el-select>
+                <el-button size="small" type="primary" @click="applyFilters">搜索</el-button>
+                <el-button size="small" @click="clearFilters">清空</el-button>
+            </div>
             <el-table :data="documents" stripe style="width:100%">
                 <el-table-column prop="fileName" label="文件名" min-width="200"></el-table-column>
                 <el-table-column prop="fileType" label="类型" width="80"></el-table-column>
@@ -76,17 +103,35 @@
                     </template>
                 </el-table-column>
             </el-table>
+            <div class="pager-bar">
+                <el-pagination background layout="total, sizes, prev, pager, next" :total="total"
+                               v-model:current-page="page" v-model:page-size="pageSize"
+                               :page-sizes="[10, 20, 50, 100]"
+                               @current-change="loadDocs" @size-change="handleSizeChange"></el-pagination>
+            </div>
         </div>
     </div>
 </div>
 <script src="/vendor/vue.global.prod.min.js"></script>
 <script src="/vendor/element-plus.full.min.js"></script>
 <script src="/vendor/element-plus-icons.global.min.js"></script>
+<script src="/auth-client.js"></script>
 <script>
 const { createApp, ref, computed, onMounted, onUnmounted } = Vue;
 createApp({
     setup() {
         const documents = ref([]);
+        // 服务端分页 + 筛选状态。不清空 activeTasks：切页/筛选时后台轮询继续跟踪已发现的任务。
+        const filters = ref({ keyword: '', pipelineStatus: '', publishStatus: '' });
+        const page = ref(1);
+        const pageSize = ref(20);
+        const total = ref(0);
+        function applyFilters() { page.value = 1; loadDocs(); }
+        function clearFilters() {
+            filters.value = { keyword: '', pipelineStatus: '', publishStatus: '' };
+            applyFilters();
+        }
+        function handleSizeChange() { page.value = 1; loadDocs(); }
         // 下架入口仅对 admin 展示；真正的权限边界在后端 @PreAuthorize，这里只是体验层
         const isAdmin = (localStorage.getItem('role') || '').toLowerCase() === 'admin';
         const role = ref(localStorage.getItem('role') || 'user');
@@ -206,7 +251,7 @@ createApp({
             for (const [uid, entry] of [...activeTasks.value.entries()]) {
                 let json;
                 try {
-                    const res = await fetch('/api/document/status/' + entry.taskId, { headers: authHeaders() });
+                    const res = await AuthClient.apiFetch('/api/document/status/' + entry.taskId, { headers: authHeaders() });
                     if (res.status === 401) { stopPolling(); return; }
                     json = await res.json();
                 } catch (e) { stopPolling(); console.warn('轮询失败', e); return; }
@@ -239,7 +284,7 @@ createApp({
 
         async function retryTask(doc) {
             try {
-                const res = await fetch('/api/document/' + doc.taskId + '/retry-step',
+                const res = await AuthClient.apiFetch('/api/document/' + doc.taskId + '/retry-step',
                     { method: 'POST', headers: authHeaders() });
                 const json = await res.json();
                 if (json && json.code === 200) {
@@ -248,19 +293,30 @@ createApp({
                     loadDocs();
                     startPolling();
                 } else {
-                    window.alert('重跑失败：' + ((json && json.msg) || '未知错误'));
+                    ElementPlus.ElMessage.error('重跑失败：' + ((json && json.msg) || '未知错误'));
                 }
-            } catch (e) { window.alert('重跑失败：' + e.message); }
+            } catch (e) {
+                ElementPlus.ElMessage.error('重跑失败：' + ((e && e.message) || '网络异常'));
+            }
         }
 
         function onVisibilityChange() { if (!document.hidden) loadDocs(); }
         document.addEventListener('visibilitychange', onVisibilityChange);
 
         async function loadDocs() {
-            const res = await fetch('/api/document/list', { headers: authHeaders() });
+            const params = new URLSearchParams({
+                page: String(page.value), size: String(pageSize.value)
+            });
+            const f = filters.value;
+            if (f.keyword && String(f.keyword).trim()) params.append('keyword', String(f.keyword).trim());
+            if (f.pipelineStatus) params.append('pipelineStatus', f.pipelineStatus);
+            if (f.publishStatus) params.append('publishStatus', f.publishStatus);
+            const res = await AuthClient.apiFetch('/api/document/page?' + params.toString(), { headers: authHeaders() });
             const json = await res.json();
             if (json.code === 200) {
-                documents.value = json.data || [];
+                const pageData = json.data || {};
+                documents.value = pageData.records || [];
+                total.value = Number(pageData.total) || 0;
                 let changed = false;
                 const next = new Map(activeTasks.value);
                 for (const doc of documents.value) {
@@ -290,7 +346,7 @@ createApp({
             return !publishStatus || publishStatus === 'NONE' || publishStatus === 'REJECTED';
         }
         async function submitApproval(id) {
-            const res = await fetch('/api/document/' + id + '/publish-approval',
+            const res = await AuthClient.apiFetch('/api/document/' + id + '/publish-approval',
                 { method: 'POST', headers: authHeaders() });
             const json = await res.json().catch(() => ({ code: res.status }));
             if (json.code === 200 && json.data) {
@@ -318,7 +374,7 @@ createApp({
             } catch (e) {
                 return; // 用户取消
             }
-            const res = await fetch('/api/document/' + row.id + '/unpublish?reason=' + encodeURIComponent(reason),
+            const res = await AuthClient.apiFetch('/api/document/' + row.id + '/unpublish?reason=' + encodeURIComponent(reason),
                 { method: 'POST', headers: authHeaders() });
             const json = await res.json().catch(() => ({ code: res.status }));
             if (json.code === 200) {
@@ -341,7 +397,7 @@ createApp({
                 return; // 用户取消：静默返回，不发请求
             }
             try {
-                const res = await fetch('/api/document/' + row.id, { method: 'DELETE', headers: authHeaders() });
+                const res = await AuthClient.apiFetch('/api/document/' + row.id, { method: 'DELETE', headers: authHeaders() });
                 const json = await res.json().catch(() => ({ code: res.status }));
                 // 删除保护会返回 409（待审批/生效中/已上架/已过期禁删），必须回显后端理由，
                 // 否则一律提示「已删除」会让用户以为删除成功
@@ -363,7 +419,8 @@ createApp({
         return { documents, fmtSize, deleteDoc, goBack, refreshDocs, publishStatusText, publishStatusTagType,
                  canSubmit, submitApproval, isAdmin, unpublishDoc, expiredCount,
                  role, retryTask, statusText, statusTagType, combineStatus, canRetry, adaptStatus,
-                 staleTaskIds, isStale };
+                 staleTaskIds, isStale,
+                 filters, page, pageSize, total, applyFilters, clearFilters, handleSizeChange };
     }
 }).use(ElementPlus).mount('#app');
 </script>

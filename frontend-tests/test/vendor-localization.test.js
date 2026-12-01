@@ -41,13 +41,19 @@ function fileNameOf(ref) {
 const templateNames = readdirSync(TEMPLATES_DIR).filter((name) => name.endsWith('.html')).sort();
 const pages = templateNames.map((name) => [name, readFileSync(join(TEMPLATES_DIR, name), 'utf8')]);
 
-test('扫描覆盖 9 个模板，8 页共 29 个资源引用（防零匹配假绿）', () => {
+// 本地静态资源（非 vendor 基线文件）也允许被页面引用，但仍必须是站内路径。
+const LOCAL_ASSETS = new Set(['/auth-client.js']);
+
+test('扫描覆盖 9 个模板，共 37 个资源引用（防零匹配假绿）', () => {
     assert.equal(templateNames.length, 9);
     const counts = pages.map(([name, html]) => [name, extractAssetRefs(html).length]);
-    assert.equal(counts.find(([n]) => n === 'mcp-status.html')[1], 0);
-    assert.equal(counts.reduce((sum, [, n]) => sum + n, 0), 29);
+    // mcp-status 原本不加载 vendor，但同样需要认证续期脚本
+    assert.equal(counts.find(([n]) => n === 'mcp-status.html')[1], 1);
+    // login.html 是拿凭证的入口，不引入 auth-client.js；其余 8 页各加 1 个 → 29 + 8
+    assert.equal(counts.find(([n]) => n === 'login.html')[1], 3);
+    assert.equal(counts.reduce((sum, [, n]) => sum + n, 0), 37);
     for (const [name, n] of counts) {
-        if (name !== 'mcp-status.html') assert.ok(n >= 3, `${name} 只提取到 ${n} 个引用`);
+        assert.ok(n >= 1, `${name} 只提取到 ${n} 个引用`);
     }
 });
 
@@ -70,13 +76,19 @@ test('9 页 src/href 属性值零 http(s)://，mcp-status 的 xmlns:th 不被误
     }
 });
 
-test('所有资源引用都指向 /vendor/ 且文件精确同名存在（大小写敏感）', () => {
+test('所有资源引用都是站内本地文件（/vendor/ 或白名单）且精确同名存在', () => {
     assert.ok(existsSync(VENDOR_DIR), 'static/vendor/ 目录不存在');
     const real = new Set(readdirSync(VENDOR_DIR));
     for (const [name, html] of pages) {
         for (const ref of extractAssetRefs(html)) {
-            assert.ok(ref.startsWith('/vendor/'), `${name} 引用非 /vendor/: ${ref}`);
-            assert.ok(real.has(fileNameOf(ref)), `${name} 引用 ${ref} 在 vendor 目录无精确同名文件`);
+            assert.ok(ref.startsWith('/vendor/') || LOCAL_ASSETS.has(ref),
+                `${name} 引用了非本地路径: ${ref}`);
+            if (ref.startsWith('/vendor/')) {
+                assert.ok(real.has(fileNameOf(ref)), `${name} 引用 ${ref} 在 vendor 目录无精确同名文件`);
+            } else {
+                assert.ok(existsSync(join(RESOURCES, 'static', fileNameOf(ref))),
+                    `${name} 引用 ${ref} 在 static 目录无精确同名文件`);
+            }
         }
     }
 });
