@@ -23,6 +23,6 @@ public class WebMvcConfig implements WebMvcConfigurer {
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(new TenantInterceptor(tenantContextHelper, tenantMapper))
                 .addPathPatterns("/**")
-                .excludePathPatterns("/login", "/css/**", "/js/**", "/favicon.ico", "/static/**", "/assets/**", "/webjars/**", "/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**", "/api-docs", "/actuator/**");
+                .excludePathPatterns("/login", "/css/**", "/js/**", "/favicon.ico", "/static/**", "/assets/**", "/webjars/**", "/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**", "/api-docs", "/actuator/**", "/vendor/**");
     }
 }

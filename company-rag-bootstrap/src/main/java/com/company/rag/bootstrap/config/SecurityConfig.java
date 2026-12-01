@@ -124,6 +124,7 @@ public class SecurityConfig {
                 auth.requestMatchers(new AntPathRequestMatcher("/*.js")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/*.css")).permitAll();
                 auth.requestMatchers(new AntPathRequestMatcher("/*.ico")).permitAll();
+                auth.requestMatchers(new AntPathRequestMatcher("/vendor/**")).permitAll();
 
                 // Swagger UI 和 API 文档：仅开发环境放行（rag.security.permit-swagger=true）。
                 // 生产环境（false）不注册放行规则，请求会落入 anyRequest().authenticated() 需认证，避免 API 全景暴露。
