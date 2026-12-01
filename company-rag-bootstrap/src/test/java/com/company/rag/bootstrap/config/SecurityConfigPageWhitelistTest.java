@@ -138,6 +138,16 @@ class SecurityConfigPageWhitelistTest {
         }
     }
 
+    @Test
+    void vendorAssetsAreReachableWithoutAuthentication() throws Exception {
+        int httpStatus = mockMvc().perform(get("/vendor/vue.global.prod.min.js"))
+                .andReturn().getResponse().getStatus();
+        assertThat(httpStatus)
+                .as("/vendor/** 静态资源必须匿名可达（standalone 下 404 属预期，401/403 即放行规则缺失）")
+                .isNotEqualTo(401)
+                .isNotEqualTo(403);
+    }
+
     /** 直接读 PageController 上的 @GetMapping 值，不依赖 MVC 运行时装配。 */
     private String[] declaredPageRoutes() {
         return Arrays.stream(PageController.class.getDeclaredMethods())
