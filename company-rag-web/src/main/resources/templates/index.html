@@ -454,9 +454,18 @@
                             ⚠ 审批已超时，点击重新送审
                         </div>
                     </div>
-                    <el-tag size="small" :type="doc.status === 2 ? 'success' : 'warning'" style="height:20px;line-height:18px;font-size:10px;">
-                        {{ doc.status === 2 ? '已完成' : '处理中' }}
+                    <el-tooltip v-if="doc.errorStep" :content="doc.errorMsg ? (doc.errorStep + '：' + doc.errorMsg) : doc.errorStep"
+                                placement="top" :show-after="300">
+                        <el-tag size="small" :type="statusTagType(doc)" style="height:20px;line-height:18px;font-size:10px;">
+                            {{ statusText(doc) }}
+                        </el-tag>
+                    </el-tooltip>
+                    <el-tag v-else size="small" :type="statusTagType(doc)" style="height:20px;line-height:18px;font-size:10px;">
+                        {{ statusText(doc) }}
                     </el-tag>
+                    <span v-if="canRetry(doc, role)" class="doc-retry" @click.stop="retryTask(doc)" title="重跑失败管道">↻</span>
+                    <span v-if="doc.publishStatus === 'PUBLISHING' && combineStatus(doc).terminal && doc.pipelineStatus === 'FAILED'"
+                          title="该文档发布态为生效中，暂不能删除；请重跑或联系管理员" style="color:#e6a23c;font-size:12px;">⚠</span>
                     <span v-if="role !== 'viewer'" class="doc-delete" @click.stop="deleteDocument(doc)" title="删除文档">✕</span>
                 </div>
             </div>
@@ -533,8 +542,9 @@
     </div>
 
     <!-- 上传对话框 -->
-    <el-dialog v-model="showUpload" title="上传文档" width="420px">
+    <el-dialog v-model="showUpload" title="上传文档" width="420px" :before-close="beforeCloseUpload">
         <el-upload drag :action="uploadUrl" :headers="uploadHeaders" :on-success="onUploadSuccess"
+                   :on-error="onUploadError" :on-change="onUploadChange"
                    :before-upload="beforeUpload" multiple>
             <el-icon style="font-size:48px;margin-bottom:12px;">📁</el-icon>
             <div style="font-size:14px;color:#606266;">拖拽文件到此处，或<em style="color:#1a73e8;">点击上传</em></div>
@@ -542,6 +552,20 @@
                 <div style="font-size:12px;color:#909399;margin-top:8px;">支持 PDF / DOCX / TXT / MD，单文件最大 50MB</div>
             </template>
         </el-upload>
+        <!-- 上传后不立即关弹窗：逐文件显示管道进度，全部到终态才允许关闭 -->
+        <div v-if="activeTasks.size" class="upload-progress">
+            <div v-for="(entry, uid) in activeTasks" :key="uid" class="upload-progress-row">
+                <span style="font-size:12px;color:#606266;">{{ entry.fileName }}</span>
+                <el-tag size="small" :type="statusTagType(adaptStatus(entry.status, entry.taskId))">
+                    {{ statusText(adaptStatus(entry.status, entry.taskId)) }}
+                </el-tag>
+                <el-tooltip v-if="entry.status && entry.status.errorStep"
+                            :content="entry.status.errorMsg ? (entry.status.errorStep + '：' + entry.status.errorMsg) : entry.status.errorStep"
+                            placement="top">
+                    <span style="font-size:11px;color:#f56c6c;">{{ entry.status.errorStep }}</span>
+                </el-tooltip>
+            </div>
+        </div>
         <div class="strategy-select">
             <label style="font-size:13px;color:#606266;margin-right:12px;">切分策略:</label>
             <el-select v-model="splitStrategy" size="small">
@@ -764,7 +788,23 @@ createApp({
         async function loadDocuments() {
             try {
                 const json = await apiRequest('/api/document/list?tenantId=' + currentTenantId.value);
-                if (json && json.code === 200) documents.value = json.data || [];
+                if (json && json.code === 200) {
+                    documents.value = json.data || [];
+                    // 列表里非终态且有 taskId 的任务补入轮询集（PENDING_APPROVAL 已由 combineStatus 排除）
+                    let changed = false;
+                    const next = new Map(activeTasks.value);
+                    for (const doc of documents.value) {
+                        if (combineStatus(doc).poll && !next.has(String(doc.taskId))) {
+                            next.set(String(doc.taskId), {
+                                taskId: doc.taskId, fileName: doc.fileName, status: null,
+                                fromList: true
+                            });
+                            attemptCounts.value = new Map(attemptCounts.value).set(doc.taskId, 0);
+                            changed = true;
+                        }
+                    }
+                    if (changed) { activeTasks.value = next; startPolling(); }
+                }
             } catch(e) { console.error('加载文档失败', e); }
         }
 
@@ -1512,15 +1552,133 @@ createApp({
             return true;
         }
 
-        function onUploadSuccess(res) {
+        // ========== 文档管道进度轮询 ==========
+        // activeTasks: uid -> {taskId, fileName, status}；fileList 由 on-change 维护，作为批次真值源
+        const activeTasks = ref(new Map());
+        const pollTimer = ref(null);
+        const attemptCounts = ref(new Map());
+        let uploadFileList = [];
+
+        function stopPolling() {
+            if (pollTimer.value !== null) {
+                clearInterval(pollTimer.value);
+                pollTimer.value = null;
+            }
+        }
+
+        function startPolling() {
+            if (pollTimer.value !== null) return;
+            pollTimer.value = setInterval(tickPoll, 3000);
+        }
+
+        function onUploadChange(uploadFile, fileList) {
+            uploadFileList = fileList || [];
+        }
+
+        function onUploadError(err) {
+            ElementPlus.ElMessage.error('上传失败：' + ((err && err.message) || '网络错误'));
+        }
+
+        function onUploadSuccess(res, uploadFile) {
             if (res.code === 200) {
-                ElementPlus.ElMessage.success('上传成功');
-                showUpload.value = false;
+                const taskId = res.data;
+                if (taskId && uploadFile) {
+                    // 不立即关弹窗：加入轮询集，弹窗切步骤条视图（批次真值源是 fileList）
+                    activeTasks.value = new Map(activeTasks.value).set(uploadFile.uid,
+                        { taskId: taskId, fileName: uploadFile.name || '未命名文件', status: null });
+                    attemptCounts.value = new Map(attemptCounts.value).set(taskId, 0);
+                    startPolling();
+                }
                 loadDocuments();
             } else {
                 ElementPlus.ElMessage.error('上传失败：' + (res.msg || ''));
             }
         }
+
+        /** 全部文件到终态（上传失败 / SUCCESS / FAILED / 超限）才允许关闭弹窗 */
+        function allBatchTerminal() {
+            return uploadFileList.every(f => {
+                if (f.status === 'error' || f.status === 'fail') return true;
+                const entry = activeTasks.value.get(f.uid);
+                if (!entry) return false;
+                const s = combineStatus(adaptStatus(entry.status, entry.taskId));
+                return s.terminal || !s.poll;
+            });
+        }
+
+        function beforeCloseUpload(done) {
+            if (allBatchTerminal()) return done();
+            ElementPlus.ElMessageBox.confirm(
+                '仍有文档在处理中，关闭后进度将由文档列表承接。确定关闭？',
+                '上传任务未完成', { type: 'warning' }).then(() => {
+                    uploadFileList = [];
+                    done();
+                }).catch(() => {});
+        }
+
+        async function tickPoll() {
+            if (!activeTasks.value.size) { stopPolling(); return; }
+            const docs = documents.value || [];
+            for (const [uid, entry] of [...activeTasks.value.entries()]) {
+                let json;
+                try {
+                    // 只用 apiRequest：已自动加 X-Tenant-Id + Authorization，且返回已解析的 json
+                    json = await apiRequest('/api/document/status/' + entry.taskId);
+                } catch (e) {
+                    stopPolling();
+                    ElementPlus.ElMessage.error('轮询失败，请重试');
+                    return;
+                }
+                if (!json) { stopPolling(); return; } // 401 已由 apiRequest 提示并跳转
+                const vo = adaptStatus(json.data, entry.taskId);
+                const s = combineStatus(vo);
+                // 终态或挂起（PENDING_APPROVAL）都移出轮询集，避免空转到上限误报超时
+                if (s.terminal || !s.poll) {
+                    // /status 返回 null：文档已从列表消失=正常删除，静默；仍在列表=异常，仅 warn
+                    if (json.data === null && docs.some(d => d.taskId === entry.taskId)) {
+                        console.warn('文档仍在列表但 /status 返回 null | taskId=' + entry.taskId);
+                    }
+                    const next = new Map(activeTasks.value);
+                    next.delete(uid);
+                    activeTasks.value = next;
+                    if (s.terminal) loadDocuments();
+                    continue;
+                }
+                entry.status = json.data;
+                const attempts = (attemptCounts.value.get(entry.taskId) || 0) + 1;
+                attemptCounts.value = new Map(attemptCounts.value).set(entry.taskId, attempts);
+                if (attempts >= DOC_POLL_MAX_ATTEMPTS) {
+                    const next = new Map(activeTasks.value);
+                    next.delete(uid);
+                    activeTasks.value = next;
+                    ElementPlus.ElMessage.warning('状态长时间未更新，可刷新查看');
+                }
+            }
+            if (!activeTasks.value.size) stopPolling();
+        }
+
+        async function retryTask(doc) {
+            try {
+                const json = await apiRequest('/api/document/' + doc.taskId + '/retry-step', { method: 'POST' });
+                if (json && json.code === 200) {
+                    ElementPlus.ElMessage.success('已重新提交，等待处理');
+                    const next = new Map(attemptCounts.value).set(doc.taskId, 0);
+                    attemptCounts.value = next;
+                    loadDocuments();
+                    startPolling();
+                } else {
+                    ElementPlus.ElMessage.error('重跑失败：' + ((json && json.msg) || '未知错误'));
+                }
+            } catch (e) {
+                ElementPlus.ElMessage.error('重跑失败：' + e.message);
+            }
+        }
+
+        // 切回页面时重拉列表：审批拒绝/过期后由 publishStatus 覆盖显示终态
+        function onVisibilityChange() {
+            if (!document.hidden) loadDocuments();
+        }
+        document.addEventListener('visibilitychange', onVisibilityChange);
         
         // ========== 租户管理相关函数 ==========
         
@@ -1840,6 +1998,8 @@ createApp({
         onUnmounted(() => {
             stopApprovalPolling();
             stopDecisionPolling();
+            stopPolling();
+            document.removeEventListener('visibilitychange', onVisibilityChange);
         });
 
         return {
@@ -1847,7 +2007,9 @@ createApp({
             hasStreamingMessage,
             showUpload, showMetrics, splitStrategy, currentTenantId, role, displayName, chatContainer,
             metrics, uploadUrl, uploadHeaders, formatSize, renderMarkdown, publishStatusText,
-            sendMessage, loadDocuments, beforeUpload, onUploadSuccess,
+            sendMessage, loadDocuments, beforeUpload, onUploadSuccess, onUploadError, onUploadChange,
+            retryTask, activeTasks, statusText, statusTagType, combineStatus, canRetry,
+            adaptStatus, beforeCloseUpload,
             deleteDocument,
             submitApproval,
             // 会话管理

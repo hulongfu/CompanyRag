@@ -34,11 +34,15 @@
                 <el-table-column prop="fileType" label="类型" width="80"></el-table-column>
                 <el-table-column prop="fileSize" label="大小" width="100" :formatter="fmtSize"></el-table-column>
                 <el-table-column prop="chunkCount" label="切分块数" width="100"></el-table-column>
-                <el-table-column prop="status" label="状态" width="100">
+                <el-table-column prop="status" label="状态" width="110">
                     <template #default="scope">
-                        <el-tag :type="scope.row.status === 2 ? 'success' : 'warning'" size="small">
-                            {{ scope.row.status === 2 ? '已完成' : '处理中' }}
-                        </el-tag>
+                        <el-tooltip v-if="scope.row.errorStep" :content="scope.row.errorMsg ? (scope.row.errorStep + '：' + scope.row.errorMsg) : scope.row.errorStep"
+                                    placement="top" :show-after="300">
+                            <el-tag :type="statusTagType(scope.row)" size="small">{{ statusText(scope.row) }}</el-tag>
+                        </el-tooltip>
+                        <el-tag v-else :type="statusTagType(scope.row)" size="small">{{ statusText(scope.row) }}</el-tag>
+                        <span v-if="scope.row.publishStatus === 'PUBLISHING' && scope.row.pipelineStatus === 'FAILED'"
+                              title="该文档发布态为生效中，暂不能删除；请重跑或联系管理员" style="color:#e6a23c;">⚠</span>
                     </template>
                 </el-table-column>
                 <el-table-column prop="publishStatus" label="发布状态" width="110">
@@ -56,6 +60,8 @@
                             @click="submitApproval(scope.row.id)">重新送审</el-button>
                         <el-button v-else-if="canSubmit(scope.row.publishStatus)" size="small" type="primary" text
                             @click="submitApproval(scope.row.id)">送审发布</el-button>
+                        <el-button v-if="canRetry(scope.row, role)" size="small" type="success" text
+                            @click="retryTask(scope.row)">重跑</el-button>
                         <el-button v-if="isAdmin && scope.row.publishStatus === 'PUBLISHED'" size="small"
                             type="warning" text @click="unpublishDoc(scope.row)">下架</el-button>
                         <el-button size="small" type="danger" text @click="deleteDoc(scope.row.id)">删除</el-button>
@@ -69,12 +75,13 @@
 <script src="https://cdn.staticfile.net/element-plus/2.6.1/index.full.min.js"></script>
 <script src="https://cdn.staticfile.net/element-plus-icons-vue/2.3.1/global.min.js"></script>
 <script>
-const { createApp, ref, computed, onMounted } = Vue;
+const { createApp, ref, computed, onMounted, onUnmounted } = Vue;
 createApp({
     setup() {
         const documents = ref([]);
         // 下架入口仅对 admin 展示；真正的权限边界在后端 @PreAuthorize，这里只是体验层
         const isAdmin = (localStorage.getItem('role') || '').toLowerCase() === 'admin';
+        const role = ref(localStorage.getItem('role') || 'user');
         // 发布态文案：六态全覆盖，未知值原样渲染（留空会让将来新增状态时前端静默显示空白）
         const PUBLISH_STATUS_TEXT = {
             NONE: '未发布',
@@ -155,10 +162,85 @@ createApp({
             if (token) h['Authorization'] = 'Bearer ' + token;
             return h;
         }
+        // ========== 文档管道进度轮询（本页只有 fetch + authHeaders，无 apiRequest）==========
+        const activeTasks = ref(new Map());
+        const pollTimer = ref(null);
+        const attemptCounts = ref(new Map());
+
+        function stopPolling() {
+            if (pollTimer.value !== null) { clearInterval(pollTimer.value); pollTimer.value = null; }
+        }
+        function startPolling() {
+            if (pollTimer.value === null) pollTimer.value = setInterval(tickPoll, 3000);
+        }
+
+        async function tickPoll() {
+            if (!activeTasks.value.size) { stopPolling(); return; }
+            const docs = documents.value || [];
+            for (const [uid, entry] of [...activeTasks.value.entries()]) {
+                let json;
+                try {
+                    const res = await fetch('/api/document/status/' + entry.taskId, { headers: authHeaders() });
+                    if (res.status === 401) { stopPolling(); return; }
+                    json = await res.json();
+                } catch (e) { stopPolling(); console.warn('轮询失败', e); return; }
+                const vo = adaptStatus(json && json.data, entry.taskId);
+                const s = combineStatus(vo);
+                if (s.terminal || !s.poll) {
+                    if (json && json.data === null && docs.some(d => d.taskId === entry.taskId)) {
+                        console.warn('文档仍在列表但 /status 返回 null | taskId=' + entry.taskId);
+                    }
+                    const next = new Map(activeTasks.value);
+                    next.delete(uid);
+                    activeTasks.value = next;
+                    if (s.terminal) loadDocs();
+                    continue;
+                }
+                const attempts = (attemptCounts.value.get(entry.taskId) || 0) + 1;
+                attemptCounts.value = new Map(attemptCounts.value).set(entry.taskId, attempts);
+                if (attempts >= DOC_POLL_MAX_ATTEMPTS) {
+                    const next = new Map(activeTasks.value);
+                    next.delete(uid);
+                    activeTasks.value = next;
+                }
+            }
+            if (!activeTasks.value.size) stopPolling();
+        }
+
+        async function retryTask(doc) {
+            try {
+                const res = await fetch('/api/document/' + doc.taskId + '/retry-step',
+                    { method: 'POST', headers: authHeaders() });
+                const json = await res.json();
+                if (json && json.code === 200) {
+                    attemptCounts.value = new Map(attemptCounts.value).set(doc.taskId, 0);
+                    loadDocs();
+                    startPolling();
+                } else {
+                    window.alert('重跑失败：' + ((json && json.msg) || '未知错误'));
+                }
+            } catch (e) { window.alert('重跑失败：' + e.message); }
+        }
+
+        function onVisibilityChange() { if (!document.hidden) loadDocs(); }
+        document.addEventListener('visibilitychange', onVisibilityChange);
+
         async function loadDocs() {
             const res = await fetch('/api/document/list', { headers: authHeaders() });
             const json = await res.json();
-            if (json.code === 200) documents.value = json.data || [];
+            if (json.code === 200) {
+                documents.value = json.data || [];
+                let changed = false;
+                const next = new Map(activeTasks.value);
+                for (const doc of documents.value) {
+                    if (combineStatus(doc).poll && !next.has(String(doc.taskId))) {
+                        next.set(String(doc.taskId), { taskId: doc.taskId, fileName: doc.fileName, status: null });
+                        attemptCounts.value = new Map(attemptCounts.value).set(doc.taskId, 0);
+                        changed = true;
+                    }
+                }
+                if (changed) { activeTasks.value = next; startPolling(); }
+            }
         }
         // 送审白名单：仅未发布/已拒绝/已过期可发起，其余状态由后端幂等兜底
         // EXPIRED 走独立的「重新送审」按钮，这里只判首次送审与驳回后重提
@@ -220,7 +302,10 @@ createApp({
         // 已过期文档数：用于列表顶部提示条，避免用户看到「已过期」标签却不知道要做什么
         const expiredCount = computed(() => documents.value.filter(d => d.publishStatus === 'EXPIRED').length);
         onMounted(loadDocs);
-        return { documents, fmtSize, deleteDoc, goBack, publishStatusText, publishStatusTagType, canSubmit, submitApproval, isAdmin, unpublishDoc, expiredCount };
+        onUnmounted(() => { stopPolling(); document.removeEventListener('visibilitychange', onVisibilityChange); });
+        return { documents, fmtSize, deleteDoc, goBack, publishStatusText, publishStatusTagType,
+                 canSubmit, submitApproval, isAdmin, unpublishDoc, expiredCount,
+                 role, retryTask, statusText, statusTagType, combineStatus, canRetry, adaptStatus };
     }
 }).use(ElementPlus).mount('#app');
 </script>
