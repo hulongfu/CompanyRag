@@ -215,7 +215,7 @@ class DocumentPublishApprovalPipelineIT {
         ReflectionTestUtils.setField(recover, "defaultMaxAttempts", 1);
         ReflectionTestUtils.setField(recover, "vectorizeMaxAttempts", 1);
 
-        return new PipelineStepExecutorTemplate(stateMapper, recover, jdbc,
+        return new PipelineStepExecutorTemplate(stateMapper, documentMapper, recover, jdbc,
                 parseStep, chunkStep, ingestStep, vectorizeStep, publishService, event -> {
         }, new DocumentPipelineMetrics(new SimpleMeterRegistry(),
                 List.of(parseStep, chunkStep, ingestStep, vectorizeStep)));

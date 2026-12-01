@@ -2,6 +2,8 @@ package com.company.rag.document.pipeline;
 
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.company.rag.common.event.DocumentChunkReadyEvent;
+import com.company.rag.document.entity.Document;
+import com.company.rag.document.mapper.DocumentMapper;
 import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
@@ -34,6 +36,8 @@ import java.util.UUID;
 public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
 
     private final DocumentPipelineStateMapper stateMapper;
+    /** 同步 rag_document 的 ETL 粗粒度状态与错误详情（与 state 表双写，失败不影响管道主流程） */
+    private final DocumentMapper documentMapper;
     private final DocumentPipelineRecover recover;
     private final JdbcTemplate jdbcTemplate;
     private final DocumentPipelineStep parseStep;
@@ -52,6 +56,7 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
     private boolean approvalEnabled;
 
     public PipelineStepExecutorTemplate(DocumentPipelineStateMapper stateMapper,
+                                        DocumentMapper documentMapper,
                                         DocumentPipelineRecover recover,
                                         JdbcTemplate jdbcTemplate,
                                         ParseStepFileRef parseStep,
@@ -62,6 +67,7 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
                                         ApplicationEventPublisher eventPublisher,
                                         DocumentPipelineMetrics metrics) {
         this.stateMapper = stateMapper;
+        this.documentMapper = documentMapper;
         this.recover = recover;
         this.jdbcTemplate = jdbcTemplate;
         this.parseStep = parseStep;
@@ -297,6 +303,7 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         // 仍返回上一轮的熔断/重试错误，前端会显示「已完成但报错」
         stateMapper.updateById(s);
         stateMapper.update(null, clearErrors(taskId));
+        syncDocState(task.getDocumentId(), task.getTenantId(), 2, null);
     }
 
     /**
@@ -315,6 +322,27 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
                 .set("error_msg", null);
     }
 
+    /**
+     * 同步 rag_document 的 ETL 粗粒度状态与错误详情。
+     *
+     * <p>用 UpdateWrapper 显式 set 才能写入 null（updateById 会跳过 null 字段）；
+     * 第一参传 null 而非 new Document()，避免 MP 默认 NOT_NULL 策略误覆写 publish_status。
+     * 双写失败只记 warn，不影响管道主流程——state 表仍是权威进度源。</p>
+     */
+    private void syncDocState(Long docId, Long tenantId, int status, String errorMsg) {
+        try {
+            documentMapper.update(null, new UpdateWrapper<Document>()
+                    .eq("id", docId)
+                    .eq("tenant_id", tenantId)
+                    .set("status", status)
+                    .set("error_msg", errorMsg)
+                    .set("update_time", LocalDateTime.now()));
+        } catch (Exception ex) {
+            log.warn("同步 doc 状态失败（不影响管道主流程） | documentId={} tenantId={} status={}",
+                    docId, tenantId, status, ex);
+        }
+    }
+
     private void fail(PipelineTask task, UUID taskId, String lastStep, Exception e) {
         DocumentPipelineState s = new DocumentPipelineState();
         s.setTaskId(taskId);
@@ -326,5 +354,6 @@ public class PipelineStepExecutorTemplate implements DocumentPipelineProcessor {
         s.setErrorMsg(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
         s.setUpdateTime(LocalDateTime.now());
         stateMapper.updateById(s);
+        syncDocState(task.getDocumentId(), task.getTenantId(), -1, s.getErrorMsg());
     }
 }

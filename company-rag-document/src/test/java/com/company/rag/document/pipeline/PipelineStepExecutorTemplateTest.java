@@ -1,6 +1,9 @@
 package com.company.rag.document.pipeline;
 
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.company.rag.common.event.DocumentChunkReadyEvent;
+import com.company.rag.document.entity.Document;
+import com.company.rag.document.mapper.DocumentMapper;
 import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.context.TenantContextSnapshot;
@@ -45,6 +48,8 @@ class PipelineStepExecutorTemplateTest {
     private static final String SCHEMA = "tenant_x";
 
     @Mock
+    private DocumentMapper documentMapper;
+    @Mock
     private DocumentPipelineStateMapper stateMapper;
     @Mock
     private DocumentPipelineRecover recover;
@@ -79,7 +84,7 @@ class PipelineStepExecutorTemplateTest {
         meterRegistry = new SimpleMeterRegistry();
         metrics = new DocumentPipelineMetrics(meterRegistry,
                 List.of(parseStep, chunkStep, ingestStep, vectorizeStep));
-        template = new PipelineStepExecutorTemplate(stateMapper, recover, jdbcTemplate,
+        template = new PipelineStepExecutorTemplate(stateMapper, documentMapper, recover, jdbcTemplate,
                 parseStep, chunkStep, ingestStep, vectorizeStep, publishService, eventPublisher, metrics);
         // fail-closed 双校验放行：ThreadLocal 与 current_schema() 都等于期望 schema
         when(jdbcTemplate.queryForObject("SELECT current_schema()", String.class)).thenReturn(SCHEMA);
@@ -362,6 +367,43 @@ class PipelineStepExecutorTemplateTest {
                 .filter(java.util.Objects::nonNull)
                 .reduce("", String::concat);
         assertThat(sqlSet).contains("error_step").contains("error_msg");
+    }
+
+    /** 失败时同步 rag_document.status=-1 与 error_msg，且不得触碰权威发布态（修 S2/S3）。 */
+    @Test
+    void failShouldWriteDocStatusMinusOneAndErrorMessage() {
+        template.setApprovalEnabled(false);
+        doThrow(new IllegalStateException("向量化失败: secret/path/detail"))
+                .when(vectorizeStep).execute(any());
+
+        template.processTask(task());
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<UpdateWrapper<Document>> cap = ArgumentCaptor.forClass(UpdateWrapper.class);
+        verify(documentMapper).update(org.mockito.ArgumentMatchers.<Document>isNull(), cap.capture());
+        String sqlSet = cap.getValue().getSqlSet();
+        assertThat(sqlSet).contains("status").contains("error_msg").contains("update_time");
+        assertThat(cap.getValue().getParamNameValuePairs().values())
+                .anySatisfy(v -> assertThat(String.valueOf(v)).contains("向量化失败"));
+        assertThat(sqlSet).doesNotContain("publish_status");
+    }
+
+    /** 成功时显式清空 rag_document.error_msg，避免补跑成功后残留旧错误（修 S2）。 */
+    @Test
+    void successShouldClearDocErrorMsg() {
+        template.setApprovalEnabled(false);
+
+        template.processTask(task());
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<UpdateWrapper<Document>> cap = ArgumentCaptor.forClass(UpdateWrapper.class);
+        verify(documentMapper).update(org.mockito.ArgumentMatchers.<Document>isNull(), cap.capture());
+        String sqlSet = cap.getValue().getSqlSet();
+        assertThat(sqlSet).contains("status").contains("error_msg").contains("update_time");
+        assertThat(cap.getValue().getParamNameValuePairs().values())
+                .anySatisfy(v -> assertThat(v).isEqualTo(2));
+        assertThat(cap.getValue().getParamNameValuePairs().values()).anySatisfy(v -> assertThat(v).isNull());
+        assertThat(sqlSet).doesNotContain("publish_status");
     }
 
     /** 失败路径不得清空错误列：否则失败原因会被随后的状态推进抹掉。 */

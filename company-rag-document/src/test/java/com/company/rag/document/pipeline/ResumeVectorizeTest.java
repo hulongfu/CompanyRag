@@ -78,7 +78,7 @@ class ResumeVectorizeTest {
         when(jdbcTemplate.queryForObject("SELECT current_schema()", String.class)).thenReturn(SCHEMA);
         when(recover.executeWithRetry(anyString(), anyBoolean(), any())).thenAnswer(inv ->
                 ((Supplier<?>) inv.getArgument(2)).get());
-        template = new PipelineStepExecutorTemplate(stateMapper, recover, jdbcTemplate,
+        template = new PipelineStepExecutorTemplate(stateMapper, documentMapper, recover, jdbcTemplate,
                 parseStep, chunkStep, ingestStep, vectorizeStep, publishService, eventPublisher,
                 new DocumentPipelineMetrics(new SimpleMeterRegistry(),
                         List.of(parseStep, chunkStep, ingestStep, vectorizeStep)));
