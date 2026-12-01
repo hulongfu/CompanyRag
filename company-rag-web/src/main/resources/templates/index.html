@@ -1259,6 +1259,47 @@ createApp({
             if (!msgHasError) return { refresh: true };
             return {};
         }
+        // ---- 文档管道状态判定（两页逐字一致，仅 DOC_STATUS_PAGE_TAG 值不同）----
+        const DOC_STATUS_PAGE_TAG = 'index';
+        const DOC_POLL_MAX_ATTEMPTS = 100;
+        // /status 返回 PipelineStatusVO（字段 status），/list 返回 DocumentStatusVO（字段 pipelineStatus）。
+        // 统一在轮询路径转成标准形状；绝不把 Document.status（0/1/2/-1）当管道态。
+        function adaptStatus(res, taskId) {
+            if (!res) return { pipelineStatus: null, taskId: taskId, step: null,
+                               errorStep: null, errorMsg: null, retryCount: 0, publishStatus: null };
+            return {
+                pipelineStatus: res.pipelineStatus || res.status || null,
+                taskId: taskId,
+                step: res.step || null,
+                errorStep: res.errorStep || null,
+                errorMsg: res.errorMsg || null,
+                retryCount: res.retryCount || 0,
+                publishStatus: res.publishStatus || null
+            };
+        }
+        function combineStatus(vo) {
+            if (!vo) return { text: '历史记录（状态未知）', tag: 'info', terminal: true, poll: false, retry: false };
+            if (vo.publishStatus === 'REJECTED') return { text: '已拒绝', tag: 'danger', terminal: true, poll: false, retry: false };
+            if (vo.publishStatus === 'EXPIRED') return { text: '已过期', tag: 'warning', terminal: true, poll: false, retry: false };
+            if (!vo.pipelineStatus) return { text: '历史记录（状态未知）', tag: 'info', terminal: true, poll: false, retry: false };
+            const M = { PENDING:'排队中', PARSING:'解析中', CHUNKING:'切分中', RAG_INGEST:'入库中',
+                        PENDING_APPROVAL:'待审批', VECTORIZING:'向量化中', SUCCESS:'已完成', FAILED:'失败' };
+            const terminal = vo.pipelineStatus === 'SUCCESS' || vo.pipelineStatus === 'FAILED';
+            return {
+                text: M[vo.pipelineStatus] || vo.pipelineStatus,
+                tag: terminal ? (vo.pipelineStatus === 'SUCCESS' ? 'success' : 'danger') : 'warning',
+                terminal,
+                poll: !terminal && vo.pipelineStatus !== 'PENDING_APPROVAL' && !!vo.taskId,
+                retry: vo.pipelineStatus === 'FAILED' && !!vo.taskId
+            };
+        }
+        function isTerminal(vo) { return combineStatus(vo).terminal; }
+        function statusText(vo) { return combineStatus(vo).text; }
+        function statusTagType(vo) { return combineStatus(vo).tag; }
+        function canRetry(vo, role) {
+            const r = role && typeof role === 'object' && 'value' in role ? role.value : role;
+            return String(r || '').toLowerCase() !== 'viewer' && combineStatus(vo).retry;
+        }
         // ==== [FRONTEND-PURE-END] ====
 
         // 按 threadId 各存一个定时器：一个会话可能同时有多条消息处于挂起等待审批，
