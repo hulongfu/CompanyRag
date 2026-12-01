@@ -62,6 +62,17 @@ changed_modules() {
     printf '%s\n' "$files" | cut -d/ -f1 | sort -u | grep '^company-rag-' || true
 }
 
+# 前端改动范围：模板与静态资源会直接影响页面行为，但不在 Maven 模块图里，
+# changed_modules 永远看不到它们，必须单独识别。
+changed_frontend() {
+    local base files
+    base="${VERIFY_BASE:-$(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || echo HEAD)}"
+    files="$( { git diff --name-only HEAD; git diff --name-only --cached; git diff --name-only "$base"...HEAD 2>/dev/null; } \
+        | sort -u )"
+    printf '%s\n' "$files" \
+        | grep -E '^(frontend-tests/|company-rag-web/src/main/resources/(templates|static)/)' || true
+}
+
 step "模块依赖方向（R1）" bash scripts/check-module-deps.sh
 # 集成测试标签纪律（P-4）：漏标的 *IT 会进默认 mvn test 起 Testcontainers / 连真库，
 # 破坏面是全仓库默认构建。该约束原先只写在 pom 注释里靠人遵守，此处改为机器拦。
@@ -80,6 +91,25 @@ else
         step "依赖模块安装" mvn "${MVN_ARGS[@]}" -pl "$MODULES" -am install -DskipTests
         step "受影响模块测试" mvn "${MVN_ARGS[@]}" -pl "$MODULES" test
     fi
+fi
+
+# 前端纯判定逻辑回归（frontend-tests/，零依赖 node:test）：
+# 这些断言从模板现场抽取源码执行，覆盖 SSE 误报、续跑上限、状态映射、vendor 本地化等
+# Java 单测查不到的问题。它不在 Maven 模块图内，必须单独触发，否则改了模板也不会有红灯。
+# 未安装 node 时只告警不阻断：门禁的硬约束是后端正确性，不能因为缺 node 让人无法推送。
+FRONTEND_CHANGED="$(changed_frontend)"
+if [ "$FULL" -eq 1 ] || [ -n "$FRONTEND_CHANGED" ]; then
+    if command -v node >/dev/null 2>&1; then
+        if [ -n "$FRONTEND_CHANGED" ]; then
+            echo "[verify] 前端改动：$(printf '%s\n' "$FRONTEND_CHANGED" | wc -l | tr -d ' ') 个文件"
+        fi
+        ( cd frontend-tests && node --test ) && echo "[verify] ✓ 前端纯判定回归" \
+            || { echo "[verify] ✗ 前端纯判定回归 失败" >&2; fail=1; }
+    else
+        echo "[verify] ! 未找到 node，跳过前端纯判定回归（请自行 cd frontend-tests && node --test）" >&2
+    fi
+else
+    echo "[verify] 无前端模板/静态资源改动，跳过前端纯判定回归"
 fi
 
 # 部署预检查的是 .env 填写完整性，属部署期约束而非代码正确性：
