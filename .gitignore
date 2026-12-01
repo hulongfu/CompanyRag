@@ -13,6 +13,8 @@ target/
 .classpath
 .vscode/
 node_modules/
+# npm 缓存目录（部分环境把 npm_config_cache 配成相对路径，跑 node --test 时会在 cwd 落下该目录）
+*.npm-cache/
 uploads/*
 !uploads/.gitkeep
 
