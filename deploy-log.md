@@ -2,14 +2,14 @@
 
 ## Git Push
 
-### 实施记录（2026-12-02 生效失败文档可删除 → 待提交、待推送 gitee & github）
+### 实施记录（2026-12-02 生效失败文档可删除 → gitee 成功 / github 失败，未重试）
 
 - commit_type:            BugFix
 - task_id:                0000
 - task_name:              生效失败（PUBLISHING + 管道 FAILED）文档无法删除
-- commit_hash:            待提交（本轮未 commit、未 push；推送属对外可见动作，须用户明确指示）
+- commit_hash:            a43866e
 - branch:                 main
-- remote:                 待推送到 gitee 与 github
+- remote:                 gitee 成功（`8058462..a43866e`）；github **失败**（`error: RPC failed; curl 56 Recv failure: Connection was reset` + `send-pack: unexpected disconnect` + `fatal: the remote end hung up unexpectedly`，退出码 1）。按用户指示**未重试**，github 落后 1 个提交，待网络恢复后补推。
 - spec:                   docs/superpowers/specs/2026-12-02-failed-publishing-document-deletion-design.md（状态已回写「已实施」，§0.2 的 7 条订正已回写）
 - plan:                   docs/superpowers/plans/2026-12-02-failed-publishing-document-deletion.md
 - staged_files（工作区改动：业务与契约 8 改 + 本轮登记 3 改 + 计划与记忆 2 新增，共 13 个文件）:
@@ -28,11 +28,11 @@
   - .gientech/memories/session-memory/2026-12-02-failed-publishing-document-deletion.md（新增 - 会话记忆；该目录已被 git 跟踪，沿用既有惯例一并入库）
 - commit_message:         fix(document): PUBLISHING 守卫按管道终态放行删除并清理 state 行
                           （格式说明：deploy-log 早期登记的 `BugFix:0000_…` 与仓库惯例不符 —— 近 30 条提交 25 条用 conventional commits，`BugFix:`/`Feature:` 前缀近 200 条仅 2 条，故改用 conventional 格式）
-- commit_exit_code:       未执行（等待用户指示）
-- push_command:           未执行（等待用户指示）
-- push_exit_code:         未执行
-- remote_head:            未变更
-- result:                 代码与文档改动完成，红→绿取证齐全，窄范围验证全绿。**未 commit、未 push**。
+- commit_exit_code:       0（`git commit -F <msgfile>`；13 files changed, 923 insertions(+), 27 deletions(-)）
+- push_command:           `git push gitee main`；`git push origin main`（两者均由 pre-push 钩子先跑 `scripts/verify.sh`，输出 `[verify] 门禁通过`）
+- push_exit_code:         gitee = 0；github = 1（`curl 56 Recv failure: Connection was reset`，按指示未重试）
+- remote_head:            gitee/main = `a43866e`；origin/main 未变更（落后 1 个提交）
+- result:                 已提交并推送 gitee 成功；github 因网络失败未重试。
   根因：`publish_status=PUBLISHING` 且后置段（向量化/上架）失败时，管道已落 `FAILED` 但发布态无任何出口可迁移走，删除守卫无条件 409 ⇒ 用户既不能删除也无法自愈收敛，只能改库。
   变更内容：`deleteDocument` 的 PUBLISHING 分支由「无条件 409」改为「一次查该文档全部 `document_pipeline_state` 行 + 内存存在性判定」——全部终态且 `create_time` 最新一条为 `FAILED` 才放行，其余（无行 / 任一非终态 / 最新为 SUCCESS / status 为 null 或非法枚举名）仍 409。判据刻意不用 `PipelineStatus.isTerminal()` 直接放行，因 `SUCCESS + PUBLISHING` 是启动补偿对账候选，放行会破坏对账链；`status` 解析 fail-closed（前置 null 判断 + catch IAE），不让 `valueOf` 逃成 500。放行路径新增清理该文档全部 state 行（位置固定在 `deleteById` 之后、`publishEvent` 之前，失败整事务回滚），并打 warn 日志记录 documentId/tenantId/taskId/errorStep/errorMsg。`PUBLISHED`/`PENDING_APPROVAL`/`EXPIRED` 三态拒绝行为与文案逐字不变（`git diff` 反向核对为空），`NONE`/`REJECTED` 放行不变。前端两页 tooltip 由「暂不能删除」改为「生效失败…可直接删除（将一并清理管道记录）」。零 SQL、零 DDL、零配置、零跨模块签名变化。
   风险点（数据库/权限）：本轮零 SQL 与 DDL；`stateMapper` 读写走 MyBatis-Plus + `document_pipeline_state` 的 `ENABLE + FORCE ROW LEVEL SECURITY`（`tenant_isolation_pipeline` 策略），QueryWrapper 显式带 `eq("tenant_id", tenantId)` 与 RLS 双保险，跨租户读/删均被双层拦截；放行删除会物理删除管道历史行（含 SUCCESS 行），属不可逆动作，故判据取保守侧（无行即拒绝）。
