@@ -96,7 +96,7 @@
 - **说明**：删除文档
 - **请求头**：`X-Tenant-Id: {tenantId}`
 - **响应**：`R<Void>`
-- **删除保护**：`publishStatus ∈ {PENDING_APPROVAL, PUBLISHING, PUBLISHED, EXPIRED}` 时拒绝删除，返回 `409`，`msg` 携带当前发布态；仅 `NONE`/`REJECTED` 可删。拦截发生在任何删除动作之前（向量、切片、主记录均不留痕）
+- **删除保护**：`publishStatus ∈ {PENDING_APPROVAL, PUBLISHED, EXPIRED}` 一律拒绝删除，返回 `409`，`msg` 携带当前发布态。`publishStatus == PUBLISHING` 时按该文档的 `document_pipeline_state` 行判定：**全部行均为终态、且最新一条为 `FAILED`** ⇒ 生效流程已终止、无在途执行体，**放行删除并一并清理该文档的全部 `document_pipeline_state` 行**；存在任一行处于非终态、或无任何行、或最新一条为 `SUCCESS` 时返回 `409`。`NONE`/`REJECTED` 直接放行。除 `PUBLISHING` 终态放行外的所有拒绝分支，拦截发生在任何删除动作之前（向量、切片、主记录、管道记录均不留痕）。
 
 ## 审批中心
 

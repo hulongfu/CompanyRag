@@ -1,7 +1,9 @@
 # 生效失败文档可删除 — 设计文档 v1
 
 日期：2026-12-02
-状态：v1（三段设计逐段确认后落盘，待实施）
+状态：v1（三段设计逐段确认后落盘；已实施，红→绿取证见 `deploy-log.md` 同日实施记录）
+
+> 实施期订正来源：`docs/superpowers/plans/2026-12-02-failed-publishing-document-deletion.md` §0.2 的 7 条事实性订正（引用行号偏移、自愈连接改述、varargs matcher 口径、`valueOf(null)` 的 NPE、`MAVEN_REPO_LOCAL` 前提、红灯裸调与基线工作区口径）已逐条回写至本文 §1.2 / §3.2 / §3.4 / §7.1 / §7.3。
 范围：`company-rag-document` 的 `DocumentParseServiceImpl.deleteDocument` 守卫判定 + 两个前端模板的 tooltip 文案 + `.gientech/harness/api-contracts.md` 删除接口契约 + `DocumentDeleteGuardTest` / `doc-actions-guards.test.js`
 范围外：「终止生效」端点、`DocumentPublishService` 状态机改动、`document_pipeline_state` 表结构与索引、存量孤儿 state 行清理、自愈收敛器与 `retryStep` 逻辑、`PUBLISHED`/`PENDING_APPROVAL`/`EXPIRED` 三态守卫（见 §8）
 
@@ -22,8 +24,8 @@
 | # | 事实 | 证据 |
 |---|------|------|
 | 1 | 删除守卫只要 `publish_status == PUBLISHING` 就无条件 409，不看管道是否还在跑 | `DocumentParseServiceImpl.java:174-176` |
-| 2 | `PUBLISHING` 的唯一正常出口是 `markPublished`（后置段跑成功） | `DocumentPublishService.java:64`；`DocumentPublishServiceImpl.java:101` 合法来源 `{PUBLISHING, NONE}` |
-| 3 | `markRejected` 虽然允许 `PUBLISHING → REJECTED`，但触发它需要一张 PENDING 的审批单；后置段失败时审批决策**早已提交**，单据已是终态，无可拒绝对象 | `DocumentPublishServiceImpl.java:106` 合法来源 `{PENDING_APPROVAL, PUBLISHING}`；`DocumentPipelineCompensation.java:291-297` 明确「审批单还在 PENDING ⇒ 决策根本没提交」，反向即「决策已提交 ⇒ 单据非 PENDING」 |
+| 2 | `PUBLISHING` 的唯一正常出口是 `markPublished`（后置段跑成功） | `DocumentPublishService.java:64`；`DocumentPublishServiceImpl.java:100-101` 合法来源 `{PUBLISHING, NONE}` |
+| 3 | `markRejected` 虽然允许 `PUBLISHING → REJECTED`，但触发它需要一张 PENDING 的审批单；后置段失败时审批决策**早已提交**，单据已是终态，无可拒绝对象 | `DocumentPublishServiceImpl.java:105-106` 合法来源 `{PENDING_APPROVAL, PUBLISHING}`；`DocumentPipelineCompensation.java:291-297` 明确「审批单还在 PENDING ⇒ 决策根本没提交」，反向即「决策已提交 ⇒ 单据非 PENDING」 |
 | 4 | 自愈收敛器自动重投有上限，超限后「永久留人工处理」 | `DocumentPublishingSelfHealer.java:78-80`（`max-retries:3`）、`:189-191`（达上限直接 return）、类注释 `:70` |
 | 5 | 人工 `retryStep` 对确定性失败（如 embedding 服务稳定拒绝该文档内容）永远失败，每次重投都落回 `FAILED` | `DocumentPipelineServiceImpl.java:250-267` 后置段补跑分支 |
 
@@ -78,7 +80,7 @@ A 的精确性在于：它只在「**没有任何在途执行体**」这一可�
 
 ### 3.2 多行场景：用「存在性判定」而非「取最新一条」
 
-`document_pipeline_state` 表上**无 `document_id` 唯一约束**（`DocumentPipelineServiceImpl.java:154` 注释已确认），一个文档可能有多条历史行。既有两处读法都是「取最新一条」：
+`document_pipeline_state` 表上**无 `document_id` 唯一约束**（`DocumentPipelineServiceImpl.java:153` 注释已确认），一个文档可能有多条历史行。既有两处读法都是「取最新一条」：
 
 | 位置 | 取法 |
 |------|------|
@@ -104,7 +106,7 @@ if (最新一行的 status == FAILED)          → 放行
 
 「存在任一行非终态」这一步**可以**复用 `PipelineStatus.valueOf(...).isTerminal()` 取反 —— `SUCCESS` 是终态、会通过这道闸，再由最后一个分支（`最新一条 != FAILED`）拦下，不会误放行。
 
-`status` 为 null 或非法枚举名时按**非终态**处理（fail-closed，走 409），不得让 `IllegalArgumentException` 从 `valueOf` 逃到调用方变成 500。
+`status` 为 null 或非法枚举名时按**非终态**处理（fail-closed，走 409），不得让 `IllegalArgumentException` 从 `valueOf` 逃到调用方变成 500。落地写法：**先做 `status == null` 前置判断**（`valueOf(null)` 抛的是 NPE 而非 IAE，只 catch IAE 会漏），再 `catch (IllegalArgumentException)`。
 
 该查询与 `assembleStatuses` 同为「一次查全部行」，不新增索引依赖。
 
@@ -133,13 +135,22 @@ if (最新一行的 status == FAILED)          → 放行
 唯一需要防的并发对象是自愈收敛器：
 
 1. `DocumentPublishingSelfHealer.dispatch`（`:188-195`）在重投**之前**先 `claim(row)` CAS：`UPDATE ... SET status='VECTORIZING' WHERE task_id=? AND status='FAILED' AND retry_count < 上限`（`:216-222`），`rows=0` 即让路。
-2. 因此「读到 `state.status == FAILED`」这个前提天然排斥「自愈已抢占成功」—— 抢占后 state 即非 `FAILED`，删除会走 409 分支。
-3. 残余窗口：删除事务读到 `FAILED` 之后、自愈恰好 `claim`。两个事务在数据库层真并发（自愈走 `onTenantConnection` 的独立连接自动提交，`:236-245`），靠 **`document_pipeline_state` 该行的行锁**串行化：删除的 `DELETE` 与自愈的 `UPDATE` 争同一行，后到者阻塞。
-   - 删除先拿到行锁 → 自愈 `claim` 的 `WHERE status='FAILED'` 在行被删后影响 0 行 → 自愈让路，不投递。
-   - 自愈先拿到行锁 → 删除的 `DELETE` 在自愈提交后执行，仍删掉该行（`DELETE` 不校验 status）；随后自愈投递的后置段读 `rag_document` 得 null，`VectorizeStep:47-50` 抛 `PipelineNotFoundAfterDelete`，由 `PipelineStepExecutorTemplate:226-230` 捕获、`stateMapper.deleteById(taskId)` 删一个已不存在的行（0 行，无害），**不留半套向量**（向量化尚未插入即中止）。
-4. 删除的四步（§4）在同一 `@Transactional(rollbackFor = Exception.class)`（`:166`）内，`jdbcTemplate` 与 MyBatis-Plus mapper 共用同一事务连接，不存在「向量删了、文档没删」的中间态。
+2. **（2026-12-02 实施后订正）** 原稿称「读到 `state.status == FAILED` 天然排斥自愈已抢占成功」——该论断**不成立**。守卫的 `selectList` 是普通 MVCC 读，**不加行锁**，读到的是**读取那一刻之前已提交**的快照。`claim` 只要在守卫读**之后**提交，守卫就仍拿着 `FAILED` 这个已过期的判断依据继续放行。故 CAS 只保证「不会有两个执行体同时跑」，**不保证**「守卫读到 FAILED 就一定没有执行体被投递」。
+3. 竞态时序（**读在前、claim 在后**；顺序不可颠倒，若 claim 先提交则守卫读到 `VECTORIZING`、直接走 409，竞态不成立）：
+   - T1 删除事务：`stateMapper.selectList` 读到 `FAILED`（无锁快照）；
+   - T2 自愈：`claim` 的 `UPDATE ... WHERE status='FAILED'` 成功并**提交**（T1 未持该行任何锁，不阻塞），随后投递后置段；
+   - T1：依次删向量、chunk、`rag_document`，**全程未提交**；
+   - T2 后置段：`VectorizeStep:47` 的 `selectById` 与 `:51` 的 `chunkMapper.selectList` 看不到 T1 未提交的 DELETE ⇒ 读到旧 document 与旧 chunk，照常 embed 并 `INSERT INTO vector_store`；
+   - T1：`stateMapper.delete` 后 commit。
+   - **结果：document / chunk / state 全部消失，但后置段刚写入的向量留在 `vector_store`，其 `chunk_id` 指向已不存在的 chunk —— 留下孤儿向量。** 原稿「不留半套向量（向量化尚未插入即中止）」的结论在该路径上不成立：`selectById` 读到的是旧行，压根不会抛 `PipelineNotFoundAfterDelete`。
+   - 检索侧已核实会命中：`FullTextRetriever:39-43` 直接查 `vector_store`，**不 join `rag_document`**，孤儿向量可被召回并进入上下文。
+   - **不要指望 `VectorizeStep:69` 的 `ON CONFLICT (chunk_id) ... DO NOTHING` 兜住**：该去重只在**已提交的冲突行**上生效，T1 的向量 `DELETE` 尚未提交，T2 看不见 ⇒ 冲突不成立、`INSERT` 照常执行。它防的是「同一 chunk 重复向量化」，不是「写入已删除文档的向量」，二者不是同一件事。
+   - 窗口宽度取决于 T2 后置段耗时：`VectorizeStep` 与 `PipelineStepExecutorTemplate` **均无 `@Transactional`**，逐条自动提交，`selectById` 与末尾 `INSERT` 之间夹着 N 次 `embed` 网络调用 ⇒ 窗口是「整个向量化耗时」（chunk 多时可达数十秒），**不是**原稿估计的「删除事务数百毫秒」。仍要求 `claim` 恰落在 T1 的读与提交之间，概率低但非零。
+4. 行锁仍然起作用的部分：删除的 `DELETE` 与自愈 `claim` 的 `UPDATE` 争同一行，不会双双改写；但**判据读取发生在加锁之前**，且 `deleteVectors` 与后置段 `INSERT` 之间没有任何互斥 —— 这正是漏向量的直接原因。
+5. 可行的收敛方向（**本轮未实施**，登记为已知风险，见 `docs/known-improvements-inventory.md` D4）：守卫放行前对该文档的 state 行做 `SELECT ... FOR UPDATE`，把「判据读取」纳入行锁保护 —— 自愈 `claim` 将阻塞至删除事务提交，届时 `WHERE status='FAILED'` 命中 0 行、自愈让路，后置段根本不被投递。代价是守卫多一次带锁查询。
+6. 删除的四步（§4）在同一 `@Transactional(rollbackFor = Exception.class)`（`:166`）内，`jdbcTemplate` 与 MyBatis-Plus mapper 共用同一事务连接，不存在「向量删了、文档没删」的中间态。
 
-人工 `retryStep` 同理：它先把 state 改成 `VECTORIZING` 再提交（`DocumentPipelineServiceImpl.java:259-266`），改完即不再满足放行条件。
+人工 `retryStep` 同理：它先把 state 改成 `VECTORIZING` 再提交（`DocumentPipelineServiceImpl.java:259-266`）。但订正同上 —— 守卫读的是快照，若 `retryStep` 恰在守卫读之后、删除事务提交之前提交，仍会落入 §3.4-3 的同一窗口；它只是把「改状态」提前，不构成额外的并发保证。
 
 ---
 
@@ -254,7 +265,7 @@ if (最新一行的 status == FAILED)          → 放行
 
 | 动作 | 生产实际调用 | 可用 matcher 写法 |
 |------|-------------|-----------------|
-| 删向量 | `jdbcTemplate.update(sql, String.valueOf(id), String.valueOf(tenantId))`（`deleteVectors:256-262`，varargs 实传 **2 个** `Object`） | `verify(jdbcTemplate).update(anyString(), any(Object[].class))`（与既有 `assertNoDeleteTouched:80` 同写法）；若改写成 `any(), any()` 必须与实参个数严格一致 |
+| 删向量 | `jdbcTemplate.update(sql, String.valueOf(id), String.valueOf(tenantId))`（`deleteVectors:256-262`，varargs 实传 **2 个** `Object`） | **正向 verify 用逐元素 matcher**：`verify(jdbcTemplate).update(anyString(), anyString(), anyString())`（`DocumentParseServiceImplEventTest:62` 同写法）；`any(Object[].class)` **仅用于 `never()`**（`assertNoDeleteTouched:80`），正向写法匹配不到 varargs 实传元素，会误判「实现没删向量」 |
 | 删 chunk | `chunkMapper.delete(QueryWrapper)`（`:188`） | `verify(chunkMapper).delete(any())` |
 | 删文档 | `documentMapper.deleteById(id)`（`:195`） | `verify(documentMapper).deleteById(DOC_ID)` |
 | 删 state（新增） | `stateMapper.delete(QueryWrapper)` | `verify(stateMapper).delete(any())` |
@@ -264,7 +275,11 @@ if (最新一行的 status == FAILED)          → 放行
 
 既有 7 例（`@Test` 在 `:88` / `:99` / `:108` / `:117` / `:128` / `:138` / `:150`）**断言逐字不动**，仅在 `setUp` 构造器补 `stateMapper` 参数（`:67`）、在 `assertNoDeleteTouched()` 加一条 `verify(stateMapper, never()).delete(any())`。合计 `7 + 6 = 13` 例。
 
-命令（窄范围）：`mvn -o -pl company-rag-document -Dtest=DocumentDeleteGuardTest test`
+命令（窄范围，须先 `export MAVEN_REPO_LOCAL="D:/programFile/ai-repository"`，本机本地仓库不在 `~/.m2/repository`，离线模式不带该参数连 parent POM 都解析不到）：
+
+```bash
+mvn -o -Dmaven.repo.local="$MAVEN_REPO_LOCAL" -pl company-rag-document -Dtest=DocumentDeleteGuardTest test
+```
 
 ### 7.2 `doc-actions-guards.test.js` 追加 1 例
 
@@ -278,7 +293,7 @@ if (最新一行的 status == FAILED)          → 放行
 
 | 步 | 工作区状态 | 期望 |
 |----|-----------|------|
-| ① | `DocumentParseServiceImpl` 新增 `private final DocumentPipelineStateMapper stateMapper` 字段与 3 处测试构造器适配；**`PUBLISHING` 分支逻辑一字未改、state 删除未加**；新增 §7.1 的 6 条用例 | `publishing_with_failed_pipeline_can_be_deleted` **红**（当前无条件 409，`deleteDocument` 抛出的 `BizException` 属未预期异常，在 JUnit 5 下计入 **Errors** 而非 Failures）；其余 5 条新用例**绿**（当前同样 409，属行为等价部分）；既有 7 例全绿。共 `Tests run: 13, Errors: 1`。这条红灯是放行分支判别力的唯一证据，必须留存输出；该中间态属工作区内步骤，不单独提交 |
+| ① | `DocumentParseServiceImpl` 新增 `private final DocumentPipelineStateMapper stateMapper` 字段与 3 处测试构造器适配；**`PUBLISHING` 分支逻辑一字未改、state 删除未加**；新增 §7.1 的 6 条用例 | `publishing_with_failed_pipeline_can_be_deleted` **红**（当前无条件 409，`deleteDocument` 抛出的 `BizException` 属未预期异常，在 JUnit 5 下计入 **Errors** 而非 Failures）；其余 5 条新用例**绿**（当前同样 409，属行为等价部分）；既有 7 例全绿。共 `Tests run: 13, Errors: 1`。这条红灯是放行分支判别力的唯一证据，必须留存输出；该中间态属工作区内步骤，不单独提交。**用例 1 必须裸调 `deleteDocument`，不得包 `assertDoesNotThrow`** —— 包了会把未预期异常就地吞成断言失败，红灯从 `Errors: 1` 变成 `Failures: 1`，与「守卫未改 ⇒ BizException 未被预期」的取证口径不符。**工作区口径**：本步基线是「除计划/spec 自身文件外干净」，其余未跟踪文件须先确认归属。 |
 | ② | 守卫判定（§3）+ state 清理与 warn 日志（§4）落地 | 全绿，`Tests run: 13, Failures: 0, Errors: 0`。特别注意 `publishing_with_mixed_pipeline_states_cannot_be_deleted` 必须绿 —— 它证明实现是存在性判定而非「取最新一条」 |
 | ③ | 前端文案 + `doc-actions-guards.test.js` 新例落地 | `node --test` 全绿 |
 
@@ -313,7 +328,7 @@ if (最新一行的 status == FAILED)          → 放行
 | 风险 | 等级 | 说明与缓解 |
 |------|------|-----------|
 | **「无 state 行 → 409」可能挡住一类合法删除** | 警告 | 理论上 `markPublishing` 必然有 state（后置段由管道驱动）。若现场出现 `PUBLISHING` + 无 state 的脏数据，用户仍删不掉。**这是刻意选择的保守侧**：另一侧「无 state 视为从未进管道、直接放行」会让脏数据绕过护栏。若真出现，日志会打 409 文案，运维可从 §4.3 的 warn 与既有对账日志定位 |
-| 放行后自愈与删除竞态留下半套向量 | 警告 | §3.4：CAS 抢占使 `FAILED` 前提天然排斥并发；残余窗口由 `@Transactional` + 行锁收敛；真撞上走既有 `PipelineNotFoundAfterDelete` 路径 |
+| 放行后自愈与删除竞态留下**孤儿向量** | **警告** | 见 §3.4（本轮实施后订正）：守卫读 state 不加锁，自愈 `claim` 可在守卫读**之后**提交；后置段看不到未提交的 DELETE，会照常 embed 并写入向量 ⇒ 文档/chunk/state 全删但向量残留。`FullTextRetriever:39-43` 不 join `rag_document`，孤儿向量**可被检索命中**。窗口宽度是「整个向量化耗时」（后置段无 `@Transactional`，夹着 N 次 embed 调用），非删除事务耗时；仍要求 `claim` 恰落在守卫读与删除提交之间，概率低但非零，**未做并发实测**。本轮按最小范围**未修复**，登记为 `docs/known-improvements-inventory.md` D4，收敛方向见 §3.4-5 |
 | 构造器参数变化导致其他测试类编译失败 | 警告 | §3.3：全仓 3 处构造点（`DocumentDeleteGuardTest:67`、`DocumentDetailTest:55`、`DocumentParseServiceImplEventTest:46`）全部受影响。实施时以 `mvn -o -pl company-rag-document test-compile` 全量确认，不留到运行期 |
 | 实现退化成「取最新一条」，多行场景误放行 | 警告 | §3.2 明确要求存在性判定；§7.1 的 `publishing_with_mixed_pipeline_states_cannot_be_deleted` 是该退化的专用探针。与展示口径（`assembleStatuses` 取最新一条）**刻意不一致**：展示取错行只是显示不准，守卫取错行是误放行，两侧安全要求不同 |
 | 用户误删「重跑其实能成功」的文档 | 建议 | 删除前有二次确认；tooltip 用「重跑**通常**仍会失败」而非绝对表述 —— 依据是自愈已耗尽 3 次额度（`DocumentPublishingSelfHealer.java:79`），但人工 `retryStep` 对 transient 故障（如 embedding 服务恢复后）仍可能成功。真需要保留重跑机会的用户，可在自愈 5 分钟周期内等它自行恢复：届时 state 离开 `FAILED`，删除自动回到 409，无需本设计额外设卡 |

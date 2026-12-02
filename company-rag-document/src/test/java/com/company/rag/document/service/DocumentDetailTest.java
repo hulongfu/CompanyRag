@@ -5,6 +5,7 @@ import com.company.rag.document.entity.Document;
 import com.company.rag.document.entity.DocumentChunk;
 import com.company.rag.document.mapper.DocumentChunkMapper;
 import com.company.rag.document.mapper.DocumentMapper;
+import com.company.rag.document.pipeline.DocumentPipelineStateMapper;
 import com.company.rag.document.service.impl.DocumentParseServiceImpl;
 import com.company.rag.document.splitter.DocumentSplitter;
 import org.junit.jupiter.api.BeforeEach;
@@ -47,13 +48,15 @@ class DocumentDetailTest {
     private ApplicationEventPublisher eventPublisher;
     @Mock
     private DocumentPublishService publishService;
+    @Mock
+    private DocumentPipelineStateMapper stateMapper;
 
     private DocumentParseServiceImpl service;
 
     @BeforeEach
     void setUp() {
         service = new DocumentParseServiceImpl(vectorStore, splitters, documentMapper, chunkMapper,
-                jdbcTemplate, eventPublisher, publishService);
+                jdbcTemplate, eventPublisher, publishService, stateMapper);
     }
 
     private Document doc(long id) {

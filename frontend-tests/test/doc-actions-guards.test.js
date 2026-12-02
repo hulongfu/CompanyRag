@@ -62,6 +62,28 @@ test('index.html 的删除入口必须对 viewer 隐藏（回归保护）', () =
         '聊天页删除入口缺少 role 守卫');
 });
 
+// ---------- 1.1 生效失败可删除提示（后端已放开终态放行，两页必须同口径） ----------
+
+test('两页「生效失败可删除」提示必须逐字一致，且不得回退成旧的禁删文案', () => {
+    // [^>]*? 把匹配限制在同一个标签内：否则 title 会跨到后面别的元素上，取到不相干的提示
+    const RE = /v-if="[^"]*publishStatus === 'PUBLISHING'[^"]*"[^>]*?title="([^"]*)"/;
+    const pick = (name, html) => {
+        const text = compact(html);
+        const hits = text.match(new RegExp(RE.source, 'g')) || [];
+        assert.equal(hits.length, 1, `${name}: PUBLISHING 提示锚点必须唯一，否则断言可能匹配到别的 span`);
+        const m = text.match(RE);
+        assert.ok(m, `${name}: 缺少 PUBLISHING 生效失败提示`);
+        return m[1];
+    };
+    const i = pick('index.html', indexHtml);
+    const d = pick('documents.html', documentsHtml);
+    // 两页 v-if 写法本就不同（index 多一个恒真的 combineStatus(doc).terminal），故只断言文案相等
+    assert.equal(i, d, '两页提示文案不一致：用户会以为两页行为不同');
+    assert.doesNotMatch(i, /暂不能删除/, '仍是旧的禁删文案：后端已放开「管道终态 FAILED」放行');
+    assert.match(i, /生效失败/);
+    assert.match(i, /可直接删除/);
+});
+
 for (const [name, html, signature, next] of DELETE_ENTRIES) {
     test(`${name}: 删除必须二次确认，且确认早于 DELETE 请求`, () => {
         const body = bodyAfter(html, signature, next);

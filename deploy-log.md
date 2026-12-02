@@ -2,6 +2,70 @@
 
 ## Git Push
 
+### 实施记录（2026-12-02 生效失败文档可删除 → 待提交、待推送 gitee & github）
+
+- commit_type:            BugFix
+- task_id:                0000
+- task_name:              生效失败（PUBLISHING + 管道 FAILED）文档无法删除
+- commit_hash:            待提交（本轮未 commit、未 push；推送属对外可见动作，须用户明确指示）
+- branch:                 main
+- remote:                 待推送到 gitee 与 github
+- spec:                   docs/superpowers/specs/2026-12-02-failed-publishing-document-deletion-design.md（状态已回写「已实施」，§0.2 的 7 条订正已回写）
+- plan:                   docs/superpowers/plans/2026-12-02-failed-publishing-document-deletion.md
+- staged_files（工作区改动：业务与契约 8 改 + 本轮登记 3 改 + 计划与记忆 2 新增，共 13 个文件）:
+  - company-rag-document/.../service/impl/DocumentParseServiceImpl.java（修改 - 注入 DocumentPipelineStateMapper；PUBLISHING 分支改为「全终态 + 最新一条 FAILED」存在性判定；放行路径 deleteById 之后、publishEvent 之前清理全部 state 行 + warn 日志）
+  - company-rag-document/src/test/.../DocumentDeleteGuardTest.java（修改 - 构造器适配 + stateMapper mock + assertNoDeleteTouched 增 never().delete + 新增 6 例，合计 13）
+  - company-rag-document/src/test/.../service/DocumentDetailTest.java（修改 - 仅构造器适配）
+  - company-rag-document/src/test/.../service/DocumentParseServiceImplEventTest.java（修改 - 仅构造器适配，未加任何 stateMapper stub，保持默认 STRICT_STUBS）
+  - company-rag-web/src/main/resources/templates/index.html（修改 - PUBLISHING tooltip 文案）
+  - company-rag-web/src/main/resources/templates/documents.html（修改 - tooltip 文案 + 409 注释订正为「生效中（管道未失败）」）
+  - frontend-tests/test/doc-actions-guards.test.js（修改 - 新增两页 tooltip 逐字一致 + 禁删文案不得回退 1 例）
+  - .gientech/harness/api-contracts.md（修改 - DELETE /api/document/{id} 删除保护段按 spec §5.3 替换）
+  - docs/superpowers/specs/2026-12-02-...-design.md（修改 - 状态回写 + 7 条订正；另订正 §3.4 并发论证，见下「设计层遗留」）
+  - docs/superpowers/plans/2026-12-02-...-deletion.md（新增 - 未跟踪；实施后回写一处正则订正：改用 `[^>]*?title` 替代原稿 `\s+title`。注：初版回写注释曾误称「原稿两页各 0 命中」，该取证有误 —— 复核脚本实测 OLD/NEW 在两页 raw 与 compact 口径下**均各 1 命中**（真实属性顺序是 `v-if` → 换行 → `title` → `style`，style 在 title 之后不在两者之间，`\s+title` 本来就能匹配）。改用 `[^>]*?` 的理由是「锁死同一标签、防跨标签取到别的 span 的 title」，不是「原稿跑不通」；注释已按此订正）
+  - docs/known-improvements-inventory.md（修改 - 新增 D4：放行删除与自愈收敛器的孤儿向量竞态，登记为已知遗留）
+  - deploy-log.md（修改 - 本条实施记录）
+  - .gientech/memories/session-memory/2026-12-02-failed-publishing-document-deletion.md（新增 - 会话记忆；该目录已被 git 跟踪，沿用既有惯例一并入库）
+- commit_message:         fix(document): PUBLISHING 守卫按管道终态放行删除并清理 state 行
+                          （格式说明：deploy-log 早期登记的 `BugFix:0000_…` 与仓库惯例不符 —— 近 30 条提交 25 条用 conventional commits，`BugFix:`/`Feature:` 前缀近 200 条仅 2 条，故改用 conventional 格式）
+- commit_exit_code:       未执行（等待用户指示）
+- push_command:           未执行（等待用户指示）
+- push_exit_code:         未执行
+- remote_head:            未变更
+- result:                 代码与文档改动完成，红→绿取证齐全，窄范围验证全绿。**未 commit、未 push**。
+  根因：`publish_status=PUBLISHING` 且后置段（向量化/上架）失败时，管道已落 `FAILED` 但发布态无任何出口可迁移走，删除守卫无条件 409 ⇒ 用户既不能删除也无法自愈收敛，只能改库。
+  变更内容：`deleteDocument` 的 PUBLISHING 分支由「无条件 409」改为「一次查该文档全部 `document_pipeline_state` 行 + 内存存在性判定」——全部终态且 `create_time` 最新一条为 `FAILED` 才放行，其余（无行 / 任一非终态 / 最新为 SUCCESS / status 为 null 或非法枚举名）仍 409。判据刻意不用 `PipelineStatus.isTerminal()` 直接放行，因 `SUCCESS + PUBLISHING` 是启动补偿对账候选，放行会破坏对账链；`status` 解析 fail-closed（前置 null 判断 + catch IAE），不让 `valueOf` 逃成 500。放行路径新增清理该文档全部 state 行（位置固定在 `deleteById` 之后、`publishEvent` 之前，失败整事务回滚），并打 warn 日志记录 documentId/tenantId/taskId/errorStep/errorMsg。`PUBLISHED`/`PENDING_APPROVAL`/`EXPIRED` 三态拒绝行为与文案逐字不变（`git diff` 反向核对为空），`NONE`/`REJECTED` 放行不变。前端两页 tooltip 由「暂不能删除」改为「生效失败…可直接删除（将一并清理管道记录）」。零 SQL、零 DDL、零配置、零跨模块签名变化。
+  风险点（数据库/权限）：本轮零 SQL 与 DDL；`stateMapper` 读写走 MyBatis-Plus + `document_pipeline_state` 的 `ENABLE + FORCE ROW LEVEL SECURITY`（`tenant_isolation_pipeline` 策略），QueryWrapper 显式带 `eq("tenant_id", tenantId)` 与 RLS 双保险，跨租户读/删均被双层拦截；放行删除会物理删除管道历史行（含 SUCCESS 行），属不可逆动作，故判据取保守侧（无行即拒绝）。
+- 设计层遗留（本轮仅登记，**未改代码**）：spec §3.4 原「靠 `document_pipeline_state` 行锁串行化」的论证有瑕疵 —— 守卫 `stateMapper.selectList` 是普通 MVCC 读、不加行锁，读到的是「读取那一刻之前已提交」的快照；自愈 `claim` **只要在守卫读之后提交**即可（时序不可颠倒：claim 若先提交，守卫读到 `VECTORIZING` 会走 409，竞态不成立），随后投递的后置段看不到未提交的 DELETE，会照常 embed 并写入 `vector_store`，最终文档/chunk/state 全删而**向量残留**；`FullTextRetriever:39-43` 不 join `rag_document`，孤儿向量可被检索命中（原稿「不留半套向量」结论在该路径不成立）。窗口宽度是后置段整个向量化耗时（无 `@Transactional`，夹 N 次 embed 调用），仍要求 claim 恰落在守卫读与删除提交之间，概率低但非零，且属**时序逻辑推演，未做并发实测**。实现严格按 spec 落地，无实现偏差；按最小范围原则本轮不引入新的并发控制，已订正 spec §3.4/§9 并登记为 `docs/known-improvements-inventory.md` D4（收敛方向：守卫放行前 `SELECT ... FOR UPDATE`）。另在 §3.4-3 补一条防误判说明：`VectorizeStep:69` 的 `ON CONFLICT (chunk_id) ... DO NOTHING` **兜不住**该场景 —— 去重只在已提交的冲突行上生效，T1 的向量 DELETE 未提交、T2 看不见，冲突不成立、INSERT 照常执行；它防的是「同一 chunk 重复向量化」，不是「写入已删除文档的向量」。
+- note:                   手工验收 V6/V7（需运行中的 app + pgvector）**未执行**，不以单测绿替代；psql 取证须先 `SET app.tenant_id = <tenantId>`（RLS FORCE）。
+
+- 窄范围验证（逐条实跑，cwd `D:/tmp/CompanyRag`，Git Bash，先 `export MAVEN_REPO_LOCAL="D:/programFile/ai-repository"`）:
+  1. 红灯（守卫未改，仅加字段 + 构造器适配 + 6 例新用例）
+     - command: `mvn -o -Dmaven.repo.local="$MAVEN_REPO_LOCAL" -pl company-rag-document test -Dtest=DocumentDeleteGuardTest -Dsurefire.failIfNoSpecifiedTests=false`
+     - output: `Tests run: 13, Failures: 0, Errors: 1, Skipped: 0` + `BUILD FAILURE`；surefire 报告唯一红为 `publishing_with_failed_pipeline_can_be_deleted`，异常 `BizException: 文档正在向量化上架中（PUBLISHING），不允许删除；请稍后重试`（计入 Errors 而非 Failures，符合取证口径）
+  2. 绿灯（守卫判定 + state 清理落地后）
+     - command: 同上
+     - output: `Tests run: 13, Failures: 0, Errors: 0, Skipped: 0` + `BUILD SUCCESS`（含 `publishing_with_mixed_pipeline_states_cannot_be_deleted` 绿，证明是存在性判定而非取最新一条）
+  3. 不变量反向核对
+     - `git diff -U0 -- DocumentParseServiceImpl.java | grep -E '^[-+].*(已上架|PENDING_APPROVAL|EXPIRED)'` → 空（三态文案零改动）
+     - `grep -c '文档正在向量化上架中（PUBLISHING），不允许删除；请稍后重试'` → `1`（三个拒绝分支共用同一常量）
+     - `grep -n 'PipelineStatus.valueOf'` → 仅 `:266` 一处（收敛在 fail-closed 辅助方法内）
+  4. document 模块回归
+     - command: `mvn -o -Dmaven.repo.local="$MAVEN_REPO_LOCAL" -pl company-rag-document test`
+     - output: `Tests run: 162, Failures: 0, Errors: 0, Skipped: 0` + `BUILD SUCCESS`（基线 156 + 新增 6）
+  5. web 模块（verify.sh 会纳入，先本地确认）
+     - command: `mvn -o -Dmaven.repo.local="$MAVEN_REPO_LOCAL" -pl company-rag-web -am -DskipTests install` → RC=0；`mvn -o -Dmaven.repo.local="$MAVEN_REPO_LOCAL" -pl company-rag-web test`
+     - output: `Tests run: 197, Failures: 0, Errors: 0, Skipped: 0` + `BUILD SUCCESS`
+  6. 前端守卫
+     - command: `cd frontend-tests && node --test test/doc-actions-guards.test.js`
+     - 红灯（模板未改时）：`# tests 28 / # pass 27 / # fail 1`，失败原因 `actual: '该文档发布态为生效中，暂不能删除；请重跑或联系管理员'`
+     - 绿灯（模板改后）：`# tests 28 / # pass 28 / # fail 0`
+     - 全量前端：`cd frontend-tests && node --test` → `# tests 88 / # pass 88 / # fail 0`（基线 87 + 新增 1）
+  7. 本地门禁
+     - command: `bash scripts/verify.sh`
+     - output: R1 模块依赖方向 ✓、P-4 集成测试标签纪律 ✓、受影响模块 `company-rag-document,company-rag-web` 安装与测试 ✓、前端纯判定回归（3 个文件改动）✓、部署预检 ✓ ⇒ `[verify] 门禁通过`（退出码 0）
+  - **显式声明：未跑全仓 `mvn test`、未跑 `-Pintegration-test`、未跑任何 `*IT.java`。**
+
 ### 最新推送（2026-09-23 MCP 动态工具注册后 ReactAgent 实时刷新 → gitee 成功 / github 成功）
 
 - commit_type:            BugFix

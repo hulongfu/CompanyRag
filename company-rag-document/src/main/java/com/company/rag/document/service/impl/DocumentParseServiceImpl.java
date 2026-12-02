@@ -7,6 +7,9 @@ import com.company.rag.document.entity.Document;
 import com.company.rag.document.entity.DocumentChunk;
 import com.company.rag.document.mapper.DocumentChunkMapper;
 import com.company.rag.document.mapper.DocumentMapper;
+import com.company.rag.document.pipeline.DocumentPipelineState;
+import com.company.rag.document.pipeline.DocumentPipelineStateMapper;
+import com.company.rag.document.pipeline.PipelineStatus;
 import com.company.rag.document.service.DocumentParseService;
 import com.company.rag.document.service.DocumentPublishService;
 import com.company.rag.document.splitter.DocumentSplitter;
@@ -23,6 +26,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -46,6 +50,9 @@ import java.util.UUID;
 public class DocumentParseServiceImpl implements DocumentParseService {
 
     private static final Tika tika = new Tika();
+    /** PUBLISHING 不放行时的 409 文案：三个不放行分支共用，逐字沿用改造前原文（spec §5.1） */
+    private static final String PUBLISHING_DELETE_DENIED =
+            "文档正在向量化上架中（PUBLISHING），不允许删除；请稍后重试";
     private final VectorStore vectorStore;
     private final List<DocumentSplitter> splitters;
     private final DocumentMapper documentMapper;
@@ -54,6 +61,8 @@ public class DocumentParseServiceImpl implements DocumentParseService {
     private final org.springframework.context.ApplicationEventPublisher eventPublisher;
     /** 发布态唯一读源（删除保护只读 currentPublishStatus，不写发布态） */
     private final DocumentPublishService publishService;
+    /** 生效失败放行判据的唯一读源：只读 document_pipeline_state，不写管道状态（spec §3.3） */
+    private final DocumentPipelineStateMapper stateMapper;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -166,13 +175,18 @@ public class DocumentParseServiceImpl implements DocumentParseService {
     @Transactional(rollbackFor = Exception.class)
     public void deleteDocument(Long id, Long tenantId) {
         // 删除保护（§6.1）：只读 publish_status 权威源，不掺 ETL 的 status。
-        // PUBLISHING 必须禁删——否则向量化跑到一半被删，后置段拿不到 state 后留下半套向量数据。
+        // PUBLISHING 默认禁删——向量化跑到一半被删，后置段拿不到 state 会留下半套向量数据；
+        // 唯一例外是「管道已全部终态且最新一条 FAILED」，此时不存在在途执行体（见下方分支）。
         String publishStatus = publishService.currentPublishStatus(id, tenantId);
         if (DocumentPublishService.PUBLISHED.equals(publishStatus)) {
             throw new BizException(409, "文档当前发布态为 PUBLISHED（已上架），不允许删除；请先在文档列表「下架」后再删除");
         }
         if (DocumentPublishService.PUBLISHING.equals(publishStatus)) {
-            throw new BizException(409, "文档正在向量化上架中（PUBLISHING），不允许删除；请稍后重试");
+            // 生效失败（管道已落 FAILED）时 PUBLISHING 只是诊断标记而非执行态，无任何出口可迁移走，
+            // 无条件禁删等于只能改库；仅当能证明「无在途执行体」时放行（spec §3）。
+            DocumentPipelineState failed = requireTerminatedPipelineForDelete(id, tenantId);
+            log.warn("生效失败文档放行删除（绕过 PUBLISHING 禁删护栏） | documentId={} | tenantId={} | taskId={} | errorStep={} | errorMsg={}",
+                    id, tenantId, failed.getTaskId(), failed.getErrorStep(), failed.getErrorMsg());
         }
         if (DocumentPublishService.PENDING_APPROVAL.equals(publishStatus)) {
             throw new BizException(409, "文档存在在途发布审批单（PENDING_APPROVAL），不允许删除；请先在审批中心处理（通过/拒绝）");
@@ -194,8 +208,78 @@ public class DocumentParseServiceImpl implements DocumentParseService {
         // 3. 删除文档记录
         documentMapper.deleteById(id);
         log.info("删除文档记录 | documentId={}", id);
+
+        // 4. 清理该文档全部管道记录：生效失败放行路径与「下架 → 删除」路径的孤儿行都在此收敛（spec §4.1/§4.4）。
+        //    必须在 deleteById 之后：state 删除失败则整事务回滚，文档还在、可重试；反之会留下「文档在、管道记录没了」
+        //    且无法通过重跑恢复的更坏状态。
+        int deletedStates = stateMapper.delete(
+            new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<DocumentPipelineState>()
+                .eq("document_id", id)
+                .eq("tenant_id", tenantId)
+        );
+        log.info("删除管道记录 | documentId={} | tenantId={} | count={}", id, tenantId, deletedStates);
         // 发布文档事件触发缓存失效
         eventPublisher.publishEvent(new DocumentEvent(this, tenantId, id, DocumentEventType.DELETED));
+    }
+
+    /**
+     * PUBLISHING 守卫的终态例外（spec §3）：仅当该文档的管道行「全部终态 + 最新一条 FAILED」时放行。
+     *
+     * <p>判据刻意不用 {@link PipelineStatus#isTerminal()} 直接放行——SUCCESS + PUBLISHING 是启动补偿的
+     * 悬空对账场景（DocumentPipelineCompensation 的候选 SQL），放行会破坏对账链。</p>
+     *
+     * <p>存在性判定而非「取最新一条」：表上无 document_id 唯一约束，展示口径取错行只是显示不准，
+     * 守卫取错行是放行一次不该放行的删除。</p>
+     *
+     * @return 那条 FAILED 行，供调用方打 warn 日志
+     */
+    private DocumentPipelineState requireTerminatedPipelineForDelete(Long id, Long tenantId) {
+        List<DocumentPipelineState> rows = stateMapper.selectList(
+                new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<DocumentPipelineState>()
+                        .eq("document_id", id)
+                        .eq("tenant_id", tenantId));
+        if (rows.isEmpty()) {
+            // 无 state 行即无证据证明「没在跑」，按保守侧拒绝（spec §9 风险 1）
+            throw new BizException(409, PUBLISHING_DELETE_DENIED);
+        }
+        DocumentPipelineState latest = null;
+        for (DocumentPipelineState row : rows) {
+            if (!isTerminalPipelineStatus(row.getStatus())) {
+                throw new BizException(409, PUBLISHING_DELETE_DENIED);   // 确有在途执行体（含 status 非法）
+            }
+            if (latest == null || isNewerPipelineRow(row, latest)) {
+                latest = row;
+            }
+        }
+        if (!PipelineStatus.FAILED.name().equals(latest.getStatus())) {
+            throw new BizException(409, PUBLISHING_DELETE_DENIED);       // SUCCESS + PUBLISHING 属悬空对账
+        }
+        return latest;
+    }
+
+    /** status 为 null 或非枚举名时按非终态处理（fail-closed），绝不让 valueOf 的异常逃成 500 */
+    private static boolean isTerminalPipelineStatus(String status) {
+        if (status == null) {
+            return false;
+        }
+        try {
+            return PipelineStatus.valueOf(status).isTerminal();
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /**
+     * create_time 最大者；null 视为最旧（DB 侧该列 NOT NULL DEFAULT now()，仅测试可能为 null）。
+     * 并列时取先遇到的那条：两行都是终态即无在途执行体，放行与否只影响 SUCCESS/FAILED 的区分，不影响安全性。
+     */
+    private static boolean isNewerPipelineRow(DocumentPipelineState candidate, DocumentPipelineState current) {
+        LocalDateTime candidateTime = candidate.getCreateTime();
+        if (candidateTime == null) {
+            return false;
+        }
+        LocalDateTime currentTime = current.getCreateTime();
+        return currentTime == null || candidateTime.isAfter(currentTime);
     }
 
     @Override

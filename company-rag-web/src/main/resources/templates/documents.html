@@ -75,7 +75,7 @@
                         </el-tooltip>
                         <el-tag v-else :type="statusTagType(scope.row)" size="small">{{ statusText(scope.row) }}</el-tag>
                         <span v-if="scope.row.publishStatus === 'PUBLISHING' && scope.row.pipelineStatus === 'FAILED'"
-                              title="该文档发布态为生效中，暂不能删除；请重跑或联系管理员" style="color:#e6a23c;">⚠</span>
+                              title="该文档生效失败，重跑通常仍会失败；可直接删除（将一并清理管道记录）" style="color:#e6a23c;">⚠</span>
                     </template>
                 </el-table-column>
                 <el-table-column prop="publishStatus" label="发布状态" width="110">
@@ -399,7 +399,7 @@ createApp({
             try {
                 const res = await AuthClient.apiFetch('/api/document/' + row.id, { method: 'DELETE', headers: authHeaders() });
                 const json = await res.json().catch(() => ({ code: res.status }));
-                // 删除保护会返回 409（待审批/生效中/已上架/已过期禁删），必须回显后端理由，
+                // 删除保护会返回 409（待审批/生效中（管道未失败）/已上架/已过期禁删），必须回显后端理由，
                 // 否则一律提示「已删除」会让用户以为删除成功
                 if (json.code === 200) {
                     ElementPlus.ElMessage.success('已删除');
