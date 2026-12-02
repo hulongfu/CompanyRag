@@ -178,6 +178,12 @@ public class DocumentParseServiceImpl implements DocumentParseService {
         // PUBLISHING 默认禁删——向量化跑到一半被删，后置段拿不到 state 会留下半套向量数据；
         // 唯一例外是「管道已全部终态且最新一条 FAILED」，此时不存在在途执行体（见下方分支）。
         String publishStatus = publishService.currentPublishStatus(id, tenantId);
+        // 文档不存在或不属于当前租户：currentPublishStatus 契约返回 null（DocumentPublishService:54）。
+        // null 不命中下方任何常量 equals，会静默跳过全部删除保护并走完删除流程（D5），
+        // 故必须在此显式拦截，与 getDocumentDetail 的跨租户 404 口径对齐、不泄露他租户记录是否存在。
+        if (publishStatus == null) {
+            throw new BizException(404, "文档不存在：ID=" + id);
+        }
         if (DocumentPublishService.PUBLISHED.equals(publishStatus)) {
             throw new BizException(409, "文档当前发布态为 PUBLISHED（已上架），不允许删除；请先在文档列表「下架」后再删除");
         }

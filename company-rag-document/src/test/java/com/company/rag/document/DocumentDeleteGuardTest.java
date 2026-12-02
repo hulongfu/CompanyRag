@@ -148,6 +148,54 @@ class DocumentDeleteGuardTest {
         assertNoDeleteTouched();
     }
 
+    // ---- 越权/不存在：currentPublishStatus 返回 null（D5） ----
+
+    /**
+     * 跨租户或文档不存在时 currentPublishStatus 契约返回 null（DocumentPublishService:54）。
+     * null 不命中任何常量 equals，改造前会静默跳过全部删除保护并走完删除流程；
+     * 现要求与 getDocumentDetail 同口径抛 404，且四类删除动作零调用。
+     */
+    @Test
+    void cross_tenant_or_missing_document_returns_404() {
+        when(publishService.currentPublishStatus(DOC_ID, TENANT)).thenReturn(null);
+
+        BizException ex = assertThrows(BizException.class, () -> service.deleteDocument(DOC_ID, TENANT));
+
+        assertEquals(404, ex.getCode());
+        assertNoDeleteTouched();
+    }
+
+    /** 文案必须与 getDocumentDetail 逐字一致，同一资源不能有两套措辞 */
+    @Test
+    void missing_document_404_message_matches_document_detail() {
+        when(publishService.currentPublishStatus(DOC_ID, TENANT)).thenReturn(null);
+
+        BizException ex = assertThrows(BizException.class, () -> service.deleteDocument(DOC_ID, TENANT));
+
+        assertEquals("文档不存在：ID=" + DOC_ID, ex.getMessage());
+    }
+
+    /**
+     * 判别力证据：NONE 是「文档存在且未发布」，必须继续放行。
+     * 任何把判据写成 !NONE.equals(publishStatus) 之类的实现都会让本例变红。
+     */
+    @Test
+    void none_document_still_deletable_after_null_guard() {
+        givenPublishStatus(DocumentPublishService.NONE);
+        when(jdbcTemplate.update(anyString(), anyString(), anyString())).thenReturn(1);
+        when(chunkMapper.delete(any())).thenReturn(2);
+        when(documentMapper.deleteById(DOC_ID)).thenReturn(1);
+        when(stateMapper.delete(any())).thenReturn(1);
+
+        service.deleteDocument(DOC_ID, TENANT);
+
+        verify(jdbcTemplate).update(anyString(), anyString(), anyString());
+        verify(chunkMapper).delete(any());
+        verify(documentMapper).deleteById(DOC_ID);
+        verify(stateMapper).delete(any());
+        verify(eventPublisher).publishEvent(any(DocumentEvent.class));
+    }
+
     // ---- 放行：两类发布态 ----
 
     @Test

@@ -62,6 +62,7 @@ class DocumentParseServiceImplEventTest {
     @Test
     void deleteDocument_shouldPublishDeletedEvent() {
         // Given
+        when(publishService.currentPublishStatus(100L, 1L)).thenReturn(DocumentPublishService.NONE);
         when(jdbcTemplate.update(anyString(), anyString(), anyString())).thenReturn(0);
         when(chunkMapper.delete(any())).thenReturn(0);
         when(documentMapper.deleteById(anyLong())).thenReturn(0);
