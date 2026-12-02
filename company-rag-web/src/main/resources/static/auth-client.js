@@ -57,16 +57,8 @@
         global.location.href = '/login';
     }
 
-    /** 取出并清空待展示的过期原因，避免刷新登录页时重复弹出。 */
-    function consumeLogoutReason() {
-        try {
-            var reason = global.sessionStorage.getItem(LOGOUT_REASON_KEY);
-            if (reason) global.sessionStorage.removeItem(LOGOUT_REASON_KEY);
-            return reason;
-        } catch (e) {
-            return null;
-        }
-    }
+    // 读取端在 login.html 内联实现：该页是拿凭证的入口，不引入本脚本，
+    // 因此这里只负责写。两处 key 字面量由 auth-refresh.test.js 的静态断言锁定一致。
 
     /** refresh 返回的是完整 AuthResponse，且 refreshToken 每次轮换，必须整组写回。 */
     function applyAuthResponse(data) {
@@ -162,7 +154,6 @@
         refreshAccessToken: refreshAccessToken,
         applyAuthResponse: applyAuthResponse,
         clearCredentials: clearCredentials,
-        forceLogout: forceLogout,
-        consumeLogoutReason: consumeLogoutReason
+        forceLogout: forceLogout
     };
 })(window);

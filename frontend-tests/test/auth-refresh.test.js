@@ -247,3 +247,28 @@ test('受保护页面的 401 分支不得再各自裸跳登录', () => {
             `${page} 仍有裸跳登录分支：应先走 AuthClient 的静默续期`);
     }
 });
+
+// 写入端与读取端分居两个文件（login.html 是凭证入口，不引入 auth-client.js），
+// key 只能各写一份字面量。这里锁死两者一致 + 读取端确实渲染，防止改一处漏另一处
+// 导致过期提示静默失效。
+test('登录页必须读取并渲染 auth-client 写入的登出原因', () => {
+    const clientSrc = readFileSync(AUTH_CLIENT_PATH, 'utf8');
+    const loginHtml = readFileSync(join(TEMPLATES, 'login.html'), 'utf8');
+
+    const writeKey = clientSrc.match(/LOGOUT_REASON_KEY\s*=\s*['"]([^'"]+)['"]/);
+    assert.ok(writeKey, 'auth-client.js 未定义 LOGOUT_REASON_KEY，写入端已失效');
+
+    const readKey = loginHtml.match(/LOGOUT_REASON_KEY\s*=\s*['"]([^'"]+)['"]/);
+    assert.ok(readKey, 'login.html 未定义 LOGOUT_REASON_KEY，读取端已失效');
+    assert.equal(readKey[1], writeKey[1],
+        `登出原因 key 漂移：写入端 ${writeKey[1]} / 读取端 ${readKey[1]}，过期提示会静默消失`);
+
+    // 读取必须发生在页面初始化（v-if 绑定的 ref 有值）而非某次点击之后
+    assert.match(loginHtml, /sessionStorage\.getItem\(LOGOUT_REASON_KEY\)/,
+        'login.html 未读取登出原因');
+    assert.match(loginHtml, /sessionStorage\.removeItem\(LOGOUT_REASON_KEY\)/,
+        'login.html 读取后未清除，刷新登录页会重复提示');
+    // 渲染载体：el-alert 绑定 logoutReason，且该 ref 已从 setup 返回
+    assert.match(loginHtml, /v-if="logoutReason"/, 'login.html 未把登出原因渲染到页面');
+    assert.match(loginHtml, /return \{[^}]*logoutReason/, 'setup 未返回 logoutReason，模板取不到值');
+});
