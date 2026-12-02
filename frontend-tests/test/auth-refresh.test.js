@@ -35,8 +35,17 @@ function createEnv(fetchImpl) {
     };
     let navigated = null;
     const messages = [];
+    // forceLogout 不再直接弹提示（本页随即被跳转卸载，提示看不见），
+    // 改为把原因写进 sessionStorage 交给登录页展示，这里必须同样可观测。
+    const sessionStore = {};
+    const sessionStorage = {
+        getItem: (k) => (Object.hasOwn(sessionStore, k) ? sessionStore[k] : null),
+        setItem: (k, v) => { sessionStore[k] = String(v); },
+        removeItem: (k) => { delete sessionStore[k]; },
+    };
     const win = {
         localStorage,
+        sessionStorage,
         location: { set href(v) { navigated = v; }, get href() { return navigated; } },
         ElementPlus: { ElMessage: { error: (m) => messages.push(m) } },
         console: { error: () => {}, warn: () => {} },
@@ -45,6 +54,7 @@ function createEnv(fetchImpl) {
     const ctx = vm.createContext({
         window: win,
         localStorage,
+        sessionStorage,
         ElementPlus: win.ElementPlus,
         console: win.console,
         fetch: fetchImpl || (async () => { throw new Error('fetchImpl 未配置'); }),
@@ -53,6 +63,7 @@ function createEnv(fetchImpl) {
     return {
         client: win.AuthClient,
         store,
+        sessionStore,
         messages,
         navigated: () => navigated,
     };
@@ -127,7 +138,7 @@ test('并发 401 只刷新一次（单飞）', async () => {
 });
 
 test('refresh 接口返回非 200：清凭证并跳登录', async () => {
-    const { client, store, navigated, messages } = createEnv(async (url) =>
+    const { client, store, navigated, sessionStore } = createEnv(async (url) =>
         url === '/api/auth/refresh' ? unauthResponse() : unauthResponse());
     store.token = 'T';
     store.refreshToken = 'R';
@@ -139,7 +150,9 @@ test('refresh 接口返回非 200：清凭证并跳登录', async () => {
     assert.equal(store.refreshToken, undefined);
     assert.equal(store.role, undefined);
     assert.equal(navigated(), '/login');
-    assert.ok(messages.some((m) => /过期/.test(m)), '跳登录前必须给出可见原因');
+    // 跳转后本页立刻卸载，直接弹的提示用户看不见；原因必须暂存给登录页展示
+    assert.ok(sessionStore.__logoutReason, '跳登录前必须暂存可见原因');
+    assert.match(sessionStore.__logoutReason, /过期/, '原因需说明是登录过期');
 });
 
 test('重试后仍 401：立即跳登录，不无限重试', async () => {

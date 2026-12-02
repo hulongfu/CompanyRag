@@ -40,12 +40,32 @@
         CREDENTIAL_KEYS.forEach(function (k) { localStorage.removeItem(k); });
     }
 
+    /** 跳登录页后要展示的过期原因。sessionStorage 是同步写入，跳转不会丢。 */
+    var LOGOUT_REASON_KEY = '__logoutReason';
+
     function forceLogout(message) {
         clearCredentials();
-        if (message && global.ElementPlus && global.ElementPlus.ElMessage) {
-            global.ElementPlus.ElMessage.error(message);
+        if (message) {
+            // 本页的 ElMessage 会被紧接着的 location.href 卸载掉，入场动画来不及跑完，
+            // 用户什么也看不到。原因改由登录页读取后展示。
+            try {
+                global.sessionStorage.setItem(LOGOUT_REASON_KEY, message);
+            } catch (e) {
+                // 隐私模式等禁用 storage 时降级：至少保证跳转本身不被阻断
+            }
         }
         global.location.href = '/login';
+    }
+
+    /** 取出并清空待展示的过期原因，避免刷新登录页时重复弹出。 */
+    function consumeLogoutReason() {
+        try {
+            var reason = global.sessionStorage.getItem(LOGOUT_REASON_KEY);
+            if (reason) global.sessionStorage.removeItem(LOGOUT_REASON_KEY);
+            return reason;
+        } catch (e) {
+            return null;
+        }
     }
 
     /** refresh 返回的是完整 AuthResponse，且 refreshToken 每次轮换，必须整组写回。 */
@@ -142,6 +162,7 @@
         refreshAccessToken: refreshAccessToken,
         applyAuthResponse: applyAuthResponse,
         clearCredentials: clearCredentials,
-        forceLogout: forceLogout
+        forceLogout: forceLogout,
+        consumeLogoutReason: consumeLogoutReason
     };
 })(window);

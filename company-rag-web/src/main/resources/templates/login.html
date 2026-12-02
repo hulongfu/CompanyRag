@@ -18,6 +18,8 @@
     <div class="login-card">
         <h1>📚 CompanyRag</h1>
         <div class="subtitle">企业知识库智能检索系统</div>
+        <el-alert v-if="logoutReason" :title="logoutReason" type="error" show-icon
+                  :closable="false" style="margin-bottom: 16px;"></el-alert>
         <el-form :model="form" label-position="top">
             <el-form-item label="用户名">
                 <el-input v-model="form.username" placeholder="请输入用户名"></el-input>
@@ -34,10 +36,26 @@
 <script src="/vendor/vue.global.prod.min.js"></script>
 <script src="/vendor/element-plus.full.min.js"></script>
 <script>
+// 与 auth-client.js 的 LOGOUT_REASON_KEY 保持一致：被动跳转（token 过期）的原因由
+// forceLogout 暂存，登录页取出来展示。原页面在弹出提示的同一 tick 就被卸载，
+// 那条提示用户根本看不到，必须换页后重发。
+// 用 el-alert 声明式渲染而不是 ElMessage：后者在根组件挂载期间调用会拿到未就绪的
+// appContext，直接抛「Object prototype may only be an Object or null」。
+const LOGOUT_REASON_KEY = '__logoutReason';
 const { createApp, ref } = Vue;
 createApp({
     setup() {
         const form = ref({ username: 'admin', password: 'admin123' });
+        const logoutReason = ref('');
+        try {
+            const stored = sessionStorage.getItem(LOGOUT_REASON_KEY);
+            if (stored) {
+                logoutReason.value = stored;
+                sessionStorage.removeItem(LOGOUT_REASON_KEY); // 只提示一次，刷新后不再重复
+            }
+        } catch (e) {
+            // 隐私模式等禁用 storage：无原因可展示，不影响登录
+        }
         function handleLogin() {
             // 调用登录 API
             fetch('/api/auth/login', {
@@ -72,7 +90,7 @@ createApp({
                 ElementPlus.ElMessage.error('登录失败：' + err.message);
             });
         }
-        return { form, handleLogin };
+        return { form, handleLogin, logoutReason };
     }
 }).use(ElementPlus).mount('#app');
 </script>
