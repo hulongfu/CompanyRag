@@ -214,7 +214,15 @@ if (最新一行的 status == FAILED)          → 放行
 | `index.html:475-476` | `该文档发布态为生效中，暂不能删除；请重跑或联系管理员` | `该文档生效失败，重跑通常仍会失败；可直接删除（将一并清理管道记录）` |
 | `documents.html:77-78` | 同上 | 同上 |
 
-- 两处 `v-if` 条件不动：本来就是 `publishStatus === 'PUBLISHING' && pipelineStatus === 'FAILED'`。它与后端放行条件**不严格等价** —— `/status` 只回传每条文档的**单条**管道状态（`assembleStatuses` 取最新一条，`DocumentPipelineServiceImpl.java:154-161`），前端看不到「另有一行仍在 VECTORIZING」的多行场景。故存在一种窄偏差：tooltip 提示「可直接删除」而后端仍返 409。
+- 两处 `v-if` 条件不动，但**两页的条件写法并不相同**（实测）：
+  - `index.html:475`：`doc.publishStatus === 'PUBLISHING' && combineStatus(doc).terminal && doc.pipelineStatus === 'FAILED'`
+  - `documents.html:77`：`scope.row.publishStatus === 'PUBLISHING' && scope.row.pipelineStatus === 'FAILED'`
+
+  index 多出的 `combineStatus(doc).terminal` 在该分支下**恒为 true**（`combineStatus:1330` 定义 `terminal = pipelineStatus === 'SUCCESS' || pipelineStatus === 'FAILED'`，而 `&& pipelineStatus === 'FAILED'` 已成立），属冗余条件。故两页**实际生效的显示条件等价**，只是 index 的写法多一层冗余。**不删该冗余条件**：它不影响行为，删了属于无关重构。
+
+  **§7.2 断言的是 tooltip 文案逐字相等，不是 `v-if` 条件逐字相等** —— 两页条件写法本就不同，若误断言条件相等会直接测红。
+
+- 前端条件与后端放行条件**不严格等价** —— `/status` 只回传每条文档的**单条**管道状态（`assembleStatuses` 取最新一条，`DocumentPipelineServiceImpl.java:154-161`），前端看不到「另有一行仍在 VECTORIZING」的多行场景。故存在一种窄偏差：tooltip 提示「可直接删除」而后端仍返 409。
   **接受该偏差，不在前端补判据**：多行且状态互相矛盾本身是罕见数据形态；后端是权威源，`documents.html:402-407` 与 `index.html:865` 都已把后端 `msg` 原样回显，用户看到的是准确的 409 理由，不会出现「提示可删且真删了但数据错乱」的正确性问题。为前端补多行判据需要改 `/status` 的 VO 结构，收益远小于成本。
 - 二次确认弹窗文案不动（`确定要删除文档「x」吗？删除后不可恢复。`，`index.html:844`、`documents.html:392`）—— 已足够准确。
 - `documents.html:402-403` 注释「删除保护会返回 409（待审批/生效中/已上架/已过期禁删）」中的「生效中」订正为「生效中（管道未失败）」，否则注释与后端行为不符。
@@ -242,7 +250,17 @@ if (最新一行的 status == FAILED)          → 放行
 | `publishing_with_mixed_pipeline_states_cannot_be_deleted` | `PUBLISHING` + 两行：`create_time` 最新为 `FAILED`、另一条为 `VECTORIZING` | 409；零调用 | **§3.2 存在性判定的唯一判别力证据**：若实现退化成「取最新一条」，本例会放行并删掉正在跑向量化的文档 |
 | `publishing_with_unknown_pipeline_status_cannot_be_deleted` | `PUBLISHING` + 单行 `status="WEIRD"`（非法枚举名） | 409；零调用；**不得抛 `IllegalArgumentException`** | 固化 §3.2 的 fail-closed 要求，`valueOf` 异常不许逃成 500 |
 
-放行例的断言细节：`verify(jdbcTemplate).update(anyString(), any(Object[].class))`、`verify(chunkMapper).delete(any())`、`verify(documentMapper).deleteById(DOC_ID)`、`verify(stateMapper).delete(any())`、`verify(eventPublisher).publishEvent(any())` —— 五者各一次。
+放行例的断言细节（**matcher 以被验证方法的实际调用形式为准，不照抄下表**）：
+
+| 动作 | 生产实际调用 | 可用 matcher 写法 |
+|------|-------------|-----------------|
+| 删向量 | `jdbcTemplate.update(sql, String.valueOf(id), String.valueOf(tenantId))`（`deleteVectors:256-262`，varargs 实传 **2 个** `Object`） | `verify(jdbcTemplate).update(anyString(), any(Object[].class))`（与既有 `assertNoDeleteTouched:80` 同写法）；若改写成 `any(), any()` 必须与实参个数严格一致 |
+| 删 chunk | `chunkMapper.delete(QueryWrapper)`（`:188`） | `verify(chunkMapper).delete(any())` |
+| 删文档 | `documentMapper.deleteById(id)`（`:195`） | `verify(documentMapper).deleteById(DOC_ID)` |
+| 删 state（新增） | `stateMapper.delete(QueryWrapper)` | `verify(stateMapper).delete(any())` |
+| 发事件 | `eventPublisher.publishEvent(new DocumentEvent(...))`（`:198`） | `verify(eventPublisher).publishEvent(any())` |
+
+五者各一次。**向量删除这一条最容易写错**：`JdbcTemplate.update(String sql, Object... args)` 是 varargs，`verify` 时的 matcher 个数与实际传参个数不匹配会直接报「Wanted but not invoked」，属测试自身写错而非实现缺陷 —— 首次跑红先核对 matcher 与 `deleteVectors` 的实参形态，不要先去改生产代码。
 
 既有 7 例（`@Test` 在 `:88` / `:99` / `:108` / `:117` / `:128` / `:138` / `:150`）**断言逐字不动**，仅在 `setUp` 构造器补 `stateMapper` 参数（`:67`）、在 `assertNoDeleteTouched()` 加一条 `verify(stateMapper, never()).delete(any())`。合计 `7 + 6 = 13` 例。
 
@@ -265,6 +283,12 @@ if (最新一行的 status == FAILED)          → 放行
 | ③ | 前端文案 + `doc-actions-guards.test.js` 新例落地 | `node --test` 全绿 |
 
 **第①步严禁包含 §3 的任何判定逻辑** —— 否则 6 条新用例全绿，红灯证据链断裂，无法证明放行断言有判别力（与 `2026-11-30` spec §4.2 三步式同一原则）。第①步唯一允许的生产改动是**加字段**（为了让测试能编译）。
+
+**第①步能只红一条、其余保持绿，前提是 `DocumentDeleteGuardTest` 的 `@MockitoSettings(strictness = Strictness.LENIENT)`（`:42`）**。守卫未改时，新用例里的 `when(stateMapper.selectList(any())).thenReturn(...)` 这类 stub **一次都不会被调用**；若该测试类是 Mockito 默认的 `STRICT_STUBS`，5 条「断言 409」的新用例会因 `UnnecessaryStubbingException` 一起变红，第①步就变成 6 条红、无法区分「红灯来自放行断言」还是「红灯来自冗余 stub」。故：
+
+- **不得**因为「第①步红了 6 条」就去掉 LENIENT；LENIENT 是该取证步骤成立的前提，属既有约定（`DocumentDetailTest:33` 同类）。
+- LENIENT 的代价是放弃 Mockito 的冗余 stub 检测，本测试类已接受该代价，本设计不改变它。
+- 另注：`DocumentParseServiceImplEventTest` **没有** `@MockitoSettings`（默认 STRICT_STUBS），故第①步对它**只补构造器参数、不得新增任何 stub**，否则会独立触发 `UnnecessaryStubbingException`。
 
 ---
 
