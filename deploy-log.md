@@ -1874,3 +1874,22 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 - result:                   本地提交 0835b48、push exit、分支 main、ls-remote 远端 tip 校验、pre-push 门禁实跑通过（模块依赖方向 R1 + IT 标签纪律 P-4 + 受影响模块 agent/document 安装与测试 + 部署前必填项预检 8 项），未使用 --no-verify。验证（窄范围）：StreamingAgentExecutorTest 7/7 通过、PipelineStepExecutorTemplateTest 15/15 通过；全量 mvn -DskipTests package 成功；容器 up -d --force-recreate 后 Up (healthy)；阻塞 /api/chat 连问两次均正常返回；流式 /api/chat/stream 收到完整 ANSWER_DELTA…DONE；日志 ClassCastException=0、Connection refused=0、ERROR=0；/actuator/health=UP；preflight 8 项通过。未跑全仓 mvn test、未跑 *IT.java。本记录仅为 Git Push 证据，不构成发布/部署证据。
 
 
+### Git Push #47
+
+- record_no:                47
+- push_time:                2026-12-02T08:30:00+08:00
+- commit_type:              Docs
+- task_id:                  0000
+- task_name:                可观测性旁路容器职责说明文档 + 容器重建部署 —— 推送证据登记
+- branch:                   main
+- remote:                   gitee（目标）；github(origin)（本次成功，无需重试）
+- staged_files:
+  - docs/deployment/observability-sidecar-containers.md（新增 - 202 行，prometheus/alertmanager/grafana 三个旁路容器的职责、依赖方向、不启动的具体损失、按场景的启动组合建议、风险提示与实测取证表）
+- commit_message:           docs(deployment): 补充可观测性旁路容器职责与停机影响说明
+- push_command:             git push gitee main; git push origin main; git ls-remote gitee refs/heads/main; git ls-remote origin refs/heads/main
+- push_exit_code:           gitee=0（58c8d4c8..a7262c31 main -> main，pre-push 钩子实跑 scripts/verify.sh）；github(origin)=0（5ffd3e41..a7262c31 main -> main，本次网络正常，长期失败的 origin 侧一并补齐）
+- remote_head:              本地 HEAD a7262c31bef2a2cced40df48f4e3570dec0ef56d；gitee ls-remote 实测 a7262c31、github ls-remote 实测 a7262c31，两侧与本地完全一致。推送前已用 git merge-base --is-ancestor 分别验证 gitee/main(58c8d4c8) 与 origin/main 均为 HEAD 祖先（两侧均 ANCESTOR_OK=fast-forward），无任何覆盖风险、未使用 force
+- result:                   本提交 a7262c31 本体为 1 file changed, 202 insertions(+)，纯文档新增，零代码零配置零 DDL 改动。但本次推送实际携带 40 个提交（66 files changed, 5063 insertions(+), 250 deletions(-)）——前序会话累积的提交（含 CDN 本地化、文档管道前端反馈闭环、refreshToken 真轮换、RLS/SET LOCAL 修复等）此前均未推送，基线为 gitee 远端实时 tip 58c8d4c8（即 #46 的登记提交）。pre-push 门禁以该远端 tip 为 VERIFY_BASE 实跑 scripts/verify.sh，尾部输出可见「前端纯判定回归」87/87 全绿、「部署前必填项预检」8 个必需项全部配置通过、末行「[verify] 门禁通过」，两侧推送均实跑门禁且未使用 --no-verify。文档结论均为实测取证而非推测：Prometheus /api/v1/rules 实测 5 规则组 15 条告警、Alertmanager /api/v2/status 实测 smtp_from 已渲染且口令显示 <secret>、Grafana /api/datasources 与 /api/search?type=dash-db 实测均返回 []（故文档敢写「停掉损失为零」）。本记录仅为 Git Push 证据，不构成发布/部署证据。
+- note:                     三项需留痕：(1) 本次推送范围 40 个提交远大于本条登记的 1 个文档提交，属前序会话推送欠账的一次性清偿，故门禁 diff 覆盖 66 个文件；本条只对本次新产生的 a7262c31 负责，前序提交的行为证据链在各自对应条目。(2) 文档新记录两处易误判点，其中「grafana 服务缺 restart: unless-stopped」在本次部署中被宿主机重启事件实测命中：宿主机重启后 app/prometheus/alertmanager（三者均有 restart 策略）自动拉起，唯独 grafana 停在 Exited (255)，需手工 docker compose up -d grafana 才恢复（恢复后 /api/health=200）。该缺口已由推测风险升级为实测事故，仍属配置改动，本条仍未擅自给 docker-compose.yml 的 grafana 补 restart 行，留待决策。(3) 容器侧本次镜像为 sha256:4068ab339d99b09d298515b360bce2dc32b908c242c4229fe3a2d3e2ece4eb3e（created 2026-12-01 20:53:01 +0800），容器 started 2026-12-02T00:30:11Z，与 docker images --no-trunc 逐字一致，确认运行的是新镜像而非旧容器复用。部署验证：/actuator/health=UP（liveness+readiness）、http://localhost:18080/=200、Prometheus /api/v1/targets 唯一 target health=up、Alertmanager /-/ready=200、Grafana /api/health=200；docker-redis-1 与 docker-pgvector-1 全程未被重建（属外部 compose 项目 docker，经 external 网络以别名 redis/pgvector 直连）。未跑全仓 mvn test、未跑 -Pintegration-test、未跑任何 *IT.java。本条自身的循环点同 #43/#44/#45：本记录所在提交在 a7262c31 之后，无法随 a7262c31 一同推送，需随下一次实际改动一并推送。
+
+
