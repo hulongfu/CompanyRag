@@ -140,6 +140,9 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD environment variable is required}
     volumes:
       - grafanadata:/var/lib/grafana
+    # 与 app/prometheus/alertmanager 保持一致：宿主机重启后自动拉起。
+    # 曾缺失此行，实测宿主机重启后其余三者自动恢复、唯独 grafana 停在 Exited (255)，需手工 up。
+    restart: unless-stopped
 
 # 本项目网络由 compose 创建并托管（打上 com.docker.compose.* 标签），
 # 容器与网络被误删后一条 `docker compose up -d` 即可全量恢复，无需手工 network create。

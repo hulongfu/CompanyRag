@@ -163,7 +163,7 @@ docker compose up -d prometheus alertmanager grafana
 
 1. **监控不自监控（不启动 Prometheus 的代价）**：`CompanyRagInstanceDown` 靠 Prometheus 自己评估，它停了就没人能报「app 宕机」。若接受不启动 Prometheus，必须另配存活探测。
 2. **静默失效优先于功能失效**：`prometheus` / `alertmanager` 任一停摆，故障表现是「一切看起来正常」，而不是报错。这类问题排查成本远高于业务 Bug，建议至少把 `prometheus` 常驻。
-3. **Grafana 重启策略不一致（启动的代价之一）**：`app` / `prometheus` / `alertmanager` 都声明了 `restart: unless-stopped`，**只有 `grafana` 没有**。宿主机 / Docker Desktop 重启后 Grafana 不会自恢复，需要手工 `docker compose start grafana`。若依赖它常驻，需在 `docker-compose.yml` 的 grafana 服务补 `restart: unless-stopped`。
+3. **Grafana 重启策略曾不一致（已修复，2026-12-02）**：`app` / `prometheus` / `alertmanager` 都声明了 `restart: unless-stopped`，唯独 `grafana` 漏了。该缺口被一次真实的宿主机重启命中：其余三者自动拉起，Grafana 停在 `Exited (255)`，需手工 `docker compose up -d grafana` 才恢复。现已给 `docker-compose.yml` 的 grafana 服务补上 `restart: unless-stopped`，实测 `docker inspect` 显示 `restart=unless-stopped`、`/api/health` = 200。在此之前它确实是「启动的代价之一」——若你的环境用的是修复前的 compose 文件，宿主机重启后仍需手工拉起。
 4. **`promdata` 卷会持续增长**：15s 抓取间隔 + 默认 15 天保留，长期运行需关注磁盘。卷独立于容器，`docker compose down`（**不带 `-v`**）不会删除它 —— 这也是本文档强调的重建姿势。
 5. **Grafana 口令来源变更**：历史上该容器曾被手工 `docker run` 起过（口令硬编码在命令行、`restart=no`、不受 compose 托管）。由 compose 统一起动后，口令改读 `.env` 的 `GRAFANA_ADMIN_PASSWORD`，两处若不一致会以 `.env` 为准，登录不上时先核对这一点。
 6. **`postgres` / `redis` 服务默认不启动是有意设计**：它们挂在 `profiles: ["stack"]` 下，本机复用了外部项目的 `pgvector-1` / `redis-1`（走 `external: docker_default` 网络）。**不要**为了「补齐服务」去执行 `docker compose --profile stack up -d`，会与既有实例抢 5432 / 6379 端口。
