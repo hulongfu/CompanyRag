@@ -355,6 +355,8 @@ mvn -o -Dmaven.repo.local="$MAVEN_REPO_LOCAL" -pl company-rag-document -Dtest=Do
 | V6 | 手工：一个 `PUBLISHING` + `FAILED` 文档经 UI 删除按钮删除成功；`document_pipeline_state` 中该 `document_id` 的行数为 0；`rag_document` / `doc_chunk` / `vector_store` 对应行均消失 | psql 计数 + UI 操作记录 |
 | V7 | 手工：一个 `PUBLISHING` + `VECTORIZING`（或自愈刚抢占）文档删除仍返回 409，且三类数据零变化 | 409 响应 + psql 计数 |
 
+**V6/V7 实测补记（2026-12-02，证据详见 `deploy-log.md` 实施记录同条）**：以含新守卫的新 jar 起本地实例（镜像内旧 jar 早于本次改动，不可用于验收），租户 16 造 6 条文档逐个 DELETE 并按四表计数取证。V6 通过 —— `1/2/2/2 → 0/0/0/0`（含向量与 state 行全清），WARN 日志五字段齐全，`DELETED` 事件仍在 state 清理之后发出；V7 通过 —— 409 且 `1/1/1/1` 零变化。另真机补测三个 fail-closed 分支（无 state 行 / 最新 SUCCESS / 非法 `status`）均 409 零副作用、非法值未逃逸成 500，`PUBLISHED` 文案逐字回归一致。**偏差声明**：V6/V7 判据原文写「经 UI 删除按钮」，实测走的是同一 `DELETE /api/document/{id}` 端点（curl），前端按钮到该端点的映射只由 V2 的模板静态断言覆盖，未做浏览器点击实测。造数已按固定 id 精确清理并复核残留为 0，既有数据与孤儿向量数（0/574）均与验收前一致。
+
 **不做**：全仓 `mvn test`、`-Pintegration-test`、任何 `*IT.java`（与仓库既有取证口径一致）。
 
 ---
