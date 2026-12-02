@@ -1967,4 +1967,28 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 - result:                   本提交 a7262c31 本体为 1 file changed, 202 insertions(+)，纯文档新增，零代码零配置零 DDL 改动。但本次推送实际携带 40 个提交（66 files changed, 5063 insertions(+), 250 deletions(-)）——前序会话累积的提交（含 CDN 本地化、文档管道前端反馈闭环、refreshToken 真轮换、RLS/SET LOCAL 修复等）此前均未推送，基线为 gitee 远端实时 tip 58c8d4c8（即 #46 的登记提交）。pre-push 门禁以该远端 tip 为 VERIFY_BASE 实跑 scripts/verify.sh，尾部输出可见「前端纯判定回归」87/87 全绿、「部署前必填项预检」8 个必需项全部配置通过、末行「[verify] 门禁通过」，两侧推送均实跑门禁且未使用 --no-verify。文档结论均为实测取证而非推测：Prometheus /api/v1/rules 实测 5 规则组 15 条告警、Alertmanager /api/v2/status 实测 smtp_from 已渲染且口令显示 <secret>、Grafana /api/datasources 与 /api/search?type=dash-db 实测均返回 []（故文档敢写「停掉损失为零」）。本记录仅为 Git Push 证据，不构成发布/部署证据。
 - note:                     三项需留痕：(1) 本次推送范围 40 个提交远大于本条登记的 1 个文档提交，属前序会话推送欠账的一次性清偿，故门禁 diff 覆盖 66 个文件；本条只对本次新产生的 a7262c31 负责，前序提交的行为证据链在各自对应条目。(2) 文档新记录两处易误判点，其中「grafana 服务缺 restart: unless-stopped」在本次部署中被宿主机重启事件实测命中：宿主机重启后 app/prometheus/alertmanager（三者均有 restart 策略）自动拉起，唯独 grafana 停在 Exited (255)，需手工 docker compose up -d grafana 才恢复（恢复后 /api/health=200）。该缺口已由推测风险升级为实测事故，仍属配置改动，本条仍未擅自给 docker-compose.yml 的 grafana 补 restart 行，留待决策。(3) 容器侧本次镜像为 sha256:4068ab339d99b09d298515b360bce2dc32b908c242c4229fe3a2d3e2ece4eb3e（created 2026-12-01 20:53:01 +0800），容器 started 2026-12-02T00:30:11Z，与 docker images --no-trunc 逐字一致，确认运行的是新镜像而非旧容器复用。部署验证：/actuator/health=UP（liveness+readiness）、http://localhost:18080/=200、Prometheus /api/v1/targets 唯一 target health=up、Alertmanager /-/ready=200、Grafana /api/health=200；docker-redis-1 与 docker-pgvector-1 全程未被重建（属外部 compose 项目 docker，经 external 网络以别名 redis/pgvector 直连）。未跑全仓 mvn test、未跑 -Pintegration-test、未跑任何 *IT.java。本条自身的循环点同 #43/#44/#45：本记录所在提交在 a7262c31 之后，无法随 a7262c31 一同推送，需随下一次实际改动一并推送。**闭合情况（同次会话补记）**：本记录所在提交 4520595（docs(deploy-log)，1 file changed, 19 insertions(+)）已单独推送成功——gitee 侧 a7262c3..4520595、github(origin) 侧 a7262c3..4520595，两侧 pre-push 门禁均实跑通过（本次改动仅 deploy-log.md，门禁正确判定「无 Java 模块改动，跳过编译与测试」「无前端模板/静态资源改动，跳过前端纯判定回归」，仍实跑 IT 标签纪律 P-4 与 preflight 8 项，末行均为「[verify] 门禁通过」），未使用 --no-verify。推送后 git ls-remote 实测 gitee 与 origin 的 refs/heads/main 均为 4520595c02a2aa97675460e3ab28e7d71f0327fd，与本地 HEAD 逐字一致，至此 a7262c31 与其登记条目 4520595 均已到达两侧远端，本条不存在悬挂。特别订正 #46 及更早条目中「github(origin) 长期推送失败」的状态：本条两次推送 origin 均 exit=0，网络已恢复，两侧远端 tip 现已完全同步，不存在需要手工补推的落后提交。本段补记自身构成一次新的日志提交，按同一循环规则随下一次实际改动一并推送。
 
+### Git Push #48
+
+- record_no:                48
+- push_time:                2026-12-02T14:30:00+08:00
+- commit_type:              Fix
+- task_id:                  0000
+- task_name:                D5 跨租户删除文档返回 404 而非静默成功 —— 修复与推送证据登记
+- branch:                   main
+- remote:                   gitee（目标）；github(origin)（本次推送结果见 result 段）
+- staged_files:
+  - company-rag-document/src/main/java/com/company/rag/document/service/impl/DocumentParseServiceImpl.java（修改 - 新增 6 行：读 `publishStatus` 后、四个既有守卫之前，`publishStatus == null` 抛 `BizException(404, "文档不存在：ID=" + id)`）
+  - company-rag-document/src/test/java/com/company/rag/document/DocumentDeleteGuardTest.java（修改 - 新增 3 例，13 → 16 例）
+  - company-rag-document/src/test/java/com/company/rag/document/service/DocumentParseServiceImplEventTest.java（修改 - 补 1 个 `currentPublishStatus` stub）
+  - .gientech/harness/api-contracts.md（修改 - `DELETE /api/document/{id}` 删除保护段补 404 条款）
+  - docs/known-improvements-inventory.md（修改 - D5 条目补「已修复」及收敛方式，保留原缺陷描述以存追溯）
+  - docs/superpowers/specs/2026-12-02-cross-tenant-delete-404-design.md（新增 - 设计文档）
+  - docs/superpowers/plans/2026-12-02-cross-tenant-delete-404.md（新增 - 实施计划）
+- commit_message:           fix(document): 跨租户删除文档返回 404 而非静默成功
+- push_command:             git push gitee main; git push origin main; git ls-remote gitee refs/heads/main; git ls-remote origin refs/heads/main
+- push_exit_code:           gitee=0；github(origin)=128
+- remote_head:              gitee refs/heads/main = ba398244771e65a3f4686f3f5b6e2915c71c05b5（与本地 HEAD 逐字一致）；github(origin) 未取得（连接失败）
+- result:                   gitee 推送成功：`164ec04..ba39824  main -> main`，pre-push 门禁实跑通过（末行「[verify] 门禁通过」，含受影响模块测试、preflight 8 项），未使用 --no-verify。github(origin) 推送失败：`fatal: unable to access ... Failed to connect to github.com port 443 after 21286 ms: Couldn't connect to server`，exit=128，属网络侧故障，按规则不重试、如实登记；origin/main 仍停在 164ec04，落后 1 个提交（ba39824），待网络恢复后补推 `git push origin main` 即可，无覆盖风险（已验证 origin/main 是本地 HEAD 祖先）。
+- note:                     本缺陷与已上线 a43866e（生效失败文档可删除）完全隔离，单独提交、单独 spec/plan。测试证据：红灯 `Tests run: 16, Failures: 2, Errors: 0`（新增 2 例按预期失败）、绿灯 `Tests run: 16, Failures: 0, Errors: 0`、`company-rag-document` 模块全量 `Tests run: 165, Failures: 0, Errors: 0`（基线 162 + 新增 3）。实现仅 +6 行，四个既有 fail-closed 分支逐字未变（已 git diff 逐行核对）。真机验收（`BASE=http://localhost:8080`、`TENANT=16`、`SCHEMA=tenant_hufuinsky`，种子 9201/9202/9203）：跨租户文档 9203 → body `code=404`、`msg=文档不存在：ID=9203`，doc/chunk/vec/state 四表 1/1/1/1 → 1/1/1/1 零变化，事后复核 9203 仍属租户 1 且完好；本租户 PUBLISHED 9202 → `code=409` 四表零变化；本租户 NONE 9201 → `code=200` 四表 1/2/2/1 → 0/0/0/0 归零。清理后 `d5_rows_left=0`、孤儿向量 hufuinsky=0 / default=0。未跑全仓 mvn test、未跑 -Pintegration-test、未跑任何 *IT.java。本条自身的循环点同 #43-#47：本记录所在提交在 ba39824 之后，无法随 ba39824 一同推送，需随下一次实际改动一并推送。
+
 
