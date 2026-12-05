@@ -239,5 +239,10 @@ class WorkflowApprovalGroupGateTest {
                 "成员过滤必须绑定当前用户 id");
         assertFalse(sql.contains("JOIN approver_group_member"),
                 "必须用 EXISTS 而非 JOIN：JOIN 会把唯一索引变成隐式前提，索引改动会静默产生重复行");
+        // 可见性必须与门禁同口径（§8 P7）：否则被移出租户的用户仍能在待办列表看到分组任务及 payload，点审批才被门禁 403
+        assertTrue(sql.contains("public.sys_user_tenant_rel"),
+                "待办可见性未联查 sys_user_tenant_rel：幽灵成员能看到分组任务，与审批门禁 403 口径不一致");
+        assertTrue(sql.contains("r.tenant_id = m.tenant_id"),
+                "归属联查必须按成员行所属租户匹配，否则任意租户的 rel 行即可放行");
     }
 }

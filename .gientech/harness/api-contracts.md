@@ -106,7 +106,7 @@
 - **说明**：待办审批列表
 - **请求头**：`X-Tenant-Id: {tenantId}`
 - **参数**：`role`（可选，按审批角色过滤）、`groupId`（可选，收敛到指定分组）
-- **可见性**：`approver_group_id` 非空的分组任务只对**组内成员**可见（SQL 内 EXISTS 过滤，走当前租户 schema + RLS）；`approver_role` 与 `approver_group_id` 恰居其一（`chk_wf_appr_target` 强制）
+- **可见性**：`approver_group_id` 非空的分组任务只对**组内成员**可见（SQL 内 EXISTS 过滤，走当前租户 schema + RLS）；成员 EXISTS 内再联查 `public.sys_user_tenant_rel` 做一次读时租户归属，与审批门禁同口径 —— 被移出租户的用户不会在待办里看到分组任务；`approver_role` 与 `approver_group_id` 恰居其一（`chk_wf_appr_target` 强制）
 - **注意**：显式传 `role` 时分组任务（`approver_role IS NULL`）会被该条件排除 —— 按角色筛选与按分组筛选语义互斥，不是漏单
 - **异常**：无当前用户 id（无认证上下文）⇒ 403，不返回空列表
 - **响应**：`List<WorkflowApprovalTask>`（裸返回，历史遗留，未包 `R<T>`）

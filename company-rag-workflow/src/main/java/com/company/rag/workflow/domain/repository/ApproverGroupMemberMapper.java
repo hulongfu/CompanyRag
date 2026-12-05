@@ -53,6 +53,10 @@ public interface ApproverGroupMemberMapper extends BaseMapper<ApproverGroupMembe
      *
      * <p>保持与改造前 {@code LambdaQueryWrapper} 完全相同的 tenantId + status + 可选 role 三条件，
      * <b>不补分页、不补排序</b>（现状即全量返回，超范围）。</p>
+     *
+     * <p>成员 EXISTS 内再联查一次 {@code public.sys_user_tenant_rel}（spec §8 P7），与
+     * {@link #countMembership} 保持同一口径：否则用户被移出租户而成员行未清理时，
+     * 待办列表仍能看到分组任务（含 payload），点审批才被门禁 403 —— 可见性与门禁不一致。</p>
      */
     @Select("<script>SELECT t.* FROM workflow_approval_task t "
             + "WHERE t.tenant_id = #{tenantId} AND t.status = 'PENDING'"
@@ -60,7 +64,9 @@ public interface ApproverGroupMemberMapper extends BaseMapper<ApproverGroupMembe
             + "<if test=\"groupId != null\"> AND t.approver_group_id = #{groupId}</if>"
             + " AND (t.approver_group_id IS NULL OR EXISTS ("
             + "SELECT 1 FROM approver_group_member m WHERE m.group_id = t.approver_group_id "
-            + "AND m.user_id = #{currentUserId}))</script>")
+            + "AND m.user_id = #{currentUserId} "
+            + "AND EXISTS (SELECT 1 FROM public.sys_user_tenant_rel r "
+            + "WHERE r.user_id = m.user_id AND r.tenant_id = m.tenant_id)))</script>")
     List<com.company.rag.workflow.domain.model.WorkflowApprovalTask> selectPendingVisibleTo(
             @Param("tenantId") Long tenantId,
             @Param("role") String role,
