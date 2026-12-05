@@ -219,4 +219,46 @@ class WorkflowDdlTest {
         // 只想拦「漏写位置参数的裸 %s」——而 "%1$s".contains("%s")==false，故字面量子串判定即可。
         assertFalse(v7.contains("%s"), "V7 存在未带位置参数的裸 %s 占位符");
     }
+
+    /** spec §3.3 断言①：锁死「新建租户 CREATE 路径」含新列/新约束、且不再带 approver_role NOT NULL。 */
+    @Test
+    void build_approvalTaskTargetColumnsMatchSharedConstantsAndDropNotNull() {
+        String ddl = WorkflowDdl.build("tenant_a");
+        assertTrue(ddl.contains(WorkflowDdl.APPROVER_GROUP_ID_COLUMN),
+                "workflow_approval_task 缺分组列（路径 A 回退）：" + WorkflowDdl.APPROVER_GROUP_ID_COLUMN);
+        assertFalse(ddl.contains("approver_role VARCHAR(64) NOT NULL"),
+                "approver_role 仍是 NOT NULL：只配 group 的节点无法建单");
+        // 约束名与 CHECK 表达式必须来自共享常量：名字不一致会让 V12 的 DROP CONSTRAINT 打空、
+        // 同一张表叠出两条 CHECK，此后改名/删除只命中其一
+        assertTrue(ddl.contains("CONSTRAINT " + WorkflowDdl.APPROVER_TARGET_CONSTRAINT
+                + " CHECK (" + WorkflowDdl.APPROVER_TARGET_CHECK + ")"),
+                "CREATE TABLE 段的 CHECK 未引用共享常量，与 V12 存在漂移风险");
+        // 存量租户走 ALTER 路径：CREATE TABLE 对已建表是 no-op，两列/约束必须各自补一段
+        assertTrue(ddl.contains("ALTER TABLE tenant_a.workflow_approval_task ADD COLUMN IF NOT EXISTS "
+                + WorkflowDdl.APPROVER_GROUP_ID_COLUMN));
+        assertTrue(ddl.contains("ALTER TABLE tenant_a.workflow_approval_task "
+                + "ALTER COLUMN approver_role DROP NOT NULL"));
+        assertTrue(ddl.contains("ALTER TABLE tenant_a.workflow_approval_task "
+                + "DROP CONSTRAINT IF EXISTS " + WorkflowDdl.APPROVER_TARGET_CONSTRAINT));
+        assertTrue(ddl.contains("ALTER TABLE tenant_a.workflow_approval_task ADD CONSTRAINT "
+                + WorkflowDdl.APPROVER_TARGET_CONSTRAINT + " CHECK ("
+                + WorkflowDdl.APPROVER_TARGET_CHECK + ")"));
+    }
+
+    /** V12 与 init.sql 的结构存档必须与共享常量逐字一致（spec §3.2：禁止另写一份字面量）。 */
+    @Test
+    void v12MigrationAndInitSqlReuseTheSharedColumnAndConstraintLiterals() throws Exception {
+        String v12 = readClasspath("migrations/V12__approval_task_group.sql");
+        String initSql = readClasspath("init.sql");
+        for (String literal : java.util.List.of(WorkflowDdl.APPROVER_GROUP_ID_COLUMN,
+                WorkflowDdl.APPROVER_TARGET_CONSTRAINT, WorkflowDdl.APPROVER_TARGET_CHECK)) {
+            assertTrue(v12.contains(literal), "V12 缺共享字面量：" + literal);
+            assertTrue(initSql.contains(literal), "sql/init.sql 缺共享字面量：" + literal);
+        }
+        assertTrue(v12.contains("ALTER COLUMN approver_role DROP NOT NULL"));
+        assertTrue(v12.contains("DROP CONSTRAINT IF EXISTS " + WorkflowDdl.APPROVER_TARGET_CONSTRAINT),
+                "V12 缺 DROP CONSTRAINT：ADD CONSTRAINT 无 IF NOT EXISTS，重放必失败");
+        assertFalse(v12.contains("approver_role VARCHAR(64) NOT NULL"), "V12 不应再声明 NOT NULL");
+        assertFalse(v12.contains("%s"), "V12 存在未带位置参数的裸 %s 占位符");
+    }
 }

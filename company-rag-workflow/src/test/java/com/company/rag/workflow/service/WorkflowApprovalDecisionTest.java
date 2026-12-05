@@ -7,6 +7,7 @@ import com.company.rag.common.exception.BizException;
 import com.company.rag.common.security.SecurityUser;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
+import com.company.rag.workflow.domain.repository.ApproverGroupMemberMapper;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
 import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
@@ -73,7 +74,7 @@ class WorkflowApprovalDecisionTest {
         instance = mock(WorkflowInstanceService.class);
         svc = new WorkflowApprovalService(mapper,
                 mock(WorkflowInstanceMapper.class), mock(WorkflowDefinitionMapper.class),
-                mock(ApplicationEventPublisher.class));
+                mock(ApplicationEventPublisher.class), mock(ApproverGroupMemberMapper.class));
         ReflectionTestUtils.setField(svc, "instanceService", instance);
         when(mapper.selectById(TASK_ID)).thenReturn(pending());
     }

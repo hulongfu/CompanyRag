@@ -5,9 +5,12 @@ import com.company.rag.common.event.WorkflowDefinitionChangedEvent.ChangeType;
 import com.company.rag.common.exception.BizException;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowDefinition;
+import com.company.rag.workflow.domain.repository.ApproverGroupMapper;
 import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
+import com.company.rag.workflow.dsl.DslConfigKeys;
 import com.company.rag.workflow.dsl.GraphSpec;
 import com.company.rag.workflow.dsl.GraphSpecValidator;
+import com.company.rag.workflow.dsl.NodeSpec;
 import com.company.rag.workflow.engine.WorkflowGraphRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -60,6 +63,7 @@ public class WorkflowDefinitionService {
     private final WorkflowGraphRegistry registry;
     private final ApplicationEventPublisher publisher;
     private final ObjectMapper objectMapper;
+    private final ApproverGroupMapper groupMapper;
 
     /**
      * 新建定义：校验链的顺序即语义优先级（先租户、再必填、再 schema、再撞名、最后 DSL 结构），
@@ -90,6 +94,8 @@ public class WorkflowDefinitionService {
             throw new BizException(409, "graphId 已存在: " + graphId);
         }
         validateSpec(dto.getSpecJson());
+        // 分组 id 存在性校验单独一步：校验器保持零 DB 依赖（spec §4.2）
+        validateApproverGroupsExist(dto.getSpecJson());
 
         WorkflowDefinition entity = new WorkflowDefinition();
         entity.setTenantId(tenantId);
@@ -133,6 +139,8 @@ public class WorkflowDefinitionService {
                 "input_schema 不能为空：LLM 依赖它生成本工作流的调用参数");
         validateJsonSchema(dto.getInputSchema());
         validateSpec(dto.getSpecJson());
+        // 分组 id 存在性校验单独一步：校验器保持零 DB 依赖（spec §4.2）
+        validateApproverGroupsExist(dto.getSpecJson());
 
         String graphId = existing.getGraphId();
         existing.setName(dto.getName());
@@ -268,6 +276,40 @@ public class WorkflowDefinitionService {
         List<String> errors = validator.validate(parseSpec(specJson));
         if (!errors.isEmpty()) {
             throw new BizException(400, "工作流定义校验失败：" + String.join("；", errors));
+        }
+    }
+
+    /**
+     * 校验 spec 内所有 interrupt 节点引用的 approverGroup 在本租户真实存在。
+     *
+     * <p>不放进 GraphSpecValidator 的理由：那会给纯结构校验器引入 DB 依赖。
+     * 查不到即拒绝 —— RLS 下他租户分组与已删分组同样表现为查不到，两者都必须拒绝：
+     * 静默放行会产出一个必然全员 403 的定义，且分组分支无 admin 兜底，单子直接卡死。</p>
+     */
+    private void validateApproverGroupsExist(String specJson) {
+        GraphSpec spec = parseSpec(specJson);
+        if (spec.nodes() == null) {
+            return;
+        }
+        for (NodeSpec node : spec.nodes()) {
+            if (node == null || !DslConfigKeys.TYPE_INTERRUPT.equals(node.type())
+                    || node.config() == null) {
+                continue;
+            }
+            Object raw = node.config().get(DslConfigKeys.CONFIG_APPROVER_GROUP);
+            if (raw == null || String.valueOf(raw).isBlank()) {
+                continue;   // 未配分组：走角色分支，由规则 3 负责「二者恰居其一」
+            }
+            long groupId;
+            try {
+                groupId = raw instanceof Number n ? n.longValue()
+                        : Long.parseLong(String.valueOf(raw).trim());
+            } catch (NumberFormatException e) {
+                throw new BizException(400, "节点 " + node.id() + " 的 approverGroup 不是合法的分组 id：" + raw);
+            }
+            if (groupMapper.selectById(groupId) == null) {
+                throw new BizException(400, "审批分组不存在：id=" + groupId + "（节点 " + node.id() + "）");
+            }
         }
     }
 

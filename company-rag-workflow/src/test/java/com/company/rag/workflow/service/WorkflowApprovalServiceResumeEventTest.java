@@ -10,6 +10,7 @@ import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.domain.model.WorkflowDefinition;
 import com.company.rag.workflow.domain.model.WorkflowInstance;
+import com.company.rag.workflow.domain.repository.ApproverGroupMemberMapper;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
 import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
@@ -94,7 +95,8 @@ class WorkflowApprovalServiceResumeEventTest {
         publisher = mock(ApplicationEventPublisher.class);
         instanceService = mock(WorkflowInstanceService.class);
 
-        svc = spy(new WorkflowApprovalService(taskMapper, instanceMapper, definitionMapper, publisher));
+        svc = spy(new WorkflowApprovalService(taskMapper, instanceMapper, definitionMapper, publisher,
+                mock(ApproverGroupMemberMapper.class)));
         svc.setInstanceService(instanceService);
         // atomicFlipDecision 是本类自身的 package-private 方法（内部只调 mapper.update）：
         // 用 spy + doReturn 直接放行闸门，使本类只聚焦「事件是否发、发什么」，不重复决策落库断言

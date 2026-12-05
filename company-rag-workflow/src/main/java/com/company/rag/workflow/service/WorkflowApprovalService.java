@@ -1,6 +1,5 @@
 package com.company.rag.workflow.service;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.company.rag.common.event.WorkflowCompletedEvent;
 import com.company.rag.common.exception.BizException;
@@ -9,6 +8,7 @@ import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.domain.model.WorkflowDefinition;
 import com.company.rag.workflow.domain.model.WorkflowInstance;
+import com.company.rag.workflow.domain.repository.ApproverGroupMemberMapper;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
 import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
@@ -33,6 +33,9 @@ public class WorkflowApprovalService {
     /** 取定义名给会话消息用；定义可能已删，允许查不到 */
     private final WorkflowDefinitionMapper definitionMapper;
     private final ApplicationEventPublisher publisher;
+    /** 分组归属判定（spec §4.1）。直接依赖 Mapper 而非 Service：分组 Service 按 §3.4 落在 web，
+     *  若引入会形成 workflow → web 的反向依赖，违反铁律 R1。 */
+    private final ApproverGroupMemberMapper groupMemberMapper;
 
     /**
      * 反向依赖 WorkflowInstanceService 以驱动 resume。
@@ -45,11 +48,13 @@ public class WorkflowApprovalService {
     public WorkflowApprovalService(WorkflowApprovalTaskMapper mapper,
                                    WorkflowInstanceMapper instanceMapper,
                                    WorkflowDefinitionMapper definitionMapper,
-                                   ApplicationEventPublisher publisher) {
+                                   ApplicationEventPublisher publisher,
+                                   ApproverGroupMemberMapper groupMemberMapper) {
         this.mapper = mapper;
         this.instanceMapper = instanceMapper;
         this.definitionMapper = definitionMapper;
         this.publisher = publisher;
+        this.groupMemberMapper = groupMemberMapper;
     }
 
     @Lazy
@@ -60,15 +65,19 @@ public class WorkflowApprovalService {
 
     public Long createTask(Long instanceId, String nodeId, String role,
                            com.alibaba.cloud.ai.graph.action.InterruptionMetadata im, Long tenantId) {
-        return createTask(instanceId, nodeId, role, im, tenantId, null);
+        return createTask(instanceId, nodeId, role, null, im, tenantId, null);
     }
 
     /**
      * 创建审批单。
      *
-     * @param documentId 关联业务文档 ID（发布审批场景由图状态透传，通用流程传 null）
+     * @param role            审批角色（角色任务用；分组任务传 null）
+     * @param approverGroupId 审批分组 ID（分组任务用；角色任务传 null）。两者恰居其一由
+     *                        {@code chk_wf_appr_target} 在 DB 层强制，建单侧的「先 group 后 role」
+     *                        保证不会同时非空。
+     * @param documentId      关联业务文档 ID（发布审批场景由图状态透传，通用流程传 null）
      */
-    public Long createTask(Long instanceId, String nodeId, String role,
+    public Long createTask(Long instanceId, String nodeId, String role, Long approverGroupId,
                            com.alibaba.cloud.ai.graph.action.InterruptionMetadata im, Long tenantId,
                            Long documentId) {
         WorkflowApprovalTask t = new WorkflowApprovalTask();
@@ -76,6 +85,7 @@ public class WorkflowApprovalService {
         t.setInstanceId(instanceId);
         t.setNodeId(nodeId);
         t.setApproverRole(role);
+        t.setApproverGroupId(approverGroupId);
         t.setStatus("PENDING");
         t.setDocumentId(documentId);
         // payload 只放结构化业务字段：原实现裸存 im.toString()，前端列表无法渲染
@@ -199,15 +209,29 @@ public class WorkflowApprovalService {
         }
     }
 
+    /**
+     * 待办列表：分组任务只对「我是其成员」的人可见，角色任务行为不变（spec G4）。
+     *
+     * <p>过滤<b>上线即必须生效</b>：前端调本接口不传 role，分组任务 approver_role 为 NULL，
+     * 若做成「仅在传了 groupId 时才过滤」，分组任务一上线就全员可见。</p>
+     *
+     * <p>显式传 role 时分组任务（approver_role IS NULL）会被该条件排除 —— 按角色筛选与按分组筛选
+     * 语义互斥，已登记进 api-contracts.md，避免被当成漏单。</p>
+     *
+     * <p>保持现状语义：无分页、无排序（分页仅 history 有），不顺手补。</p>
+     */
     public List<WorkflowApprovalTask> listPending(String role) {
+        return listPending(role, null);
+    }
+
+    public List<WorkflowApprovalTask> listPending(String role, Long groupId) {
         Long tenantId = requireTenant();   // 无租户上下文 fail-fast，避免返回空列表掩盖装配问题
-        LambdaQueryWrapper<WorkflowApprovalTask> w = new LambdaQueryWrapper<>();
-        w.eq(WorkflowApprovalTask::getTenantId, tenantId)
-                .eq(WorkflowApprovalTask::getStatus, "PENDING");
-        if (role != null) {
-            w.eq(WorkflowApprovalTask::getApproverRole, role);
+        Long userId = UserContext.getCurrentUserId();
+        if (userId == null) {
+            // 分组可见性依赖当前用户 id：没有 id 就无法判定成员关系，fail-closed 而非放行全量
+            throw new ForbiddenException("no authenticated user id in context");
         }
-        return mapper.selectList(w);
+        return groupMemberMapper.selectPendingVisibleTo(tenantId, role, groupId, userId);
     }
 
     /**
@@ -248,13 +272,31 @@ public class WorkflowApprovalService {
     }
 
     /**
-     * 审批人角色校验（遗留②，fail-closed）：
-     * <ul>
-     *   <li>无认证上下文（UserContext.getCurrentUserRole() 为空）→ 拒绝，防止绕过 JWT 过滤器直连 Service；</li>
-     *   <li>当前角色与 task.approverRole（图定义声明）不一致且非 ADMIN → 拒绝（403 语义）。</li>
-     * </ul>
+     * 审批门禁（fail-closed）：分组任务看分组归属，其余看角色。
+     *
+     * <p>分支选择<b>只看 approver_group_id 是否为空，不看角色是否为空</b>（spec §4.1-1）。
+     * 分组分支内「分组不存在」「分组属他租户」「成员关系不成立」「当前用户 id 为空」四者一律 403，
+     * <b>绝不回落到角色分支</b>（§4.1-2）。分组分支不给 admin 开后门：平台 admin 非成员同样 403，
+     * 与角色分支的 ADMIN 放行语义<b>刻意不同</b>（§4.2：无超管兜底，解卡只能靠数据修复或后续改派）。</p>
+     *
+     * <p>无 TenantContext 的线程不在本方法语义内：{@code TenantSchemaInterceptor} 对本 Mapper
+     * （非系统模式）直接抛 {@code IllegalStateException}，fail-closed 发生在拦截器层（表现为 500）。
+     * <b>严禁在此 catch 该异常转 403</b>，否则会把上下文丢失的真实故障洗成权限拒绝。</p>
      */
     private void assertCanApprove(WorkflowApprovalTask t) {
+        if (t.getApproverGroupId() != null) {
+            Long userId = UserContext.getCurrentUserId();
+            if (userId == null) {
+                // 分组分支依赖的是 user id，与下面的 role 前置校验是两回事，必须独立校验（§4.1-6）
+                throw new ForbiddenException("no authenticated user id in context");
+            }
+            if (groupMemberMapper.countMembership(t.getApproverGroupId(), userId)
+                    <= ApproverGroupMemberMapper.MEMBERSHIP_NONE) {
+                throw new ForbiddenException("非该审批分组人员或分组不存在，无权审批：groupId="
+                        + t.getApproverGroupId());
+            }
+            return;
+        }
         String current = UserContext.getCurrentUserRole();
         if (current == null || current.isBlank()) {
             throw new ForbiddenException("no authenticated role in context");
@@ -317,9 +359,10 @@ public class WorkflowApprovalService {
         }
     }
 
-    public static class ConflictException extends RuntimeException {
+    /** 409 语义：任务已决策/并发/不存在。继承 BizException 以便全局处理器映射为 409。 */
+    public static class ConflictException extends BizException {
         public ConflictException(String m) {
-            super(m);
+            super(409, m);
         }
     }
 
@@ -330,9 +373,9 @@ public class WorkflowApprovalService {
     }
 
     /** 403 语义：角色不符或无认证上下文（遗留②）。 */
-    public static class ForbiddenException extends RuntimeException {
+    public static class ForbiddenException extends BizException {
         public ForbiddenException(String m) {
-            super(m);
+            super(403, m);
         }
     }
 }

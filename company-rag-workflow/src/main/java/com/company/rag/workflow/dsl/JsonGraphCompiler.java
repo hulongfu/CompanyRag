@@ -33,8 +33,6 @@ public class JsonGraphCompiler {
 
     private static final String TYPE_START = "start";
     private static final String TYPE_END = "end";
-    private static final String TYPE_INTERRUPT = "interrupt";
-    private static final String CONFIG_APPROVER_ROLE = "approverRole";
     private static final String DEFAULT_APPROVER_ROLE = "manager";
 
     private final Map<String, NodeSpecHandler> handlers;
@@ -63,6 +61,7 @@ public class JsonGraphCompiler {
         List<WorkflowGraphRegistry.ConditionalEdge> conditionalEdges = new ArrayList<>();
         List<String> interrupts = new ArrayList<>();
         Map<String, String> roles = new LinkedHashMap<>();
+        Map<String, Long> groups = new LinkedHashMap<>();
 
         for (NodeSpec node : nodes) {
             NodeSpecHandler handler = handlers.get(node.type());
@@ -73,10 +72,16 @@ public class JsonGraphCompiler {
             }
             actions.add(handler.compile(node, ctx));
 
-            if (TYPE_INTERRUPT.equals(node.type())) {
+            if (DslConfigKeys.TYPE_INTERRUPT.equals(node.type())) {
                 interrupts.add(node.id());
-                roles.put(node.id(), String.valueOf(
-                        config(node).getOrDefault(CONFIG_APPROVER_ROLE, DEFAULT_APPROVER_ROLE)));
+                Long groupId = asGroupId(config(node).get(DslConfigKeys.CONFIG_APPROVER_GROUP));
+                if (groupId != null) {
+                    // 只配分组：roles 不放该节点，建单侧据此走分组分支（先 group 后 role）
+                    groups.put(node.id(), groupId);
+                } else {
+                    roles.put(node.id(), String.valueOf(
+                            config(node).getOrDefault(DslConfigKeys.CONFIG_APPROVER_ROLE, DEFAULT_APPROVER_ROLE)));
+                }
             }
 
             // end 的出边交给下面的 END 收口，避免 DSL 里手画的出边把图接回业务节点
@@ -133,6 +138,11 @@ public class JsonGraphCompiler {
             }
 
             @Override
+            public Map<String, Long> nodeApproverGroups() {
+                return groups;
+            }
+
+            @Override
             public List<WorkflowGraphRegistry.ConditionalEdge> conditionalEdges() {
                 return conditionalEdges;
             }
@@ -156,5 +166,30 @@ public class JsonGraphCompiler {
 
     private static Map<String, Object> config(NodeSpec node) {
         return node.config() == null ? Map.of() : node.config();
+    }
+
+    /**
+     * 把 config.approverGroup 归一成 Long。
+     *
+     * <p>JSON 数字会反序列化成 Integer 或 Long，前端也可能把 id 传成字符串，
+     * 直接 cast 会 ClassCastException；无法解析按「未配置」处理（保存期已由
+     * WorkflowDefinitionService 做过存在性校验，此处只兜历史脏数据）。</p>
+     */
+    private static Long asGroupId(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Number n) {
+            return n.longValue();
+        }
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 }

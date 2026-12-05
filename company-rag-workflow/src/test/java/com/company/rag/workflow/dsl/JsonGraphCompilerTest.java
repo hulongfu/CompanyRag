@@ -115,6 +115,59 @@ class JsonGraphCompilerTest {
         assertThat(def.nodeRoles()).containsEntry("gate_1", "admin");
     }
 
+    /** 只配 group 的节点绝不能进 nodeRoles：否则建单会被填成幽灵角色 manager，触发分支歧义 */
+    @Test
+    void interruptWithApproverGroup_compilesToGroupNotRole() {
+        GraphSpec spec = new GraphSpec(
+                List.of(
+                        node("start_1", "start", Map.of()),
+                        node("gate_1", "interrupt", Map.of("approverGroup", 7)),
+                        node("end_1", "end", Map.of("outputVariable", "gate_1_output"))),
+                List.of(
+                        edge("e1", "start_1", "gate_1", null),
+                        edge("e2", "gate_1", "end_1", null)));
+
+        WorkflowGraphRegistry.GraphDef def = compiler.compile("wf-group", spec);
+
+        assertThat(def.interruptBeforeNodes()).containsExactly("gate_1");
+        assertThat(def.nodeApproverGroups()).containsExactly(java.util.Map.entry("gate_1", 7L));
+        assertThat(def.nodeRoles()).doesNotContainKey("gate_1");
+    }
+
+    /** 回归：只配 role 时 nodeApproverGroups 必须为空，内置/存量定义行为不变 */
+    @Test
+    void interruptWithoutGroup_fallsBackToRoleMapOnly() {
+        GraphSpec spec = new GraphSpec(
+                List.of(
+                        node("start_1", "start", Map.of()),
+                        node("gate_1", "interrupt", Map.of("approverRole", "manager")),
+                        node("end_1", "end", Map.of("outputVariable", "gate_1_output"))),
+                List.of(
+                        edge("e1", "start_1", "gate_1", null),
+                        edge("e2", "gate_1", "end_1", null)));
+
+        WorkflowGraphRegistry.GraphDef def = compiler.compile("wf-role", spec);
+
+        assertThat(def.nodeApproverGroups()).isEmpty();
+        assertThat(def.nodeRoles()).containsEntry("gate_1", "manager");
+    }
+
+    /** 前端把 id 传成 "7" 时不能 ClassCastException，也不能静默丢成 role 分支 */
+    @Test
+    void interruptWithGroupIdAsJsonString_isNormalizedToLong() {
+        GraphSpec spec = new GraphSpec(
+                List.of(
+                        node("start_1", "start", Map.of()),
+                        node("gate_1", "interrupt", Map.of("approverGroup", "7")),
+                        node("end_1", "end", Map.of("outputVariable", "gate_1_output"))),
+                List.of(
+                        edge("e1", "start_1", "gate_1", null),
+                        edge("e2", "gate_1", "end_1", null)));
+
+        assertThat(compiler.compile("wf-str", spec).nodeApproverGroups())
+                .containsEntry("gate_1", 7L);
+    }
+
     /**
      * GraphDef 必须真能喂进框架：{@code StateGraph.validateGraph()} 要求 {@code __START__} 有出边，
      * 缺编译器补的那条入边时 {@code compile()} 抛 {@code missing Entry Point}（已实测），

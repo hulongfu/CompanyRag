@@ -128,7 +128,13 @@ public class WorkflowInstanceService {
             if (out instanceof InterruptionMetadata im) {
                 String node = resolveInterruptedNode(graphId, rc, im);
                 updateInstance(instanceId, "INTERRUPTED", node, node);
-                Long taskId = approvalService.createTask(instanceId, node, registry.approverRoleOf(graphId, node),
+                // 审批目标二选一，判定顺序固定（spec §4.2）：先取分组，非空即完全跳过 approverRoleOf。
+                // 顺序颠倒会让 approverRoleOf 的 manager 缺省值把只配 group 的节点填上幽灵角色，
+                // 既让 DB 的 chk_wf_appr_target 拒收，也让门禁分支歧义。
+                Long approverGroupId = registry.approverGroupOf(graphId, node);
+                String approverRole = approverGroupId == null
+                        ? registry.approverRoleOf(graphId, node) : null;
+                Long taskId = approvalService.createTask(instanceId, node, approverRole, approverGroupId,
                         im, tenantId, asLong(init.get("documentId")));
                 return WorkflowResult.interrupted(instanceId, node, taskId);
             }
@@ -162,9 +168,12 @@ public class WorkflowInstanceService {
             if (out instanceof InterruptionMetadata im) {
                 String node = resolveInterruptedNode(inst.getGraphId(), rc, im);
                 updateInstance(instanceId, "INTERRUPTED", node, node);
-                Long taskId = approvalService.createTask(inst.getId(), node,
-                        registry.approverRoleOf(inst.getGraphId(), node), im, tenantId,
-                        asLong(updates.get("documentId")));
+                // 审批目标二选一，判定顺序固定（spec §4.2）：先取分组，非空即完全跳过 approverRoleOf。
+                Long approverGroupId = registry.approverGroupOf(inst.getGraphId(), node);
+                String approverRole = approverGroupId == null
+                        ? registry.approverRoleOf(inst.getGraphId(), node) : null;
+                Long taskId = approvalService.createTask(inst.getId(), node, approverRole, approverGroupId,
+                        im, tenantId, asLong(updates.get("documentId")));
                 return WorkflowResult.interrupted(instanceId, node, taskId);
             }
             updateInstance(instanceId, "COMPLETED", null, null);

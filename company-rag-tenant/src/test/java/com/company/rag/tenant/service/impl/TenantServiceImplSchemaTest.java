@@ -1,9 +1,11 @@
 package com.company.rag.tenant.service.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
+import com.company.rag.common.exception.BizException;
 import com.company.rag.common.service.AuditLogService;
 import com.company.rag.tenant.mapper.TenantMapper;
 import com.company.rag.tenant.mapper.UserMapper;
@@ -146,5 +148,23 @@ class TenantServiceImplSchemaTest {
     @Test
     void normalizeSchemaName_allUpperCodeLowercased() {
         assertEquals("tenant_abc", service.normalizeSchemaName("ABC"));
+    }
+
+    @Test
+    void approverGroupTableSql_containsBothTablesWithRlsAndGrants() {
+        String sql = service.buildApproverGroupTableSql("tenant_abc");
+        assertTrue(sql.contains("CREATE TABLE IF NOT EXISTS tenant_abc.approver_group ("));
+        assertTrue(sql.contains("CREATE TABLE IF NOT EXISTS tenant_abc.approver_group_member ("));
+        // createTenantSchema 自身的 rlsSql/grantSql 不覆盖分组表：DDL 不自带就是半残租户
+        assertTrue(sql.contains("tenant_isolation_approver_group"));
+        assertTrue(sql.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_abc.approver_group_member TO company_rag_app"));
+        assertTrue(sql.contains("approver_group_member_id_seq"));
+    }
+
+    @Test
+    void approverGroupTableSql_rejectsIllegalSchemaName() {
+        // schema 名会拼进 DDL，白名单校验必须与 buildWorkflowTableSql 同档（防御性重复校验）
+        assertThrows(BizException.class, () -> service.buildApproverGroupTableSql("bad; DROP TABLE x"));
+        assertThrows(BizException.class, () -> service.buildApproverGroupTableSql(null));
     }
 }

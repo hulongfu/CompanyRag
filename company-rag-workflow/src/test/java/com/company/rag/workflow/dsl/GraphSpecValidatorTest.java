@@ -77,6 +77,59 @@ class GraphSpecValidatorTest {
                 .anySatisfy(msg -> assertThat(msg).contains("g").contains("approverRole"));
     }
 
+    /** 只配分组：分组方案下的正常形态，必须通过（spec §4.2 规则 3 改写） */
+    @Test
+    void interruptWithApproverGroupOnlyPasses() {
+        assertThat(errors(List.of(
+                n("start_1", "start", null),
+                n("g", "interrupt", Map.of("approverGroup", 7)),
+                n("end_1", "end", Map.of("outputVariable", "g_output"))),
+                List.of(e("start_1", "g", null), e("g", "end_1", null)))).isEmpty();
+    }
+
+    /** 只配角色：回归锁，存量定义与内置图行为不得因新规则被打破 */
+    @Test
+    void interruptWithApproverRoleOnlyStillPasses() {
+        assertThat(errors(List.of(
+                n("start_1", "start", null),
+                n("g", "interrupt", Map.of("approverRole", "manager")),
+                n("end_1", "end", Map.of("outputVariable", "g_output"))),
+                List.of(e("start_1", "g", null), e("g", "end_1", null)))).isEmpty();
+    }
+
+    /** 两个都不配：approver_role 可空后，这一档从「被 NOT NULL 挡住」变成「必须靠校验器挡住」 */
+    @Test
+    void interruptWithoutAnyTargetRejected() {
+        assertThat(errors(List.of(
+                n("start_1", "start", null),
+                n("g", "interrupt", Map.of("note", "只写了备注")),
+                n("end_1", "end", Map.of("outputVariable", "g_output"))),
+                List.of(e("start_1", "g", null), e("g", "end_1", null))))
+                .anySatisfy(msg -> assertThat(msg).contains("g").contains("approverGroup"));
+    }
+
+    /** 两个都配：对应 V12 的 chk_wf_appr_target，保存期即拦截，不留到建单期撞约束 */
+    @Test
+    void interruptWithBothTargetsRejected() {
+        assertThat(errors(List.of(
+                n("start_1", "start", null),
+                n("g", "interrupt", Map.of("approverRole", "manager", "approverGroup", 7)),
+                n("end_1", "end", Map.of("outputVariable", "g_output"))),
+                List.of(e("start_1", "g", null), e("g", "end_1", null))))
+                .anySatisfy(msg -> assertThat(msg).contains("g"));
+    }
+
+    /** 空串与空白同样算「没配」：否则 config 里一个空字符串就能绕过 fail-closed 意图 */
+    @Test
+    void interruptWithBlankTargetsRejected() {
+        assertThat(errors(List.of(
+                n("start_1", "start", null),
+                n("g", "interrupt", Map.of("approverRole", "   ")),
+                n("end_1", "end", Map.of("outputVariable", "g_output"))),
+                List.of(e("start_1", "g", null), e("g", "end_1", null))))
+                .anySatisfy(msg -> assertThat(msg).contains("g").contains("approverGroup"));
+    }
+
     @Test
     void forwardVariableReferenceRejected() {
         // llm_1 引用了下游 kb_1 的输出 → 前向引用拒绝

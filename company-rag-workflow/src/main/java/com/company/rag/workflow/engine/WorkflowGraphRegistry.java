@@ -41,6 +41,14 @@ public class WorkflowGraphRegistry {
             return Map.of();
         }
 
+        /**
+         * 节点 -> 审批分组 id。默认空 Map：内置 Java 图不配分组，走 {@link #nodeRoles()} 原路径，
+         * 行为逐字不变（spec G5）。
+         */
+        default Map<String, Long> nodeApproverGroups() {
+            return Map.of();
+        }
+
         /** 条件边：运行时按 routeKey 的 state 值在 routes（handle→目标节点 id）中选路。默认空。 */
         default List<ConditionalEdge> conditionalEdges() {
             return List.of();
@@ -81,6 +89,27 @@ public class WorkflowGraphRegistry {
             return "manager";
         }
         return def.nodeRoles().getOrDefault(nodeId, "manager");
+    }
+
+    /**
+     * interrupt 节点的审批分组 id；未配置返回 {@code null}（表示该节点走角色审批）。
+     *
+     * <p>与 {@link #approverRoleOf} 的缺省语义<b>刻意不同</b>：后者缺省返回 {@code "manager"}
+     * （已知不一致，spec §1.3 本次不修），本方法必须能表达「没配分组」，
+     * 否则建单侧无法判定该走哪个分支。查找顺序与 approverRoleOf 一致：内置 defs → 租户级 def。</p>
+     */
+    public Long approverGroupOf(String graphId, String nodeId) {
+        GraphDef def = defs.get(graphId);
+        if (def == null) {
+            Long tenantId = TenantContext.getTenantId();
+            if (tenantId != null) {
+                def = tenantDefs.get(cacheKey(graphId, tenantId));
+            }
+        }
+        if (def == null) {
+            return null;
+        }
+        return def.nodeApproverGroups().get(nodeId);
     }
 
     public static class Edge {

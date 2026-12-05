@@ -18,11 +18,9 @@ public class GraphSpecValidator {
 
     private static final String TYPE_START = "start";
     private static final String TYPE_END = "end";
-    private static final String TYPE_INTERRUPT = "interrupt";
     private static final String TYPE_CONDITION = "condition";
     private static final String TYPE_SETVAR = "setvar";
 
-    private static final String CONFIG_APPROVER_ROLE = "approverRole";
     private static final String CONFIG_OUTPUT_VARIABLE = "outputVariable";
     private static final String CONFIG_CONDITIONS = "conditions";
     private static final String CONFIG_VARIABLES = "variables";
@@ -135,17 +133,37 @@ public class GraphSpecValidator {
     }
 
     /** 规则 3：interrupt 节点必须声明 approverRole，否则审批任务无人可领（fail-closed 角色校验失效）。 */
+    /**
+     * 规则 3：interrupt 节点必须声明 approverRole 与 approverGroup 中的<b>恰好一个</b>。
+     *
+     * <p>两者都为空 → 拒绝：审批任务无人可领（原 fail-closed 意图）。{@code approver_role} 可空后
+     * 该意图比之前更重要 —— 正因为列可空了，「两个都没配」才从「被 NOT NULL 挡住」变成「必须靠本校验挡」。</p>
+     *
+     * <p>两者都非空 → 拒绝：对应 V12 的 {@code chk_wf_appr_target}，保存期即拦截，
+     * 不留到建单期撞 DB 约束。本校验器保持零 DB 依赖，分组 id 的存在性校验在
+     * {@code WorkflowDefinitionService} 的保存流程里单独一步（spec §4.2）。</p>
+     */
     private void checkInterruptNodes(List<NodeSpec> nodes, List<String> errors) {
         for (NodeSpec node : nodes) {
-            if (node == null || !TYPE_INTERRUPT.equals(node.type())) {
+            if (node == null || !DslConfigKeys.TYPE_INTERRUPT.equals(node.type())) {
                 continue;
             }
-            Object role = config(node).get(CONFIG_APPROVER_ROLE);
-            if (role == null || String.valueOf(role).isBlank()) {
-                errors.add("节点 " + node.id() + " 是 interrupt 节点但缺少 " + CONFIG_APPROVER_ROLE
-                        + "，审批任务将无法指派审批人");
+            boolean hasRole = isPresent(config(node).get(DslConfigKeys.CONFIG_APPROVER_ROLE));
+            boolean hasGroup = isPresent(config(node).get(DslConfigKeys.CONFIG_APPROVER_GROUP));
+            if (!hasRole && !hasGroup) {
+                errors.add("节点 " + node.id() + " 是 interrupt 节点但既缺少 " + DslConfigKeys.CONFIG_APPROVER_ROLE
+                        + " 也缺少 " + DslConfigKeys.CONFIG_APPROVER_GROUP + "，审批任务将无法指派审批人");
+            } else if (hasRole && hasGroup) {
+                errors.add("节点 " + node.id() + " 是 interrupt 节点但同时声明了 "
+                        + DslConfigKeys.CONFIG_APPROVER_ROLE + " 与 " + DslConfigKeys.CONFIG_APPROVER_GROUP
+                        + "，审批目标只能二选一");
             }
         }
+    }
+
+    /** 「配了」的判据：非 null 且非空白。空串/纯空格算没配，否则一个空字符串就能绕过 fail-closed。 */
+    private static boolean isPresent(Object value) {
+        return value != null && !String.valueOf(value).isBlank();
     }
 
     /**
@@ -222,7 +240,7 @@ public class GraphSpecValidator {
             // 只有祖先里有 interrupt，resume 才会往 state 注入 approved；审批之前引用它必然取到 null
             boolean approvedAvailable = ancestors.stream()
                     .map(byId::get)
-                    .anyMatch(a -> a != null && TYPE_INTERRUPT.equals(a.type()));
+                    .anyMatch(a -> a != null && DslConfigKeys.TYPE_INTERRUPT.equals(a.type()));
             for (String text : collectStrings(config(node))) {
                 for (String path : PLACEHOLDER_SCANNER.scanPlaceholders(text)) {
                     if (!isReachable(path, node.id(), ancestors, byId, declaredVars, approvedAvailable)) {
@@ -285,7 +303,7 @@ public class GraphSpecValidator {
         if (head.startsWith(WorkflowKeys.REVIEW_PREFIX)) {
             String gateId = head.substring(WorkflowKeys.REVIEW_PREFIX.length());
             NodeSpec gate = byId.get(gateId);
-            return ancestors.contains(gateId) && gate != null && TYPE_INTERRUPT.equals(gate.type());
+            return ancestors.contains(gateId) && gate != null && DslConfigKeys.TYPE_INTERRUPT.equals(gate.type());
         }
         return false;
     }

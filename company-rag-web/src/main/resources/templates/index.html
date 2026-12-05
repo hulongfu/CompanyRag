@@ -126,7 +126,7 @@
             <button class="hdr-btn" @click="handleLogout" title="退出登录">🚪 登出</button>
             <button class="hdr-btn" :class="{ active: currentTab === 'chat' }" @click="currentTab = 'chat'">💬 对话</button>
             <button class="hdr-btn" :class="{ active: currentTab === 'tenant' }" @click="currentTab = 'tenant'">🏢 租户</button>
-            <button class="hdr-btn" v-if="role === 'admin'" :class="{ active: currentTab === 'user' }" @click="currentTab = 'user'">👤 用户</button>
+            <button class="hdr-btn" v-if="role === 'admin'" :class="{ active: currentTab === 'user' }" @click="currentTab = 'user'">🛠 管理</button>
             <button class="hdr-btn" v-if="role === 'admin'" @click="goAuditLog">📋 日志</button>
             <button class="hdr-btn" @click="goApprovalCenter">🛂 审批中心</button>
             <button class="hdr-btn" @click="goWorkflowDefinitions" title="工作流定义管理">🧩 工作流</button>
@@ -410,6 +410,56 @@
                     </table>
                 </div>
             </el-card>
+
+            <!-- ===== 审批分组（spec §6.2）=====
+                 建组对话框只有一个 name 输入框：分组不携带任何角色语义，
+                 加了角色字段就会重新引入 §1.4 已否决的「角色 + 分组」双轨漂移。 -->
+            <el-card style="margin-top: 20px;">
+                <template #header>
+                    <div style="display: flex; justify-content: space-between; align-items: center;">
+                        <span style="font-weight: 600;">审批分组</span>
+                        <div>
+                            <el-button size="small" @click="loadGroups">刷新</el-button>
+                            <el-button size="small" type="primary" @click="openGroupCreate">新建分组</el-button>
+                        </div>
+                    </div>
+                </template>
+                <el-table :data="groups.list" size="small" empty-text="暂无审批分组">
+                    <el-table-column prop="name" label="分组名称" />
+                    <el-table-column label="成员数" width="100">
+                        <template #default="{ row }">{{ row.memberCount == null ? '—' : row.memberCount }}</template>
+                    </el-table-column>
+                    <el-table-column label="操作" width="240">
+                        <template #default="{ row }">
+                            <el-button size="small" @click="openGroupRename(row)">改名</el-button>
+                            <el-button size="small" @click="openGroupMembers(row)">成员</el-button>
+                            <el-button size="small" type="danger" @click="removeGroup(row)">删除</el-button>
+                        </template>
+                    </el-table-column>
+                </el-table>
+            </el-card>
+
+            <el-dialog v-model="groups.createVisible" title="新建审批分组" width="420px">
+                <el-form label-width="80px">
+                    <el-form-item label="名称"><el-input v-model="groups.draftName" placeholder="如：财务组" maxlength="64" /></el-form-item>
+                </el-form>
+                <template #footer>
+                    <el-button @click="groups.createVisible = false">取消</el-button>
+                    <el-button type="primary" @click="submitGroupCreate" :loading="groups.saving">创建</el-button>
+                </template>
+            </el-dialog>
+
+            <el-dialog v-model="groups.membersVisible" :title="'成员管理：' + (groups.current && groups.current.name || '')" width="640px">
+                <!-- 候选人来自 candidate-users，已排除 viewer（P3：viewer 进不了审批接口） -->
+                <el-transfer v-model="groups.memberIds" :data="groups.candidates"
+                             :titles="['可选', '组内成员']"
+                             :props="{ key: 'userId', label: 'label' }" />
+                <div class="muted" style="margin-top: 8px;">清空成员会被后端拒绝（至少保留 1 人），否则该分组在途审批单将永久无人可批。</div>
+                <template #footer>
+                    <el-button @click="groups.membersVisible = false">取消</el-button>
+                    <el-button type="primary" @click="submitGroupMembers" :loading="groups.saving">保存</el-button>
+                </template>
+            </el-dialog>
         </div>
         
         <!-- 聊天和文档区域 -->
@@ -1851,6 +1901,113 @@ createApp({
             }
         }
         
+        const groups = reactive({
+            list: [], candidates: [], memberIds: [],
+            current: null, draftName: '', saving: false,
+            createVisible: false, membersVisible: false,
+        });
+
+        async function loadGroups() {
+            const json = await apiRequest('/api/approver-groups');
+            if (json && json.code === 200) {
+                groups.list = json.data || [];
+            } else {
+                ElementPlus.ElMessage.error('分组加载失败：' + ((json && json.msg) || json));
+            }
+        }
+
+        function openGroupCreate() { groups.draftName = ''; groups.createVisible = true; }
+
+        async function submitGroupCreate() {
+            groups.saving = true;
+            try {
+                const json = await apiRequest('/api/approver-groups', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: groups.draftName }),
+                });
+                if (json && json.code === 200) {
+                    groups.createVisible = false;
+                    await loadGroups();
+                } else {
+                    ElementPlus.ElMessage.error('建组失败：' + ((json && json.msg) || json));
+                }
+            } finally { groups.saving = false; }
+        }
+
+        async function openGroupRename(row) {
+            const name = window.prompt('分组新名称', row.name);
+            if (name == null || !name.trim() || name.trim() === row.name) return;
+            const json = await apiRequest('/api/approver-groups/' + row.id, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: name.trim() }),
+            });
+            if (json && json.code === 200) await loadGroups();
+            else ElementPlus.ElMessage.error('改名失败：' + ((json && json.msg) || json));
+        }
+
+        async function openGroupMembers(row) {
+            groups.current = row;
+            groups.saving = true;
+            groups.membersVisible = true;
+            try {
+                const [cand, members] = await Promise.all([
+                    apiRequest('/api/approver-groups/candidate-users'),
+                    apiRequest('/api/approver-groups/' + row.id + '/members'),
+                ]);
+                if (!(cand && cand.code === 200)) {
+                    ElementPlus.ElMessage.error('候选人加载失败：' + ((cand && cand.msg) || cand));
+                    return;
+                }
+                // viewer 不会出现在候选人里（后端已排除，spec P3）
+                groups.candidates = (cand.data || []).map(u => ({
+                    userId: u.userId,
+                    label: (u.displayName || u.username) + '（' + u.username + ' / ' + u.role + '）',
+                }));
+                if (members && members.code === 200) {
+                    // MyBatis 返回 Map 时键名就是 SQL 列标签原样（MapWrapper.findProperty 直接返回入参，
+                    // 不套 map-underscore-to-camel-case），故这里是 user_id 而非 userId
+                    groups.memberIds = (members.data || []).map(m => m.user_id);
+                } else {
+                    ElementPlus.ElMessage.error('成员加载失败：' + ((members && members.msg) || members));
+                }
+            } finally { groups.saving = false; }
+        }
+
+        async function submitGroupMembers() {
+            groups.saving = true;
+            try {
+                const json = await apiRequest('/api/approver-groups/' + groups.current.id + '/members', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ userIds: groups.memberIds }),
+                });
+                if (json && json.code === 200) {
+                    groups.membersVisible = false;
+                    await loadGroups();
+                } else {
+                    // 409（清空成员）、403（他租户用户）等硬拦文案直接展示，前端不另算一份判据
+                    ElementPlus.ElMessage.error('成员保存失败：' + ((json && json.msg) || json));
+                }
+            } finally { groups.saving = false; }
+        }
+
+        async function removeGroup(row) {
+            // 删除二次确认分两类：A 类定义引用（可继续删）、B 类 PENDING 任务引用（后端直接 409）
+            let refs = [];
+            const pre = await apiRequest('/api/approver-groups/' + row.id + '/referencing-definitions');
+            if (pre && pre.code === 200) refs = pre.data || [];   // 预查失败不阻断：真正判定在后端 delete 里
+            const tip = refs.length
+                ? `以下 ${refs.length} 个工作流定义引用了该分组，删除后这些流程的审批节点将无人可批（需改指向新组）：\n`
+                    + refs.join('\n') + '\n\n仍要删除？'
+                : `确认删除分组「${row.name}」？成员关系会一并删除。`;
+            if (!window.confirm(tip)) return;
+            const json = await apiRequest('/api/approver-groups/' + row.id, { method: 'DELETE' });
+            if (json && json.code === 200) await loadGroups();
+            else ElementPlus.ElMessage.error('删除失败：' + ((json && json.msg) || json));
+        }
+
         async function createUser() {
             if (!userForm.value.username || !userForm.value.password || 
                 !userForm.value.displayName || !userForm.value.role || 
@@ -2020,6 +2177,7 @@ createApp({
             // 如果是管理员，预加载用户列表
             if (role.value === 'admin') {
                 loadUsers();
+                loadGroups();
             }
         });
 
@@ -2049,6 +2207,9 @@ createApp({
             // 用户管理
             users, loadingUsers, creatingUser, editingUserId, showEditDialog, userForm, userFilters,
             loadUsers, createUser, updateUser, editUser, deleteUser, resetUserForm, clearUserFilters,
+            // 审批分组
+            groups, loadGroups, openGroupCreate, submitGroupCreate,
+            openGroupRename, openGroupMembers, submitGroupMembers, removeGroup,
             // 高级模式
             chatMode, showAdvanced,
             // 认证

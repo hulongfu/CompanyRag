@@ -4,6 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.company.rag.common.constant.ApproverGroupDdl;
 import com.company.rag.common.constant.EvalRegressionReportDdl;
 import com.company.rag.common.constant.WorkflowDdl;
 import org.junit.jupiter.api.AfterEach;
@@ -33,14 +34,14 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 8 个零覆盖启动迁移 runner 的行为快照测试（#1/#2/#3/#5/#6/#7/#8/#9）。
+ * 9 个零覆盖启动迁移 runner 的行为快照测试（#1/#2/#3/#5/#6/#7/#8/#9/#10）。
  *
  * <p><b>钉死现状、非认可现状</b>：本类的断言记录的是改造前的真实行为，其中 {@code #3}/{@code #5}
  * 的「整轮 try」——一个租户 DDL 失败会让其余全部租户静默不迁移、启动照常成功——是已知缺陷
  * （spec §8-X1），本轮不修，只用断言把它锚死，使后续任何"顺手改成 per-schema"都必须先面对
  * 一次显式决策。同理 {@code #9} 的「非权限类异常仍打 warn」也是现状而非理想级别。</p>
  *
- * <p>每个 runner 固定 3 条用例（正常 / 边界 / 异常），共 24 条。日志断言用内存
+ * <p>每个 runner 固定 3 条用例（正常 / 边界 / 异常），共 27 条。日志断言用内存
  * {@link ListAppender} 而非 {@code Level.OFF}：静音不能丢事件，否则「恰好 1 条失败日志」
  * 「非法名被跳过」这类断言拿不到事件而假红。appender 必须同时挂到 {@code SchemaMigrationConfig}
  * 与 {@code TenantSchemaMigration} 两个 logger——后者是收敛后骨架打印非法名 warn 的位置，
@@ -549,6 +550,48 @@ class SchemaMigrationRunnerCoverageTest {
 
         assertThat(updated).anyMatch(sql -> sql.contains("tenant_second."));
         assertThat(countLogs(Level.WARN, null)).isEqualTo(1);
+        assertThat(countLogs(Level.ERROR, null)).isZero();
+    }
+
+    // ---------------------------------------------------------------- #10 approver_group
+
+    @Test
+    void approverGroup_executesSingleSourceDdlVerbatim() {
+        stubSchemas(List.of("tenant_a"));
+        ArgumentCaptor<String> executed = ArgumentCaptor.forClass(String.class);
+
+        assertDoesNotThrow(() -> config.migrateApproverGroupTables().run(null));
+
+        // 单一 DDL 源：与新建租户共用 ApproverGroupDdl，不得另抄一份。
+        // 整串必须含 RLS + GRANT —— 缺了就是「表建好但 company_rag_app 无权限」的半残租户。
+        verify(jdbcTemplate).execute(executed.capture());
+        String ddl = executed.getValue();
+        assertThat(ddl).isEqualTo(ApproverGroupDdl.build("tenant_a"));
+        assertThat(ddl).contains("FORCE ROW LEVEL SECURITY");
+        assertThat(ddl).contains("GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_a.approver_group_member TO company_rag_app");
+    }
+
+    @Test
+    void approverGroup_illegalSchemaName_isSkipped() {
+        stubSchemas(List.of("tenant_bad; DROP TABLE x"));
+
+        assertDoesNotThrow(() -> config.migrateApproverGroupTables().run(null));
+
+        verify(jdbcTemplate, never()).execute(anyString());
+        assertThat(countLogs(Level.WARN, "跳过非法 schema 名")).isEqualTo(1);
+    }
+
+    @Test
+    void approverGroup_ownerPrivilegeError_warnsWithDbaGuidance() {
+        stubSchemas(List.of("tenant_first", "tenant_second"));
+        failExecuteOn("tenant_first.", new RuntimeException("must be owner of table approver_group"));
+        List<String> executed = captureExecutedAfterFailure("tenant_first.");
+
+        assertDoesNotThrow(() -> config.migrateApproverGroupTables().run(null));
+
+        assertThat(executed).anyMatch(sql -> sql.contains("tenant_second."));
+        // P5 的运维指引（需 DBA 以 superuser 执行 V11）是本 runner 独有日志内容，不得丢失
+        assertThat(countLogs(Level.WARN, "DBA")).isEqualTo(1);
         assertThat(countLogs(Level.ERROR, null)).isZero();
     }
 

@@ -8,6 +8,7 @@ import org.apache.ibatis.annotations.Select;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 @Mapper
 public interface WorkflowApprovalTaskMapper extends BaseMapper<WorkflowApprovalTask> {
@@ -51,4 +52,12 @@ public interface WorkflowApprovalTaskMapper extends BaseMapper<WorkflowApprovalT
     long countHistory(@Param("tenantId") Long tenantId,
                       @Param("status") String status,
                       @Param("documentId") Long documentId);
+
+    /**
+     * 删组前的 B 类反查：引用该分组且仍 PENDING 的审批单（spec §5）。
+     * 只返回 id 与 instance_id：删组提示需要「哪几张单卡着」，不需要整行。
+     */
+    @Select("SELECT id AS task_id, instance_id FROM workflow_approval_task "
+            + "WHERE approver_group_id = #{groupId} AND status = 'PENDING' ORDER BY id")
+    List<Map<String, Object>> selectPendingGroupBlockingTasks(@Param("groupId") Long groupId);
 }

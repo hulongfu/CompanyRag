@@ -18,6 +18,8 @@ public class WorkflowApprovalTask {
     private Long instanceId;
     private String nodeId;
     private String approverRole;
+    /** 审批目标分组 ID（与 approverRole 恰居其一，由 chk_wf_appr_target 强制；NULL 表示角色任务） */
+    private Long approverGroupId;
     /** PENDING / APPROVED / REJECTED / EXPIRED */
     private String status;
     private String payloadJson;

@@ -15,12 +15,31 @@ package com.company.rag.common.constant;
  * MissingFormatArgumentException）。</p>
  *
  * <p>RLS 与既有业务表同构，policy 基于 {@code current_tenant_id()}。</p>
+ *
+ * <p>审批目标（approver_role / approver_group_id）的列定义与 CHECK 以三个 public 常量为唯一来源，
+ * 新建租户 CREATE 段、存量租户 ALTER 段与 {@code sql/migrations/V12__approval_task_group.sql}
+ * 三处共用。</p>
  */
 public final class WorkflowDdl {
 
     private WorkflowDdl() {
         // 工具类，禁止实例化
     }
+
+    /**
+     * 审批目标分组列（spec §3.2）。与 V12 的 {@code ADD COLUMN} 共用同一份字面量。
+     *
+     * <p>声明位置必须在 {@link #TEMPLATE} 之前：TEMPLATE 以字符串拼接引用这三个常量，
+     * 放在其后会触发 illegal forward reference 编译错误。</p>
+     */
+    public static final String APPROVER_GROUP_ID_COLUMN = "approver_group_id BIGINT NULL";
+
+    /** 审批目标约束名。名字不一致会让 V12 的 DROP CONSTRAINT 打空、同一张表叠出两条 CHECK。 */
+    public static final String APPROVER_TARGET_CONSTRAINT = "chk_wf_appr_target";
+
+    /** 审批目标 CHECK：二者恰居其一。approver_role 可空后，这是 fail-open 的唯一 DB 层防线（P2）。 */
+    public static final String APPROVER_TARGET_CHECK =
+            "((approver_role IS NOT NULL)::int + (approver_group_id IS NOT NULL)::int = 1)";
 
     /**
      * checkpoint 两表及其索引的结构（框架 saver 读写的裸表名 + 项目自有前缀索引名）。
@@ -100,13 +119,15 @@ public final class WorkflowDdl {
                 tenant_id BIGINT NOT NULL,
                 instance_id BIGINT NOT NULL,
                 node_id VARCHAR(128) NOT NULL,
-                approver_role VARCHAR(64) NOT NULL,
+                approver_role VARCHAR(64) NULL,
+                %2$s,
                 status VARCHAR(32) NOT NULL,
                 payload_json TEXT,
                 decision_reason VARCHAR(512) NULL,
                 document_id BIGINT NULL,
                 decided_at TIMESTAMP,
-                created_at TIMESTAMP DEFAULT now()
+                created_at TIMESTAMP DEFAULT now(),
+                CONSTRAINT %3$s CHECK (%4$s)
             );
             CREATE INDEX IF NOT EXISTS idx_%1$s_wf_task_tenant_status ON %1$s.workflow_approval_task (tenant_id, status);
             CREATE INDEX IF NOT EXISTS idx_%1$s_wf_task_instance ON %1$s.workflow_approval_task (instance_id);
@@ -166,11 +187,21 @@ public final class WorkflowDdl {
             GRANT SELECT, INSERT, UPDATE, DELETE ON %1$s.workflow_definition TO company_rag_app;
             GRANT USAGE, SELECT ON SEQUENCE %1$s.workflow_definition_id_seq TO company_rag_app;
 
+            -- 审批目标列与约束（spec §3.2 路径 B）：上面的 CREATE TABLE 对存量租户是 no-op，
+            -- 新列与 CHECK 必须各自补一段，否则老 schema 建 group 单直接撞 42703。
+            -- ADD CONSTRAINT 无 IF NOT EXISTS，靠前置 DROP 保证启动 runner 每次重放幂等
+            -- （对齐本文件 DROP POLICY IF EXISTS 的处理）。
+            ALTER TABLE %1$s.workflow_approval_task ADD COLUMN IF NOT EXISTS %2$s;
+            ALTER TABLE %1$s.workflow_approval_task ALTER COLUMN approver_role DROP NOT NULL;
+            ALTER TABLE %1$s.workflow_approval_task DROP CONSTRAINT IF EXISTS %3$s;
+            ALTER TABLE %1$s.workflow_approval_task ADD CONSTRAINT %3$s CHECK (%4$s);
+
              """ + CHECKPOINT_TEMPLATE + CHECKPOINT_GRANT_TEMPLATE;
 
     /** 渲染指定 schema 的 workflow 三表 DDL（建表 + 索引 + 补列 + RLS + policy + checkpoint 表）。 */
     public static String build(String schemaName) {
-        return String.format(TEMPLATE, schemaName);
+        return String.format(TEMPLATE, schemaName, APPROVER_GROUP_ID_COLUMN,
+                APPROVER_TARGET_CONSTRAINT, APPROVER_TARGET_CHECK);
     }
 
     /**

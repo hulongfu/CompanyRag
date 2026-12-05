@@ -1,5 +1,6 @@
 package com.company.rag.bootstrap;
 
+import com.company.rag.common.constant.ApproverGroupDdl;
 import com.company.rag.common.constant.EvalRegressionReportDdl;
 import com.company.rag.common.constant.WorkflowDdl;
 import com.company.rag.bootstrap.TenantSchemaMigration.FailureReporter;
@@ -414,6 +415,31 @@ public class SchemaMigrationConfig {
                                     "Schema [{}] 的 workflow 表迁移失败：{}"),
                             e -> { }));
             log.info("workflow 表迁移完成：处理 {} 个 schema", result.processed());
+        };
+    }
+
+    /**
+     * 存量租户补齐审批分组两表（spec §3.3 表第 2 行）。
+     *
+     * <p>分组两表此前只在新建租户时创建（TenantServiceImpl.buildApproverGroupTableSql），
+     * 存量租户点分组管理会直接 relation does not exist。与 workflow runner 同款：
+     * DDL 单一来源 ApproverGroupDdl，非属主时降级 warn 并由 DBA 手工补 V11（spec §8 P5）。</p>
+     *
+     * <p>workflow_approval_task 的新列不在本 runner：它属于 workflow 表自身结构，
+     * 由 migrateWorkflowTables 重放 WorkflowDdl 的 ALTER 段负责，两者不重复建同一张表。</p>
+     */
+    @Bean
+    public ApplicationRunner migrateApproverGroupTables() {
+        return args -> {
+            log.info("开始执行 approver_group 表迁移...");
+            Result result = runMigration(new Spec("approver_group", CONTINUE, DOWNGRADE, PROPAGATE),
+                    wholeDdlAction(ApproverGroupDdl::build),
+                    Reporters.of(
+                            downgradeFailureReporter(
+                                    "Schema [{}] 的审批分组表迁移跳过（无表属主 DDL 权限，需 DBA 以 superuser 执行 V11）：{}",
+                                    "Schema [{}] 的审批分组表迁移失败：{}"),
+                            e -> { }));
+            log.info("approver_group 表迁移完成：处理 {} 个 schema", result.processed());
         };
     }
 

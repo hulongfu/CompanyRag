@@ -11,6 +11,7 @@ import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.interceptor.TenantSchemaInterceptor;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.domain.model.WorkflowInstance;
+import com.company.rag.workflow.domain.repository.ApproverGroupMemberMapper;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
 import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
@@ -133,7 +134,7 @@ class WorkflowInfraIntegrationIT {
         // 事件依赖（定义查询、发布器）以 mock 占位，避免为一个构造参数把 MyBatis 装配铺开
         approvalService = new WorkflowApprovalService(taskMapper,
                 mock(WorkflowInstanceMapper.class), mock(WorkflowDefinitionMapper.class),
-                mock(ApplicationEventPublisher.class));
+                mock(ApplicationEventPublisher.class), mock(ApproverGroupMemberMapper.class));
         instanceService = new WorkflowInstanceService(registry, instanceMapper, taskMapper, approvalService);
         approvalService.setInstanceService(instanceService);
     }

@@ -1,6 +1,7 @@
 package com.company.rag.tenant.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.company.rag.common.constant.ApproverGroupDdl;
 import com.company.rag.common.constant.EvalRegressionReportDdl;
 import com.company.rag.common.constant.WorkflowDdl;
 import com.company.rag.common.exception.BizException;
@@ -77,6 +78,11 @@ public class TenantServiceImpl implements TenantService {
         //     与既有表一致启用 RLS 行级安全（深度防御），app.tenant_id 由 TenantSchemaInterceptor
         //     与 TenantAwareDataSource 在连接级设置，policy 据此隔离。
         jdbcTemplate.execute(buildWorkflowTableSql(schemaName));
+
+        // 2.2 审批分组两表（spec §3.3 路径 A）：与 workflow 表同为「租户内业务表」，
+        //     走租户 schema 才能吃到 RLS 且让分组名只在本租户唯一。
+        //     缺表的后果是分组接口与分组审批单全报 relation does not exist。
+        jdbcTemplate.execute(buildApproverGroupTableSql(schemaName));
 
         // 2.5 回归评估快照表（spec §3.2.3）：独立 DDL 源（common 模块 EvalRegressionReportDdl.build），
         //     以单参渲染 schema，避免与 buildCreateTableSql 的 23 个 %s 占位纠缠；
@@ -354,6 +360,20 @@ public class TenantServiceImpl implements TenantService {
             throw new BizException("非法Schema名称: " + schemaName);
         }
         return WorkflowDdl.build(schemaName);
+    }
+
+    /**
+     * 组装新建租户 schema 的审批分组两表 DDL（spec §3.3 路径 A）。
+     *
+     * <p>必须在此接入而非只靠启动 runner：runner 是 ApplicationRunner，仅启动时执行，
+     * 运行中新建的租户要等下次重启才补齐，期间建分组审批单会直接撞 42703。
+     * 依赖合法：ApproverGroupDdl 在 common，tenant 的内部依赖白名单只有 common。</p>
+     */
+    String buildApproverGroupTableSql(String schemaName) {
+        if (schemaName == null || !schemaName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
+            throw new BizException("非法Schema名称: " + schemaName);
+        }
+        return ApproverGroupDdl.build(schemaName);
     }
 
     /**

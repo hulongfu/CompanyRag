@@ -174,13 +174,15 @@ CREATE TABLE workflow_approval_task (
     tenant_id BIGINT NOT NULL,
     instance_id BIGINT NOT NULL,
     node_id VARCHAR(128) NOT NULL,
-    approver_role VARCHAR(64) NOT NULL,
+    approver_role VARCHAR(64) NULL,
+    approver_group_id BIGINT NULL,
     status VARCHAR(32) NOT NULL,
     payload_json TEXT,
     decision_reason VARCHAR(512) NULL,
     document_id BIGINT NULL,
     decided_at TIMESTAMP,
-    created_at TIMESTAMP DEFAULT now()
+    created_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT chk_wf_appr_target CHECK ((approver_role IS NOT NULL)::int + (approver_group_id IS NOT NULL)::int = 1)
 );
 
 CREATE INDEX idx_wf_inst_status ON workflow_instance (tenant_id, status);
@@ -189,6 +191,12 @@ CREATE INDEX idx_wf_task_instance ON workflow_approval_task (instance_id);
 -- 并发去重的唯一可靠防线：同一文档只允许一张待审批单（全仓无 RLock，「查后插」必然有竞态）
 CREATE UNIQUE INDEX idx_wf_task_pending_doc ON workflow_approval_task (document_id)
     WHERE status = 'PENDING' AND document_id IS NOT NULL;
+
+-- 审批目标列与约束的存量补丁（与 WorkflowDdl.TEMPLATE 尾部逐字一致，仅去 schema 前缀）
+ALTER TABLE workflow_approval_task ADD COLUMN IF NOT EXISTS approver_group_id BIGINT NULL;
+ALTER TABLE workflow_approval_task ALTER COLUMN approver_role DROP NOT NULL;
+ALTER TABLE workflow_approval_task DROP CONSTRAINT IF EXISTS chk_wf_appr_target;
+ALTER TABLE workflow_approval_task ADD CONSTRAINT chk_wf_appr_target CHECK ((approver_role IS NOT NULL)::int + (approver_group_id IS NOT NULL)::int = 1);
 
 ALTER TABLE workflow_instance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE workflow_instance FORCE ROW LEVEL SECURITY;
@@ -233,6 +241,42 @@ CREATE POLICY tenant_isolation_wf_definition ON workflow_definition
     USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());
 GRANT SELECT, INSERT, UPDATE, DELETE ON workflow_definition TO company_rag_app;
 GRANT USAGE, SELECT ON SEQUENCE workflow_definition_id_seq TO company_rag_app;
+
+-- 审批分组两表（单一 DDL 源：constant.ApproverGroupDdl，逐字段一致）
+CREATE TABLE IF NOT EXISTS approver_group (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
+    name VARCHAR(64) NOT NULL,
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS approver_group_member (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
+    group_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    created_at TIMESTAMP DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_approver_group_name ON approver_group (name);
+CREATE INDEX IF NOT EXISTS idx_approver_group_mem_gid ON approver_group_member (group_id);
+CREATE INDEX IF NOT EXISTS idx_approver_group_mem_uid ON approver_group_member (user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_approver_group_mem_uniq ON approver_group_member (group_id, user_id);
+ALTER TABLE approver_group ENABLE ROW LEVEL SECURITY;
+ALTER TABLE approver_group FORCE ROW LEVEL SECURITY;
+ALTER TABLE approver_group_member ENABLE ROW LEVEL SECURITY;
+ALTER TABLE approver_group_member FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation_approver_group ON approver_group;
+CREATE POLICY tenant_isolation_approver_group ON approver_group
+    FOR ALL TO company_rag_app
+    USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());
+DROP POLICY IF EXISTS tenant_isolation_approver_group_member ON approver_group_member;
+CREATE POLICY tenant_isolation_approver_group_member ON approver_group_member
+    FOR ALL TO company_rag_app
+    USING (tenant_id = current_tenant_id()) WITH CHECK (tenant_id = current_tenant_id());
+GRANT SELECT, INSERT, UPDATE, DELETE ON approver_group TO company_rag_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON approver_group_member TO company_rag_app;
+GRANT USAGE, SELECT ON SEQUENCE approver_group_id_seq TO company_rag_app;
+GRANT USAGE, SELECT ON SEQUENCE approver_group_member_id_seq TO company_rag_app;
 
 -- 行级安全策略（移除 postgres 后门，增加 WITH CHECK + FORCE RLS）
 -- 注意：vector_store 表不使用 RLS，仅通过 Schema 隔离

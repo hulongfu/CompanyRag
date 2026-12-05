@@ -11,6 +11,7 @@ import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.tenant.interceptor.TenantSchemaInterceptor;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
 import com.company.rag.workflow.domain.model.WorkflowDefinition;
+import com.company.rag.workflow.domain.repository.ApproverGroupMemberMapper;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
 import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
@@ -270,7 +271,7 @@ class JsonGraphWorkflowIT {
         registry.setDefSource(new DynamicGraphDefSource(definitionMapper, compiler, objectMapper));
 
         approvalService = new WorkflowApprovalService(taskMapper, instanceMapper, definitionMapper,
-                event -> PUBLISHED.add(event));
+                event -> PUBLISHED.add(event), mock(ApproverGroupMemberMapper.class));
         instanceService = new CapturingInstanceService(registry, instanceMapper, taskMapper, approvalService);
         approvalService.setInstanceService(instanceService);
 

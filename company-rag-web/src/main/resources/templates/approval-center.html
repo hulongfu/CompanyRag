@@ -27,14 +27,23 @@
         <h1>🛂 CompanyRag 审批中心</h1>
         <div>
             <button class="hdr-btn" @click="goHome">← 返回首页</button>
-            <button class="hdr-btn" @click="goDocuments" v-if="canApproveDoc">📚 文档管理</button>
+            <button class="hdr-btn" @click="goDocuments" v-if="canEnterApproval">📚 文档管理</button>
             <button class="hdr-btn" @click="goAdmin">⚙️ 管理后台</button>
         </div>
     </header>
     <div class="container">
         <!-- 两套审批刻意不合并数据：工具审批是「他人会话里的危险工具调用」（isAuthenticated 即可处理），
-             文档发布审批是「流程实例上的发布待办」（需 approverRole/ADMIN）。语义与权限都不同，
-             故只做入口归并，用 Tab 隔离，权限差异由 v-if 保留。 -->
+             文档发布审批是「流程实例上的发布待办」（可见性由后端按 approverRole / 分组归属过滤，前端不预判）。
+             语义与权限都不同，故只做入口归并，用 Tab 隔离，前端拿到什么展示什么。 -->
+        <!-- 分组筛选：不选即维持现状（不传 groupId）。成员可见性由后端过滤，前端不预判归属。
+             刻意放在 el-tabs 之外：这一个筛选同时作用于「发布审批」与「流程审批」两个列表
+             （二者共用 loadDocPending 的一次请求），放某个 pane 内会让另一个 Tab 看不到筛选态。 -->
+        <div style="margin-bottom: 10px;">
+            <el-select v-model="groupFilter" size="small" clearable placeholder="全部审批分组"
+                       style="width: 200px;" @change="loadDocPending">
+                <el-option v-for="g in groupOptions" :key="g.id" :label="g.name" :value="g.id" />
+            </el-select>
+        </div>
         <el-tabs v-model="activeTab" @tab-change="onTabChange">
             <el-tab-pane name="tool">
                 <template #label>🛡️ 工具审批<span class="muted" v-if="tool.list.length">（{{ tool.list.length }}）</span></template>
@@ -123,7 +132,7 @@
                 </div>
             </el-tab-pane>
 
-            <el-tab-pane name="doc" v-if="canApproveDoc">
+            <el-tab-pane name="doc" v-if="canEnterApproval">
                 <template #label>📄 发布审批<span class="muted" v-if="doc.list.length">（{{ doc.list.length }}）</span></template>
                 <div class="card">
                     <h3>
@@ -201,7 +210,7 @@
             <!-- 流程审批：与发布审批同源（/api/approvals），按 documentId 是否为空分流。
                  通用工作流（如预算申请）的中断单没有 documentId，混在发布审批里只会显示成「-」，
                  审批人无法判断在批什么，故单独成 Tab 并展示流程名与申请内容摘要。 -->
-            <el-tab-pane name="flow" v-if="canApproveDoc">
+            <el-tab-pane name="flow" v-if="canEnterApproval">
                 <template #label>📋 流程审批<span class="muted" v-if="flow.list.length">（{{ flow.list.length }}）</span></template>
                 <div class="card">
                     <h3>
@@ -360,11 +369,13 @@ createApp({
         const currentTenantId = ref(localStorage.getItem('currentTenantId') || '1');
         const role = (localStorage.getItem('role') || '').toLowerCase();
         const isAdmin = role === 'admin';
-        // 发布审批的可处理角色：流程定义声明的 approverRole 是 manager，Service 层再放行 ADMIN。
-        // 当前账号 role 只有 admin/user/viewer（见 sql/init.sql），故普通用户看不到该 Tab ——
-        // 避免把「他人的发布待办」暴露给无审批权限的人（点进去后端只会返回 403）。
-        const canApproveDoc = isAdmin || role === 'manager';
+        // 审批 Tab 的可见性与角色彻底解绑：分组归属只有后端 join 知道，前端再算一份就是第三个
+        // 角色/归属来源（正是 spec §1.4 否决双轨的同款病灶）。前端拿到什么就展示什么，空列表即「无待办」。
+        // 只保留 viewer 不可见：viewer 本就进不了审批接口（类级 hasAnyRole('ADMIN','USER')），省一次必然 403。
+        const canEnterApproval = role !== 'viewer';
         const activeTab = ref('tool');
+        const groupFilter = ref(null);
+        const groupOptions = ref([]);
 
         const tool = reactive({ list: [], loading: false, detailVisible: false, detail: null });
         // GRAPH 通道（Agent）审批：/pending 用 mode=GRAPH 单独拉取，按 threadId 分组成「一轮挂起」
@@ -588,6 +599,17 @@ createApp({
             return true;
         }
 
+        async function loadGroupOptions() {
+            // 分组列表是可选增强：非 admin 拿 403 时静默降级为「不筛选」，不打错误提示
+            try {
+                const res = await AuthClient.apiFetch('/api/approver-groups', { headers: authHeaders() });
+                if (res.ok && res.status === 200) {
+                    const json = await res.json();
+                    if (json.code === 200) groupOptions.value = json.data || [];
+                }
+            } catch (e) { /* 忽略：筛选是增强项，失败不影响待办主链路 */ }
+        }
+
         // 一次 /api/approvals 同时喂「发布审批」和「流程审批」两个 Tab：
         // 两者是同一张 workflow_approval_task 表，靠 documentId 是否为空区分业务语义，
         // 分两次请求只会让 5s 轮询翻倍打库。
@@ -595,7 +617,10 @@ createApp({
             doc.loading = true;
             flow.loading = true;
             try {
-                const res = await AuthClient.apiFetch('/api/approvals', { headers: authHeaders() });
+                const url = groupFilter.value == null
+                    ? '/api/approvals'
+                    : '/api/approvals?groupId=' + encodeURIComponent(groupFilter.value);
+                const res = await AuthClient.apiFetch(url, { headers: authHeaders() });
                 if (res.ok) {
                     const data = await res.json();
                     const rows = Array.isArray(data) ? data : [];
@@ -832,14 +857,15 @@ createApp({
         onMounted(() => {
             // 默认停在工具审批 Tab，若不预拉一次 approvals，「发布审批 / 流程审批」标签上的待办条数
             // 会一直是空（角标只在列表加载后才渲染），审批人容易误判为「没有待办」。
-            if (canApproveDoc) loadDocPending();
+            if (canEnterApproval) { loadDocPending(); loadGroupOptions(); }
             onTabChange(activeTab.value);
             timer = setInterval(refreshActive, 5000);
         });
         onUnmounted(() => { if (timer) clearInterval(timer); });
 
         return {
-            activeTab, canApproveDoc, isAdmin, tool, toolGraph, doc, flow,
+            activeTab, canEnterApproval, isAdmin, groupFilter, groupOptions, loadGroupOptions,
+            tool, toolGraph, doc, flow,
             history, historyStatus, historyDocId, historyLoading,
             formatTime, onTabChange,
             toolApprove, toolDeny, showToolDetail,

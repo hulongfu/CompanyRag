@@ -2,6 +2,7 @@ package com.company.rag.workflow.service;
 
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
+import com.company.rag.workflow.domain.repository.ApproverGroupMemberMapper;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
 import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
@@ -44,7 +45,7 @@ class ApprovalHistoryQueryTest {
         mapper = mock(WorkflowApprovalTaskMapper.class);
         svc = new WorkflowApprovalService(mapper,
                 mock(WorkflowInstanceMapper.class), mock(WorkflowDefinitionMapper.class),
-                mock(ApplicationEventPublisher.class));
+                mock(ApplicationEventPublisher.class), mock(ApproverGroupMemberMapper.class));
     }
 
     @AfterEach

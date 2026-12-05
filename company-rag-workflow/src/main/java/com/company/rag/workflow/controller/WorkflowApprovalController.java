@@ -31,8 +31,9 @@ public class WorkflowApprovalController {
     }
 
     @GetMapping
-    public List<WorkflowApprovalTask> list(@RequestParam(required = false) String role) {
-        return approvalService.listPending(role);
+    public List<WorkflowApprovalTask> list(@RequestParam(required = false) String role,
+                                          @RequestParam(required = false) Long groupId) {
+        return approvalService.listPending(role, groupId);
     }
 
     @PostMapping("/{id}/approve")

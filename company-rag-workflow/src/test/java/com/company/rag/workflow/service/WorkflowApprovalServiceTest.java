@@ -2,9 +2,11 @@ package com.company.rag.workflow.service;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.company.rag.common.exception.BizException;
 import com.company.rag.common.security.SecurityUser;
 import com.company.rag.tenant.context.TenantContext;
 import com.company.rag.workflow.domain.model.WorkflowApprovalTask;
+import com.company.rag.workflow.domain.repository.ApproverGroupMemberMapper;
 import com.company.rag.workflow.domain.repository.WorkflowApprovalTaskMapper;
 import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
 import com.company.rag.workflow.domain.repository.WorkflowInstanceMapper;
@@ -45,7 +47,7 @@ class WorkflowApprovalServiceTest {
     private WorkflowApprovalService newService(WorkflowApprovalTaskMapper mapper, WorkflowInstanceService instance) {
         WorkflowApprovalService svc = new WorkflowApprovalService(mapper,
                 mock(WorkflowInstanceMapper.class), mock(WorkflowDefinitionMapper.class),
-                mock(ApplicationEventPublisher.class));
+                mock(ApplicationEventPublisher.class), mock(ApproverGroupMemberMapper.class));
         ReflectionTestUtils.setField(svc, "instanceService", instance);
         return svc;
     }
@@ -267,5 +269,56 @@ class WorkflowApprovalServiceTest {
         // 角色不符时同样 403
         authAs("viewer");
         assertThrows(WorkflowApprovalService.ForbiddenException.class, () -> svc.resumeRetry(1L, true));
+    }
+
+    /** 只配分组的节点：role 必须留 NULL，否则 DB 的 chk_wf_appr_target 会拒收且门禁分支歧义 */
+    @Test
+    void createTask_withGroupId_leavesRoleNull() {
+        WorkflowApprovalTaskMapper mapper = mock(WorkflowApprovalTaskMapper.class);
+        when(mapper.insert(any(WorkflowApprovalTask.class))).thenAnswer(inv -> {
+            inv.getArgument(0, WorkflowApprovalTask.class).setId(99L);
+            return 1;
+        });
+        WorkflowApprovalService svc = newService(mapper, mock(WorkflowInstanceService.class));
+
+        Long id = svc.createTask(1L, "g", null, 7L, null, CURRENT_TENANT, null);
+
+        ArgumentCaptor<WorkflowApprovalTask> cap = ArgumentCaptor.forClass(WorkflowApprovalTask.class);
+        verify(mapper).insert(cap.capture());
+        assertEquals(99L, id);
+        assertEquals(7L, cap.getValue().getApproverGroupId());
+        assertNull(cap.getValue().getApproverRole(), "只配 group 的单绝不能带上角色");
+    }
+
+    /** 回归锁：5 参委托版必须把 groupId 传成 null，存量角色建单路径逐字不变 */
+    @Test
+    void createTask_fiveArgOverload_leavesGroupIdNull() {
+        WorkflowApprovalTaskMapper mapper = mock(WorkflowApprovalTaskMapper.class);
+        WorkflowApprovalService svc = newService(mapper, mock(WorkflowInstanceService.class));
+
+        svc.createTask(1L, "g", "manager", null, CURRENT_TENANT);
+
+        ArgumentCaptor<WorkflowApprovalTask> cap = ArgumentCaptor.forClass(WorkflowApprovalTask.class);
+        verify(mapper).insert(cap.capture());
+        assertNull(cap.getValue().getApproverGroupId());
+        assertEquals("manager", cap.getValue().getApproverRole());
+    }
+
+    /**
+     * 回归锁：门禁/并发异常必须继承 BizException 并携带 403/409，
+     * 否则 GlobalExceptionHandler 会落到 RuntimeException 兜底分支返回 500。
+     * 仅断言异常类型测不到 HTTP 码，故此处直接校验 code。
+     */
+    @Test
+    void gateExceptions_carryHttpSemanticCode() {
+        WorkflowApprovalService.ForbiddenException forbidden =
+                new WorkflowApprovalService.ForbiddenException("no right");
+        WorkflowApprovalService.ConflictException conflict =
+                new WorkflowApprovalService.ConflictException("already decided");
+
+        assertInstanceOf(BizException.class, forbidden);
+        assertInstanceOf(BizException.class, conflict);
+        assertEquals(403, forbidden.getCode());
+        assertEquals(409, conflict.getCode());
     }
 }

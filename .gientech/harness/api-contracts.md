@@ -105,7 +105,10 @@
 ### GET /api/approvals
 - **说明**：待办审批列表
 - **请求头**：`X-Tenant-Id: {tenantId}`
-- **参数**：`role`（可选，按审批角色过滤）
+- **参数**：`role`（可选，按审批角色过滤）、`groupId`（可选，收敛到指定分组）
+- **可见性**：`approver_group_id` 非空的分组任务只对**组内成员**可见（SQL 内 EXISTS 过滤，走当前租户 schema + RLS）；`approver_role` 与 `approver_group_id` 恰居其一（`chk_wf_appr_target` 强制）
+- **注意**：显式传 `role` 时分组任务（`approver_role IS NULL`）会被该条件排除 —— 按角色筛选与按分组筛选语义互斥，不是漏单
+- **异常**：无当前用户 id（无认证上下文）⇒ 403，不返回空列表
 - **响应**：`List<WorkflowApprovalTask>`（裸返回，历史遗留，未包 `R<T>`）
 
 ### POST /api/approvals/{id}/approve
@@ -138,6 +141,49 @@
   }
   ```
 - **备注**：`total == 0` 时短路，不再发起列表查询
+
+## 审批分组管理
+
+租户内审批分组（`approver_group` / `approver_group_member`，均在租户 schema 内，RLS 生效）。类级鉴权 `hasRole('ADMIN')` —— 分组是管理动作，与用户管理同档。所有端点 `X-Tenant-Id` 必填，缺失返回 400。
+
+### GET /api/approver-groups
+- **说明**：本租户分组列表（含 `memberCount`）
+- **响应**：`R<List<ApproverGroup>>`
+
+### POST /api/approver-groups
+- **说明**：建组。**无角色字段** —— 分组不携带任何角色语义（分组归属即审批资格）
+- **请求体**：`{ "name": "财务组" }`
+- **响应**：`R<ApproverGroup>`
+- **异常**：`name` 空 ⇒ 400；本租户同名 ⇒ 409
+
+### PUT /api/approver-groups/{id}
+- **说明**：改名（被引用中允许改名，id 不变即不断链）
+- **请求体**：`{ "name": "财务一组" }`
+- **异常**：分组不存在 ⇒ 404；与本租户其它组同名 ⇒ 409
+
+### DELETE /api/approver-groups/{id}
+- **说明**：删组，同事务级联删成员
+- **响应**：`R<{ deleted, referencingDefinitions, blockingPendingTasks }>`
+- **两类引用，处置不同**：
+  - **A 类（定义引用）**：`referencingDefinitions` 返回 `graphId=.../name=...` 清单，前端二次确认后**允许删**（可恢复：建新组、改定义指向新 id）。`spec_json` 解析失败的脏定义**保守计入**并标注「解析异常」
+  - **B 类（存量 PENDING 任务引用）**：**硬拦 409**，文案列出 `taskId/instanceId` 清单。原因：级联删成员后这些任务成员判定恒 false、原审批人全 403，新建同名组是新 id 救不了旧任务，且系统当前**无改派/强制审批入口** ⇒ 永久死单
+
+### GET /api/approver-groups/{id}/referencing-definitions
+- **说明**：A 类引用预查（供删除二次确认前展示）
+- **响应**：`R<List<String>>`
+
+### GET /api/approver-groups/{id}/members
+- **说明**：成员列表。返回 MyBatis `Map` 行，**键名即 SQL 列标签原样**（`MapWrapper.findProperty` 不做下划线转驼峰）：`user_id` / `username` / `display_name` / `role`
+- **异常**：分组不存在 ⇒ 404（RLS 下他租户分组同样查不到，统一 404 不泄露存在性）
+
+### PUT /api/approver-groups/{id}/members
+- **说明**：全量覆盖式设置成员
+- **请求体**：`{ "userIds": [10, 11] }`
+- **异常**：`userIds` 为空/缺失 ⇒ **409**（清空成员会让该分组在途审批单永久无人可批）；含他租户用户 ⇒ 403（`user_id` 跨 schema 外键挡不住，服务层校验 `sys_user_tenant_rel`）；含 viewer ⇒ 400（审批接口类级门禁拒绝 viewer，入组无效）
+
+### GET /api/approver-groups/candidate-users
+- **说明**：本租户可选用户，**已排除 viewer**
+- **响应**：`R<List<{ userId, username, displayName, role }>>`
 
 ## Agent
 

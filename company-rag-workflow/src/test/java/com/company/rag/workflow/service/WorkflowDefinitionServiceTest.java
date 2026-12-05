@@ -3,7 +3,9 @@ package com.company.rag.workflow.service;
 import com.company.rag.common.event.WorkflowDefinitionChangedEvent;
 import com.company.rag.common.exception.BizException;
 import com.company.rag.tenant.context.TenantContext;
+import com.company.rag.workflow.domain.model.ApproverGroup;
 import com.company.rag.workflow.domain.model.WorkflowDefinition;
+import com.company.rag.workflow.domain.repository.ApproverGroupMapper;
 import com.company.rag.workflow.domain.repository.WorkflowDefinitionMapper;
 import com.company.rag.workflow.dsl.GraphSpecValidator;
 import com.company.rag.workflow.dsl.WorkflowHttpClient;
@@ -32,6 +34,9 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
@@ -49,6 +54,7 @@ class WorkflowDefinitionServiceTest {
     private WorkflowDefinitionMapper mapper;
     private WorkflowGraphRegistry registry;
     private ApplicationEventPublisher publisher;
+    private ApproverGroupMapper groupMapper;
     private WorkflowDefinitionService service;
 
     @BeforeEach
@@ -56,6 +62,7 @@ class WorkflowDefinitionServiceTest {
         mapper = mock(WorkflowDefinitionMapper.class);
         registry = mock(WorkflowGraphRegistry.class);
         publisher = mock(ApplicationEventPublisher.class);
+        groupMapper = mock(ApproverGroupMapper.class);
         service = new WorkflowDefinitionService(mapper,
                 // knownTypes 取真实 handler SPI，避免测试用手写字符串集合与生产漂移
                 new GraphSpecValidator(List.of(
@@ -63,7 +70,7 @@ class WorkflowDefinitionServiceTest {
                         new TemplateNodeHandler(), new SetVarNodeHandler(), new ConditionNodeHandler(),
                         new LlmNodeHandler(mock(WorkflowLlmClient.class)),
                         new HttpNodeHandler(mock(WorkflowHttpClient.class)))),
-                registry, publisher, new ObjectMapper());
+                registry, publisher, new ObjectMapper(), groupMapper);
         TenantContext.setTenantId(1L);
         TransactionSynchronizationManager.setActualTransactionActive(true);
         TransactionSynchronizationManager.initSynchronization();
@@ -107,6 +114,26 @@ class WorkflowDefinitionServiceTest {
         e.setCreatedAt(LocalDateTime.now());
         e.setUpdatedAt(LocalDateTime.now());
         return e;
+    }
+
+    private static ApproverGroup group(Long id, String name) {
+        ApproverGroup g = new ApproverGroup();
+        g.setId(id);
+        g.setTenantId(1L);
+        g.setName(name);
+        return g;
+    }
+
+    /** start → interrupt(approverGroup=groupId) → end */
+    private WorkflowDefinition validDtoWithGroup(String graphId, String groupId) {
+        WorkflowDefinition dto = validDto(graphId);
+        dto.setSpecJson("""
+                {"nodes":[{"id":"start_1","type":"start","name":"开始","config":{}},\
+                {"id":"g1","type":"interrupt","name":"财务审批","config":{"approverGroup":%s}},\
+                {"id":"end_1","type":"end","name":"结束","config":{"outputVariable":"g1_output"}}],\
+                "edges":[{"id":"e1","source":"start_1","target":"g1"},\
+                {"id":"e2","source":"g1","target":"end_1"}]}""".formatted(groupId));
+        return dto;
     }
 
     /** 触发已注册的事务同步回调，模拟「事务真的提交了」 */
@@ -314,5 +341,31 @@ class WorkflowDefinitionServiceTest {
         verify(mapper, never()).insert(any(WorkflowDefinition.class));
         verify(mapper, never()).updateById(any(WorkflowDefinition.class));
         verify(publisher, never()).publishEvent(any());
+    }
+
+    /** 带合法 approverGroup 的定义必须能保存（规则 3 改写后的主路径） */
+    @Test
+    void createAcceptsInterruptNodeWithExistingApproverGroup() {
+        when(groupMapper.selectById(7L)).thenReturn(group(7L, "财务组"));
+        service.create(validDtoWithGroup("wf-group", "7"));
+        verify(mapper).insert(any(WorkflowDefinition.class));
+    }
+
+    /** 分组已被删除后再保存：拒绝，不得静默落一个必然全员 403 的定义 */
+    @Test
+    void createRejectsMissingApproverGroup() {
+        when(groupMapper.selectById(7L)).thenReturn(null);
+        BizException ex = assertThrows(BizException.class,
+                () -> service.create(validDtoWithGroup("wf-gone", "7")));
+        assertEquals(400, ex.getCode());
+        assertTrue(ex.getMessage().contains("7"), "错误文案必须给出组 id（spec §4.2）");
+        verify(mapper, never()).insert(any(WorkflowDefinition.class));
+    }
+
+    /** 引用他租户分组 id：RLS 会让 selectById 查不到，必须表现为拒绝而不是静默放行 */
+    @Test
+    void createRejectsCrossTenantApproverGroup() {
+        when(groupMapper.selectById(7L)).thenReturn(null);   // RLS 下他租户分组即「查不到」
+        assertThrows(BizException.class, () -> service.create(validDtoWithGroup("wf-cross", "7")));
     }
 }
