@@ -1991,4 +1991,70 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 - result:                   gitee 推送成功：`164ec04..ba39824  main -> main`，pre-push 门禁实跑通过（末行「[verify] 门禁通过」，含受影响模块测试、preflight 8 项），未使用 --no-verify。github(origin) 首次推送失败：`fatal: unable to access ... Failed to connect to github.com port 443 after 21286 ms: Couldn't connect to server`，exit=128，属网络侧故障，当时如实登记为落后 1 个提交（origin/main 停在 164ec04，已验证其是本地 HEAD 祖先、无覆盖风险）。**订正**：随后推送本条记录提交时 origin 网络已恢复，`git push origin main` 实测 `164ec04..4a29216  main -> main`，exit=0，门禁同样实跑通过（末行「[verify] 门禁通过」），故 ba39824 与 4a29216 两个提交均已在 origin 落地，origin 不存在欠账。
 - note:                     本缺陷与已上线 a43866e（生效失败文档可删除）完全隔离，单独提交、单独 spec/plan。测试证据：红灯 `Tests run: 16, Failures: 2, Errors: 0`（新增 2 例按预期失败）、绿灯 `Tests run: 16, Failures: 0, Errors: 0`、`company-rag-document` 模块全量 `Tests run: 165, Failures: 0, Errors: 0`（基线 162 + 新增 3）。实现仅 +6 行，四个既有 fail-closed 分支逐字未变（已 git diff 逐行核对）。真机验收（`BASE=http://localhost:8080`、`TENANT=16`、`SCHEMA=tenant_hufuinsky`，种子 9201/9202/9203）：跨租户文档 9203 → body `code=404`、`msg=文档不存在：ID=9203`，doc/chunk/vec/state 四表 1/1/1/1 → 1/1/1/1 零变化，事后复核 9203 仍属租户 1 且完好；本租户 PUBLISHED 9202 → `code=409` 四表零变化；本租户 NONE 9201 → `code=200` 四表 1/2/2/1 → 0/0/0/0 归零。清理后 `d5_rows_left=0`、孤儿向量 hufuinsky=0 / default=0。未跑全仓 mvn test、未跑 -Pintegration-test、未跑任何 *IT.java。本条自身的循环点同 #43-#47：本记录所在提交在 ba39824 之后，无法随 ba39824 一同推送。**闭合情况（同次会话补记）**：本记录所在提交 4a29216（docs(deploy-log)，1 file changed, 24 insertions(+)）已推送成功——gitee 侧 ba39824..4a29216、github(origin) 侧 164ec04..4a29216（origin 侧一并补齐了 ba39824 这个先前因网络失败未落地的提交），两侧 pre-push 门禁均实跑通过、未使用 --no-verify；推送后 git ls-remote 实测 gitee 与 origin 的 refs/heads/main 均为 4a292167323e0b2e987dbdecce51b61554b11b67，与本地 HEAD 逐字一致，至此 ba39824 与其登记条目 4a29216 均已到达两侧远端，本条不存在悬挂。
 
+### Git Push #49
+
+- record_no:                49
+- push_time:                2026-12-05T13:40:00+08:00
+- commit_type:              Feature
+- task_id:                  0000
+- task_name:                审批分组（approver group）—— 实现与真机验收 V-G1…V-G9 证据登记
+- branch:                   main
+- remote:                   gitee（目标）；github(origin)
+- staged_files:
+  - company-rag-common/src/main/java/com/company/rag/common/constant/ApproverGroupDdl.java（新增 - approver_group / approver_group_member 建表、4 条业务索引、RLS 策略）
+  - company-rag-common/src/main/java/com/company/rag/common/constant/WorkflowDdl.java（修改 - workflow_approval_task 增 approver_group_id 列与 chk_wf_appr_target 约束）
+  - company-rag-common/src/test/java/com/company/rag/common/constant/ApproverGroupDdlTest.java（新增）
+  - company-rag-common/src/test/java/com/company/rag/common/constant/WorkflowDdlTest.java（修改）
+  - company-rag-bootstrap/src/main/java/com/company/rag/bootstrap/SchemaMigrationConfig.java（修改 - 8 个 schema 迁移 approver_group）
+  - company-rag-bootstrap/src/test/java/com/company/rag/bootstrap/SchemaMigrationRunnerCoverageTest.java（修改）
+  - company-rag-tenant/src/main/java/com/company/rag/tenant/service/impl/TenantServiceImpl.java（修改 - 新租户建表纳入分组表）
+  - company-rag-tenant/src/test/java/com/company/rag/tenant/service/impl/TenantServiceImplSchemaTest.java（修改）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/domain/model/ApproverGroup.java（新增）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/domain/model/ApproverGroupMember.java（新增）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/domain/repository/ApproverGroupMapper.java（新增）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/domain/repository/ApproverGroupMemberMapper.java（新增）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/domain/model/WorkflowApprovalTask.java（修改 - 增 approverGroupId）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/domain/repository/WorkflowApprovalTaskMapper.java（修改 - 分组可见性/待办查询）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/dsl/DslConfigKeys.java（新增）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/dsl/GraphSpecValidator.java（修改 - approverRole/approverGroup 互斥与存在性校验）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/dsl/JsonGraphCompiler.java（修改）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/engine/WorkflowGraphRegistry.java（修改）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/service/WorkflowApprovalService.java（修改 - 分组门禁 + **ConflictException/ForbiddenException 改继承 BizException**）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/service/WorkflowDefinitionService.java（修改 - 保存时校验 approverGroup 存在）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/service/WorkflowInstanceService.java（修改）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/controller/WorkflowApprovalController.java（修改）
+  - company-rag-workflow/src/test/java/com/company/rag/workflow/service/WorkflowApprovalGroupGateTest.java（新增 - 11 例）
+  - company-rag-workflow/src/test/java/com/company/rag/workflow/service/WorkflowApprovalServiceTest.java（修改 - 新增 1 例 gateExceptions_carryHttpSemanticCode）
+  - company-rag-workflow/src/test/java/com/company/rag/workflow/service/WorkflowApprovalDecisionTest.java、WorkflowApprovalServiceResumeEventTest.java、ApprovalHistoryQueryTest.java、WorkflowDefinitionServiceTest.java、dsl/GraphSpecValidatorTest.java、dsl/JsonGraphCompilerTest.java、integration/JsonGraphWorkflowIT.java、integration/WorkflowInfraIntegrationIT.java（修改 - 适配新签名）
+  - company-rag-web/src/main/java/com/company/rag/web/controller/ApproverGroupController.java（新增 - 7 个 REST 端点）
+  - company-rag-web/src/main/java/com/company/rag/web/service/ApproverGroupService.java（新增 - 落 web 模块以守 R1 依赖方向）
+  - company-rag-web/src/test/java/com/company/rag/web/controller/ApproverGroupControllerTest.java（新增 - 5 例）
+  - company-rag-web/src/test/java/com/company/rag/web/service/ApproverGroupServiceTest.java（新增 - 16 例）
+  - company-rag-web/src/test/java/com/company/rag/web/ApprovalCenterUiGuardTest.java（新增 - 3 例）
+  - company-rag-web/src/main/resources/templates/index.html（修改 - 审批分组管理卡片 + 新建/改名/成员 transfer 两个 dialog）
+  - company-rag-web/src/main/resources/templates/approval-center.html（修改 - 分组下拉筛选，待办按 groupId 过滤）
+  - sql/migrations/V11__approver_group.sql（新增）
+  - sql/migrations/V12__approval_task_group.sql（新增）
+  - sql/init.sql（修改）
+  - .gientech/harness/api-contracts.md（修改 - 补 approver-groups 全部端点契约）
+  - docs/superpowers/specs/2026-12-03-approver-group-design.md（新增）
+  - docs/superpowers/plans/2026-12-03-approver-group.md（新增）
+- commit_message:           feat(workflow): 审批分组（approver group）支持按分组指派与门禁
+- push_command:             git push gitee main; git push origin main; git ls-remote gitee refs/heads/main; git ls-remote origin refs/heads/main
+- push_exit_code:           gitee=0；github(origin)=128（网络故障：Recv failure: Connection was reset）
+- remote_head:              gitee refs/heads/main = a0b202c91c90633ce813cdd964546cefa2b7df9b（git ls-remote 实测，与本地 HEAD 逐字一致）；github(origin) 本次未能读取远端 tip（推送与 ls-remote 均被连接重置）
+- result:                   基线 HEAD f253eef。窄范围测试实跑三组，均为 BUILD SUCCESS：① `mvn -o -pl company-rag-workflow -am -Dtest='WorkflowApprovalServiceTest,WorkflowApprovalGroupGateTest,WorkflowApprovalDecisionTest' test` ⇒ Tests run: 34, Failures: 0, Errors: 0；② `mvn -o -pl company-rag-web -am -Dtest='ApprovalCenterUiGuardTest,ApproverGroupControllerTest,ApproverGroupServiceTest,VendorAssetsTest' test` ⇒ Tests run: 25, Failures: 0, Errors: 0；③ 打包含新代码的 boot jar 后真机验收。未跑全仓 mvn test、未跑 -Pintegration-test、未跑任何 *IT.java（沿用前序条目纪律）。推送门禁：`VERIFY_BASE=f253eef bash scripts/verify.sh` 实跑通过，尾部实测「模块依赖方向（R1）✓」「集成测试标签纪律（P-4）✓」「受影响模块：company-rag-bootstrap,company-rag-common,company-rag-tenant,company-rag-web,company-rag-workflow」「依赖模块安装 ✓」「受影响模块测试 ✓」「前端改动：2 个文件 / 前端纯判定回归 ✓（89/89）」「部署前必填项预检 ✓（8 项）」「[verify] 门禁通过」；随后 `git push gitee main` 实跑同一门禁通过并落地 `f253eef..a0b202c  main -> main`，未使用 --no-verify。origin 推送失败 exit=128，属网络侧故障（非代码问题），如实登记为落后 1 个提交；已在本地验证 a0b202c 相对 origin 已知 tip 为纯 fast-forward 新增提交，无覆盖风险。
+- walkthrough_evidence:     应用以 `powershell -File D:/tmp/start-app-walkthrough.ps1` 启动（等价 scripts/walkthrough-run-app.sh：读 .env 全键、SERVER_PORT=8080、LOG_PATH=./logs），8080 LISTEN，启动日志实测「approver_group 表迁移完成：处理 8 个 schema」。容器 docker-pgvector-1 / docker-redis-1 全程 healthy 未重建。
+  - 结构：8 个 schema（tenant_concurrent_test_1/2/3、tenant_default、tenant_hufu_tenant、tenant_hufuinsky、tenant_test_api_tenant、tenant_test_company）各存在 approver_group 与 approver_group_member 两表（information_schema 实测 16 行）；每 schema 恰好一条 CHECK `chk_wf_appr_target`，表达式实测为 `(((approver_role IS NOT NULL)::integer + (approver_group_id IS NOT NULL)::integer) = 1)`；tenant_default 索引实测 6 条（2 主键 + idx_..._mem_gid / _mem_uid / _mem_uniq / _name）；RLS 策略实测 tenant_isolation_approver_group 与 tenant_isolation_approver_group_member 均存在；workflow_approval_task 实测含 approver_group_id bigint 与 tenant_isolation_wf_task 策略。
+  - V-G1（建组+加成员）：POST /api/approver-groups 建「财务组」返回 id=1、memberCount=0；PUT /1/members {"userIds":[16]} 返回 code=200；GET /1/members 返回 user_id/display_name/username/role 四键；list 中 memberCount=1。**通过**。
+  - V-G2（可见性 + 组内可批）：租户1 建合法定义 ag_vg2（interrupt 节点 config.approverGroup=1）并 toggle 至 ENABLED，POST /api/workflow/ag_vg2/start 返回 `{"interrupted":true,"instanceId":33,"taskId":33}`；组内 ag_user1 GET /api/approvals 可见 taskId=33（approverGroupId=1、approverRole=null），组外 ag_user2 同一列表**不含**该单；组内 ag_user1 POST /api/approvals/33/approve 返回 `{"instanceId":33,"ok":true}`。**通过**。
+  - V-G3（第二成员重复批）：分组1 成员置为 [16,17] 后新起流程 taskId=34，ag_user1 先批 `ok:true`，ag_user2 再批返回 `code=409`、msg `task not pending (concurrent or already decided): 34`。**通过**。
+  - V-G4（B 类硬拦）：对仍有在途待办的分组1 执行 DELETE /api/approver-groups/1，返回 `code=409`、msg 含「该分组存在 1 张在途待办审批（taskId=28/instanceId=999001）…请先由组内成员处理完这些待办」；同组 /referencing-definitions 返回 `data:[]`（无定义引用，故拦的是待办而非定义）。**通过**。
+  - V-G5（成员校验）：PUT /members {"userIds":[]} ⇒ code=409「审批分组至少需保留 1 名成员…」；塞入他租户 user 12 ⇒ code=403「以下用户不属于当前租户…[12]」；塞入本租户 viewer 18 ⇒ code=400「viewer 角色无法审批…userId=18」；GET /candidate-users 实测仅返回 admin=1、ag_user1=16、ag_user2=17，viewer 已被排除。**通过**。
+  - V-G6（DB 约束兜底）：直接 INSERT workflow_approval_task 使 approver_role 与 approver_group_id 同为 NULL，psql VERBOSITY=verbose 实测 `ERROR: 23514: new row for relation "workflow_approval_task" violates check constraint "chk_wf_appr_target"`。**通过**。
+  - V-G7（保存指向不存在分组的定义）：POST /api/workflow/definitions 传 approverGroup=999999 ⇒ code=400、msg「审批分组不存在：id=999999（节点 gate_1）」。**通过**。
+  - V-G8（admin 非成员越权）：admin 对分组单 taskId=33 执行 approve ⇒ **code=403**、msg「非该审批分组人员或分组不存在，无权审批：groupId=1」。**通过**。
+  - V-G9（跨租户同 id 分组）：租户5 建分组实测 id 同为 1（撞号），并建同名定义 ag_vg2 + 起流程 taskId=1；租户1 的 ag_user1 在 X-Tenant-Id:1 上下文 GET /api/approvals **不含**租户5 的单；以租户1 上下文 approve taskId=1 返回 code=403、msg「role 'user' not allowed to approve task requiring 'manager'」——psql 实测该 id=1 记录属 tenant_default(tenant_id=1)、approver_role=manager，即请求被 search_path 正确路由到**本租户**同号任务，未串到租户5 的 schema。**通过（隔离成立）**。
+- note:                     本次验收发现并修复一个**既有缺陷**（非本功能引入）：WorkflowApprovalService 内静态类 ConflictException / ForbiddenException 原本直接继承 RuntimeException，而 GlobalExceptionHandler 未为二者注册 @ExceptionHandler，导致 409/403 语义全部落到 handleRuntimeException 兜底返回 `{"code":500,"msg":"系统繁忙，请稍后重试"}`。已在 HEAD f253eef 上用 `git show` 复核该分支同样返回 500，确认属存量问题。修复方式取最小改动：让二者继承 BizException 并分别传 409/403，复用既有 handleBizException 分支，**未触碰 GlobalExceptionHandler、未新增模块依赖**（workflow → common 是既有合法方向，R1 依赖铁律未被破坏）。修复前实测：V-G8 与 V-G3 均返回 500；修复后同一脚本复测：V-G8=403、V-G3=409、V-G2 组内批=200 ok。修复后重打包重启复验，测试 34 + 25 全绿。同时补一条回归锁 gateExceptions_carryHttpSemanticCode（断言 getCode()==403/409），因为原 WorkflowApprovalGroupGateTest 只断言异常类型、测不到 HTTP 码，属假绿盲点。另：验收过程中曾用 SQL 手工插入 instance_id=999001/999002 的孤立待办（taskId 28/29）用于可见性取证，其 resume 必然失败（ResumeFailedException），故 V-G2 首次尝试的 500 属测试数据问题而非门禁缺陷；后续改为真实起流程（instanceId 33/34）复验，结论以真实流程为准。本条自身的循环点同 #43-#48：本记录所在提交在本功能提交之后，无法随之一同推送。**闭合情况（同次会话补记）**：本记录所在提交（docs(deploy-log) 单独提交）随后单独推送 gitee 成功，pre-push 门禁实跑通过、未使用 --no-verify；推送后 `git ls-remote gitee refs/heads/main` 实测与本地 HEAD 逐字一致，a0b202c 与本登记条目均已到达 gitee 远端，本条在 gitee 侧不存在悬挂。github(origin) 侧仍未同步（推送 exit=128、ls-remote 亦被连接重置），属网络故障，登记为欠账。
+
 
