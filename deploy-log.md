@@ -2081,4 +2081,25 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
 - note:                     风险点（数据库/权限面）：① 本次仅收紧读侧可见性，**不新增任何写权限或 DDL**，无需 DBA 手工补 SQL，V11/V12 上线清单不变；② 依赖 `public.sys_user_tenant_rel` 的 SELECT 授权，`sql/init.sql:357` 已对该表 GRANT 给 `company_rag_app`（真机取证即以该身份跑通），生产无需额外授权；③ 行为变更面 —— 被移出租户且成员行未清理的用户，其待办列表将**少掉**分组任务（此前误可见），属预期的安全收紧，若运维发现"某用户看不到单"应先查 `sys_user_tenant_rel` 是否仍有该租户关系行，而非查分组表；④ `sys_user_tenant_rel` 仅有 `idx_user_tenant_rel_user_id`，EXISTS 内按 `user_id + tenant_id` 命中该索引，无全表扫描风险。另：本条记录所在提交在本修复提交之后，无法随之一同推送；gitee 侧已实测 tip 与本地 HEAD 一致（a3bbded），本条的补记提交将单独推送闭环。github(origin) 侧 tip 复核仍受网络阻断（ls-remote exit=128），以推送回显区间为证，如后续复核不一致须如实更正。
   - 补记提交（本条所在提交）单独推送结果：`git push gitee main` 实跑 exit=0，回显 `a3bbded..6e02d52  main -> main`，pre-push 门禁实跑通过、未使用 `--no-verify`；随后 `git ls-remote gitee refs/heads/main` 实测 `6e02d522640acfce9d757c07d39f958ca9acdf8f`，与本地 HEAD 逐字一致，gitee 侧闭环、无悬挂。`git push origin main` 实跑 **失败**（`Failed to connect to github.com port 443 after 21086 ms`，网络故障，非代码问题），故 origin 落后本条补记提交 1 个；上文 `github(origin)=0` 指的是**修复提交 a3bbded** 那一次推送（回显 `f253eef..a3bbded`），两者时间点不同，不冲突。
 
+### Git Push #51
+
+- record_no:              51
+- push_time:              2026-12-05T22:40:00+08:00
+- commit_type:            BugFix
+- task_id:                approver_group
+- task_name:              审批分组页面渲染缺陷 —— in-DOM 模板自闭合自定义元素吞掉兄弟节点
+- commit_hash:            50484b3
+- branch:                 main
+- remote:                 gitee（成功）+ origin/github（本次推送失败，网络故障）
+- staged_files:
+  - company-rag-web/src/main/resources/templates/index.html（修改 - 3 处自定义元素改显式闭合：el-table-column「分组名称」列 / el-input 名称输入框 / el-transfer 成员穿梭框）
+  - frontend-tests/test/in-dom-template-guard.test.js（新增 - 4 例源码层守卫）
+- commit_message:           fix(web): 审批分组页面自定义元素改为显式闭合，修复列空白与成员文案错乱
+- push_command:             git push gitee main; git ls-remote gitee refs/heads/main; git push origin main; git ls-remote origin refs/heads/main
+- push_exit_code:           gitee=0；github(origin)=128（`RPC failed; curl 56 Recv failure: Connection was reset` + `the remote end hung up unexpectedly`，网络侧故障，非代码问题）
+- remote_head:              gitee refs/heads/main = 50484b3a1d85ff4b0b5e9b9be2ebd32c293dfade（git ls-remote 实测，与本地 HEAD 逐字一致，推送回显 `94e90b7..50484b3  main -> main`）；github(origin) 本次 `git ls-remote origin refs/heads/main` 亦失败（`Recv failure: Connection was reset`），未能读取远端 tip，登记为落后 1 个提交（50484b3）
+- result:                   基线 HEAD 94e90b7。缺陷现象（真机截图所见）：审批分组表格「分组名称」整列渲染为空、表头挤成一团；成员管理弹窗「可选 / 组内成员」两栏里**每一个**成员条目都显示成「清空成员会被后端拒绝（至少保留 1 人）…」。根因：index.html 是 Vue 的 **in-DOM 模板**，模板由浏览器 HTML 解析器解析，`el-table-column` / `el-input` / `el-transfer` 均非 void 元素，`<el-xxx ... />` 按 HTML5 规范只是**开标签**，后续兄弟节点全部被嵌进该元素内部 —— 「分组名称」列吞掉了后面的列；`el-transfer` 的默认插槽逐个渲染每个选项，插槽被塞入下一行的提示 div 后，每个成员都被渲染成那句提示。修复取最小改动：3 处自闭合改为显式闭合（`></el-xxx>`），`el-transfer` 闭合标签内保持**无内容**，未改任何 JS 逻辑、数据字段与后端接口。回归锁：新增 frontend-tests/test/in-dom-template-guard.test.js（4 例）—— ① 全页不得出现自闭合的 `el-*` 元素；② 守卫自证（自闭合写法必须被检出、原生 void 元素 `br/img` 不误报），防止正则失效导致静默空跑；③ 锁定「分组名称」列必须显式闭合；④ 锁定 `el-transfer` 内部必须为空。窄范围验证（TDD 红→绿，均实跑）：① 用同一正则跑修复前 HEAD 版本（`git show HEAD:...index.html`）→ 实跑检出 **3 处**（第 428 行 el-table-column、第 444 行 el-input、第 454 行 el-transfer），证明断言真能捕获本缺陷、非假绿；② 修复后 `node --test test/in-dom-template-guard.test.js` → tests 4 / pass 4 / fail 0；③ 前端全量 `node --test` → tests 93 / pass 93 / fail 0；④ Java 侧模板相关 `mvn -o -pl company-rag-web -am -Dtest='ApprovalCenterUiGuardTest,VendorAssetsTest' test` → Tests run: 4, Failures: 0, Errors: 0，BUILD SUCCESS。推送门禁：`git push gitee main` 触发 pre-push 实跑 verify.sh，尾部实测「前端纯判定回归 ✓（93/93）」「部署前必填项预检 ✓（8 项）」「[verify] 门禁通过」，未使用 --no-verify。未跑全仓 mvn test、未跑 -Pintegration-test、未跑任何 *IT.java（沿用前序条目纪律）。
+- walkthrough_evidence:     本次为纯前端模板渲染缺陷，取证以源码层红→绿 + 前端全量回归为准。真机侧曾尝试用含新模板的 boot jar 重启复验：`mvn -o -q -DskipTests package -pl company-rag-web,company-rag-bootstrap` exit=0，jar 内 `templates/index.html` 实测已含 `></el-transfer>`（旧自闭合计数为 0）；但 `powershell -File D:/tmp/start-app-walkthrough.ps1` 启动失败，日志实测 `Web server failed to start. Port 9081 was already in use` —— 9081 是本应用的管理端口（application.yml:203），被本机**另一项目**（OpenAgentFlow，PID 23312）占用，8080 侧无监听。未擅自终止他人进程，改以 `MANAGEMENT_SERVER_PORT=9082` 重试时该次调用被会话中断，故**浏览器端截图复核未在本次完成**，如实登记为欠账；结论依据是「HTML5 对非 void 自定义元素的解析规则确定 + 修复前源码可稳定检出 3 处 + 修复后检出 0 处」，如需像素级复核，请在 9081 空闲后重启应用查看审批分组卡片与成员弹窗。
+- note:                     ① 该类缺陷**Java 单测与 Vue 编译都发现不了**（模板本身语法合法，自闭合在 SFC 里完全正确），只有 in-DOM 模板这一渲染路径会炸，属前端假绿盲点，故把守卫放在源码层；② 页面其它位置历史上就存在同类写法的风险已由新守卫一次性覆盖（当前全页 0 处）；③ 本次不改任何接口、SQL、权限与租户逻辑，无 DB / 权限风险，V11/V12 上线清单不变；④ 后续在 index.html 新增 `el-*` 组件时，必须写显式闭合标签，`el-transfer` 一类**默认插槽逐个渲染选项**的组件还须保证插槽内为空；⑤ github(origin) 侧连续多条欠账（#49、#51）均为网络重置，待网络恢复后单独推送即可，推送前 pre-push 门禁会再跑一遍。
+
 
