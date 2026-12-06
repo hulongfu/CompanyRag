@@ -425,7 +425,9 @@
                     </div>
                 </template>
                 <el-table :data="groups.list" size="small" empty-text="暂无审批分组">
-                    <el-table-column prop="name" label="分组名称" />
+                    <!-- 必须写成显式闭合标签：in-DOM 模板由浏览器 HTML 解析器处理，自闭合写法不合法，
+                         会把后面的列嵌进本列内部，导致「分组名称」整列渲染为空 -->
+                    <el-table-column prop="name" label="分组名称"></el-table-column>
                     <el-table-column label="成员数" width="100">
                         <template #default="{ row }">{{ row.memberCount == null ? '—' : row.memberCount }}</template>
                     </el-table-column>
@@ -441,7 +443,8 @@
 
             <el-dialog v-model="groups.createVisible" title="新建审批分组" width="420px">
                 <el-form label-width="80px">
-                    <el-form-item label="名称"><el-input v-model="groups.draftName" placeholder="如：财务组" maxlength="64" /></el-form-item>
+                    <!-- el-input 等自定义元素必须显式闭合：in-DOM 模板里自闭合不合法 -->
+                    <el-form-item label="名称"><el-input v-model="groups.draftName" placeholder="如：财务组" maxlength="64"></el-input></el-form-item>
                 </el-form>
                 <template #footer>
                     <el-button @click="groups.createVisible = false">取消</el-button>
@@ -451,9 +454,12 @@
 
             <el-dialog v-model="groups.membersVisible" :title="'成员管理：' + (groups.current && groups.current.name || '')" width="640px">
                 <!-- 候选人来自 candidate-users，已排除 viewer（P3：viewer 进不了审批接口） -->
+                <!-- el-transfer 的默认插槽会逐个渲染「每一个选项」，因此这里必须写成**无内容**的显式闭合标签。
+                     自闭合写法在 in-DOM 模板里等于开标签，会把下面的提示 div 吞成插槽内容，
+                     导致每个成员条目都显示成那句「清空成员会被后端拒绝…」提示。 -->
                 <el-transfer v-model="groups.memberIds" :data="groups.candidates"
                              :titles="['可选', '组内成员']"
-                             :props="{ key: 'userId', label: 'label' }" />
+                             :props="{ key: 'userId', label: 'label' }"></el-transfer>
                 <div class="muted" style="margin-top: 8px;">清空成员会被后端拒绝（至少保留 1 人），否则该分组在途审批单将永久无人可批。</div>
                 <template #footer>
                     <el-button @click="groups.membersVisible = false">取消</el-button>
