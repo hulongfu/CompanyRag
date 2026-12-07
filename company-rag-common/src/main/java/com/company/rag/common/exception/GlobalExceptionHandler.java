@@ -4,6 +4,7 @@ import com.company.rag.common.model.R;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.validation.FieldError;
@@ -66,6 +67,20 @@ public class GlobalExceptionHandler {
     public R<Void> handleIllegalArgumentException(IllegalArgumentException e, HttpServletRequest request) {
         log.warn("非法参数：path={} | msg={}", request.getRequestURI(), e.getMessage());
         return R.fail(400, e.getMessage());
+    }
+
+    /**
+     * 请求体不可解析 / 与声明类型不符（400）。
+     *
+     * <p>典型场景：接口声明 {@code @RequestBody Map}，客户端却发来数组或字符串。
+     * Jackson 抛的是 HttpMessageNotReadableException（IOException 子类），
+     * 若不单列会被下面的 RuntimeException 兜底分支转成 500 —— 客户端错误被记成服务端故障。</p>
+     */
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public R<Void> handleUnreadableBody(HttpMessageNotReadableException e, HttpServletRequest request) {
+        log.warn("请求体不可解析：path={} | msg={}", request.getRequestURI(), e.getMessage());
+        return R.fail(400, "请求体不是合法 JSON 或与接口声明的字段类型不符");
     }
 
     /**

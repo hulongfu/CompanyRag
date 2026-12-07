@@ -4,6 +4,8 @@ import com.company.rag.common.model.R;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.MethodParameter;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.mock.http.MockHttpInputMessage;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.util.ReflectionUtils;
 import org.springframework.web.bind.MissingRequestHeaderException;
@@ -53,6 +55,19 @@ class GlobalExceptionHandlerTest {
 
         assertThat(r.getCode()).isEqualTo(404);
         assertThat(r.getMsg()).contains("/api/rag/sessions");
+    }
+
+    @Test
+    void unreadableBodyShouldStay400Not500() {
+        // import-canvas 声明 @RequestBody Map，客户端发数组/字符串时 Jackson 抛此异常；
+        // 不单列就会落到 RuntimeException 兜底变成 500，把客户端错误记成服务端故障。
+        HttpMessageNotReadableException ex = new HttpMessageNotReadableException(
+                "Cannot deserialize value of type java.util.LinkedHashMap from Array",
+                new MockHttpInputMessage(new byte[0]));
+        R<Void> r = handler.handleUnreadableBody(ex, request);
+
+        assertThat(r.getCode()).isEqualTo(400);
+        assertThat(r.getMsg()).contains("请求体");
     }
 
     @Test

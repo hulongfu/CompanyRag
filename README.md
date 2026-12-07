@@ -217,13 +217,15 @@
   - `POST /api/approvals/{id}/approve`、`POST /api/approvals/{id}/reject?reason=`
   - `POST /api/approvals/{id}/resume-retry?decision=`：**resume 失败重试**。`decision` 默认 `false` 是 fail-closed——宁可让审批人多点一次「通过」，也绝不因重试把拒绝翻成通过
   - `GET /api/approvals/history`：**仅 ADMIN**（比类级更严，防 USER 看到全租户审批记录与拒绝理由）
-  - `GET|POST /api/workflow/definitions`、`GET|PUT|DELETE /api/workflow/definitions/{graphId}`、`POST .../{graphId}/toggle`：均为 `@PreAuthorize("isAuthenticated()")`，即**任何已登录用户**可维护本租户定义（详见下方遗留风险 #6）
+  - `GET /api/workflow/definitions`、`GET /api/workflow/definitions/{graphId}`（list/detail）：`@PreAuthorize("isAuthenticated()")`，普通审批人可读流程名（`approval-center.html` 依赖，收紧会退化成 graphId）；返回体按角色裁剪：ADMIN 拿完整实体，非 ADMIN 仅 `graphId/name/description/status`，不暴露 `specJson`/`inputSchema`
+  - `POST /api/workflow/definitions`、`PUT|DELETE /api/workflow/definitions/{graphId}`、`POST .../{graphId}/toggle`、`POST .../import-canvas`：均为 `@PreAuthorize("hasRole('ADMIN')")`，定义写入是管理动作；页面 `/workflow-definitions` **不设方法级鉴权**——顶级导航带不出 Authorization header，加了会让管理员自己拿到 403 JSON，改由页面挂载时按 `localStorage.role` 拦截 + 上述写 API 硬门禁承担
 - **与 Agent 工具审批门的区别（两套独立机制，刻意不合并）**：工具审批走 `tool_approval_request` 表 +「工具审批」Tab（Agent 高危工具执行前人工门，`AgentTool.requiresApproval()`）；通用工作流走 workflow 两表（围绕 `rag_document.publish_status` 状态机、以及 DSL 里的 `interrupt` 人工门）。均按 `X-Tenant-Id` 隔离，页面在 `approval-center.html` 分三个 Tab。
 - **⚠️ 同一张 `workflow_approval_task` 表承载两类业务单**：靠 `document_id` 是否为空区分——非空是「文档发布审批」，为空是「通用流程审批」（DSL `interrupt` 人工门产生的单没有文档）。前端据此把 `GET /api/approvals` 的一次返回分流到两个 Tab，接口本身**不区分**、也没有过滤参数。
 - **实现路径**：Superpowers 工作流，代码见 `company-rag-workflow/.../`（`engine/`：`WorkflowGraphRegistry`·`TenantAwareDataSource`·`TenantAwarePostgresSaver`·`WorkflowStateSerializer`；`service/`：`WorkflowInstanceService`·`WorkflowApprovalService`；`job/WorkflowReconcileJob`）。
 
 ### 🧩 租户可选工作流（Agent 自主选流程，一期）
-- **能力**：管理员在 `/workflow-definitions` 页维护租户级 JSON DSL 工作流（start/llm/knowledge/http/condition/template/set_var/interrupt/end 节点）；启用后每个租户的 Agent 自动把本租户启用中的定义暴露为工具，由 LLM 自主决定是否调用。⚠️ 定义接口实际只要求「已登录」（见遗留风险 #6），工具按 `X-Tenant-Id` 动态装配、绝不跨租户泄漏。
+- **能力**：管理员在 `/workflow-definitions` 页维护租户级 JSON DSL 工作流（start/llm/knowledge/http/condition/template/set_var/interrupt/end 节点）；启用后每个租户的 Agent 自动把本租户启用中的定义暴露为工具，由 LLM 自主决定是否调用。定义**写接口仅 ADMIN**，页面由前端 role 检查挡普通用户（后端页面路由必须 permitAll——`window.location.href` 带不出 JWT header，加方法级 ADMIN 校验会让管理员本人 403）；读接口保持登录可读（审批中心展示流程名）且对非 ADMIN 裁剪 `specJson`/`inputSchema`；工具按 `X-Tenant-Id` 动态装配、绝不跨租户泄漏。
+- **外部画布 JSON 导入**：管理员在定义页用 `POST /api/workflow/definitions/import-canvas` 把外部画布导出的 CanvasGraph JSON **纯转换**为 specJson（不落库），返回 `specJson` + `warnings` + `suggestedInputSchema`，三者都要人工复核。未知字段宽容（与源系统 `@JsonIgnoreProperties(ignoreUnknown=true)` 对齐），但 `canvasJson` 限 1,048,576 字符；classifier（模型分类）无等价节点，降级为 template 占位并强警告「必须人工改写为 condition」，审批角色的 `approverGroup` 产出空占位需填本租户真实分组 ID。⚠️ **建议 inputSchema 是运行期可达的前提**：CompanyRag 无 `currentInput` 内置键。转换器扫描**转换后 config 里运行期真正取值的 `{{input.X}}` 引用**（`{{currentInput.X}}` 重写、start 字段未声明 params、input 节点 outputKey、end 裸 `outputVariable` 四种形态），按各节点 handler 的渲染键白名单收窄——`start.params`、`textprocess.inputTemplate`、`merge.sources` 等仅供人工迁移的字段不补成必填；连同 start.params 汇总成建议 schema 并全部声明为必填——若删掉其中任何被引用字段，validator 看不出问题但运行期恒取空串；点分引用 `{{input.a.b}}` 的 head 声明为 `object`（运行期要求它是 Map/List）、warnings 保留完整路径，已声明为 string 的 start 入参会自动升级并告警；只扫 config 不扫 label（避免文案假阳性）、required 去重；占位符字符集与运行期解析器同源，形态像引用但不会解析的串（含 `$`/中文/未闭合）只告警不补 schema。`headersTemplate` 按行解析成 Map（`HttpNodeHandler` 只认 Map，空白视为无请求头），`topK` 数字串归一为数值。
 - **两道人工门（防不同的事，都会触发）**：① 工具审批门——`WorkflowTool.requiresApproval()=true`，拦「LLM 自主选了流程」这一步（需 `AGENT_APPROVAL_ENABLED=true`）；② 图内 `interrupt` 节点——拦流程中段，产生的审批单落 `workflow_approval_task` 且 `document_id` 为空，在审批中心「流程审批」Tab 处理。
 - **⚠️ 中断语义（一期取舍，S7）**：Agent 调工作流遇到图内 interrupt **不阻塞等待**，立即返回说明文本（含「等待审批」与实例 ID），审批通过后结果经 `WorkflowCompletedEvent` **自动回写发起人会话**——不是界面卡住，也不需要再问一次 Agent。
 - **condition 沙箱红线（fail-closed）**：DSL condition 表达式的 `T(...)`/`new`/`@bean` 属沙箱拒绝，命中即**终止实例（FAILED）并记 error 日志**，不静默走 else 分支——防止恶意 DSL 用求值异常探测沙箱；普通求值失败（如变量缺失）仍按 false 继续。
@@ -263,6 +265,8 @@
 
 #### ⚠️ 工作流遗留风险（已知、未修）
 
+> **已闭合**：原 #6「工作流定义接口只要求已登录」已修复——写端点（create/update/toggle/delete/import-canvas）均为 `hasRole('ADMIN')`；list/detail 保持 `isAuthenticated()` 供审批中心展示流程名，但按角色裁剪返回体（非 ADMIN 不见 DSL 与工具入参 Schema）；页面路由 `/workflow-definitions` 必须 permitAll（顶级导航带不出 Authorization header，加方法级 ADMIN 校验会让管理员本人拿到 403 JSON），改由页面挂载时按 `localStorage.role` 拦截，管理后台与首页按钮也仅 admin 可见（体验层，不替代服务端鉴权）。契约见 `.gientech/harness/api-contracts.md`「工作流定义」章节。
+
 | # | 风险 | 现状与影响 |
 |---|------|-----------|
 | 1 | **审批角色与账号体系脱节**（最需处理） | 流程定义里 `interrupt` 节点的 `approverRole` 是自由字符串（如 `finance_manager`、`manager`），而账号 `authorities` 只有 `ROLE_admin/user/viewer`。`WorkflowApprovalService` 的角色校验是 fail-closed：`当前角色 != task.approverRole && 当前角色 != ADMIN` → 403。结果**只有 admin 能审批所有流程单**，非 admin 即使被定义为审批人也过不了；反之 admin 又能越过角色限制批别人的单。修法二选一：把工作流定义的 `approverRole` 改成已有账号角色，或补建对应角色/账号并打通 `authorities`。 |
@@ -270,7 +274,6 @@
 | 3 | `GET /api/approvals` 无类型过滤 | 返回裸数组、无分页、无 `documentId` 过滤参数，两类业务单混在一起由前端分流。单量增长后前端要拉全量待办；如需按类型查询得改接口。 |
 | 4 | 流程单超时参数复用 `publish.approval.timeout-hours` | 语义上属文档发布审批，却同时兜底通用流程单；改这个值会同时影响两类业务，目前没有独立开关。 |
 | 5 | `resume-retry` 的 `decision` 默认 `false` | 刻意 fail-closed（宁可让审批人多点一次「通过」，也不因重试把拒绝翻成通过）。前端已按此语义传参，改动时不要顺手改成 `true`。 |
-| 6 | **工作流定义接口只要求「已登录」** | `WorkflowDefinitionController` 全部端点是 `@PreAuthorize("isAuthenticated()")`，`WorkflowDefinitionService` 内也无角色判断。即 viewer 这类只读账号也能**增删改本租户的 DSL**，而 DSL 里可写 `http`/`llm` 节点、能驱动 Agent 行为，属越权面。当前仅靠 `http-allowed-hosts` 白名单和 condition 沙箱兜底。页面 `/workflow-definitions` 在 `SecurityConfig` 里是 `permitAll`（框架不含数据），鉴权全在 API 层，所以拦不住已登录的低权账号。建议收紧为 `hasRole('ADMIN')`。 |
 
 ### 🛂 工具审批门（Agent 高危工具人工确认）
 - **能力**：Agent 强制调用某些高危工具前，落一条 PENDING 审批单并同步阻塞等待，人工 approve 才继续执行、deny 则返回拒绝文案给 LLM
@@ -426,7 +429,7 @@ java -jar company-rag-bootstrap/target/company-rag-bootstrap-1.0.0-SNAPSHOT.jar
 | http://localhost:8080/admin | 管理后台占位页（需 admin 权限，**当前为静态壳**，见下方说明） |
 | http://localhost:8080/audit-log.html | 审计日志查询（需 admin 权限） |
 | http://localhost:8080/mcp-status | MCP 服务器连接状态（需 admin 权限） |
-| http://localhost:8080/workflow-definitions | 工作流定义（租户级 JSON DSL 维护，**无首页入口，需直达 URL**） |
+| http://localhost:8080/workflow-definitions | 工作流定义（租户级 JSON DSL 维护；管理后台 `admin.html` 有入口，仅 admin 可见） |
 | http://localhost:9090 | Prometheus |
 | http://localhost:3000 | Grafana (admin/admin) |
 

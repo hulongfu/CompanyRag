@@ -185,6 +185,41 @@
 - **说明**：本租户可选用户，**已排除 viewer**
 - **响应**：`R<List<{ userId, username, displayName, role }>>`
 
+## 工作流定义
+
+定义管理页 `/workflow-definitions` 路由为 permitAll，管理员门禁由页面挂载时的 `localStorage.role` 检查实现。**不可给该页面路由加 `@PreAuthorize("hasRole('ADMIN')")`**：JWT 只从 `Authorization` header 提取（`JwtAuthenticationFilter.extractToken`），而 `index.html` 的 `goWorkflowDefinitions()` 用 `window.location.href` 顶级导航带不出 header，方法级拦截会让管理员本人收到 403 JSON。真正的数据权限在 API 层。API 鉴权分层：**写端点 ADMIN-only，读端点保持 `isAuthenticated()`** —— `approval-center.html` 用 `list` 给普通审批人展示流程名称，收紧会退化成 graphId。读端点按角色裁剪返回体：ADMIN 拿完整实体（含 `specJson`/`inputSchema`，供定义页编辑），非 ADMIN 只拿 `graphId/name/description/status`；无认证上下文按非 ADMIN 处理。
+
+### GET /api/workflow/definitions
+- **说明**：分页列表；**登录用户可读**（审批中心展示流程名依赖本端点）。非 ADMIN 的 `records[]` 仅含 `graphId/name/description/status`，`total/size/current` 不变
+- **参数**：`page`、`size`（service 把 size 归一到 1–100；前端需按 total 分页才能拿到全部流程名）
+
+### GET /api/workflow/definitions/{graphId}
+- **说明**：详情；登录用户可读。非 ADMIN 返回字段同上，不含 `specJson`/`inputSchema`/主键/租户 id
+
+### POST /api/workflow/definitions
+- **说明**：新建定义；**仅 ADMIN**。`spec_json` 保存期经 `GraphSpecValidator` + `validateApproverGroupsExist` 校验
+
+### PUT /api/workflow/definitions/{graphId}
+- **说明**：更新；**仅 ADMIN**。graphId 不可变（以路径为准，body 内忽略）
+
+### POST /api/workflow/definitions/{graphId}/toggle
+- **说明**：启停翻转；**仅 ADMIN**
+
+### DELETE /api/workflow/definitions/{graphId}
+- **说明**：删除；**仅 ADMIN**
+
+### POST /api/workflow/definitions/import-canvas
+- **说明**：外部画布 JSON → specJson **纯转换预览，不落库**；**仅 ADMIN**。管理员在外部工程画好图后，把导出的 CanvasGraph JSON 放入请求体 `canvasJson`
+- **请求体**：`{ "canvasJson": "<外部画布导出的 JSON 文本>" }`；按字符数限 **1,048,576**。注意边界：`@RequestBody Map` 绑定先于方法体，该检查只挡转换器开销，**不限制请求体解析内存**（application.yml 的 multipart 上限只管 multipart）；传输层限流需另配容器/网关
+- **响应**：`R<{ specJson: string, warnings: string[], suggestedInputSchema: string }>`。`warnings` 必须人工复核；`suggestedInputSchema` 是供定义页表单带入的建议值（见下），仍需管理员核对
+- **自动转换**：14 类外部节点映射（rag→knowledge / human→interrupt / setvariable→setvar / input、output、merge、textprocess→template）；**classifier（模型分类）无等价节点，降级为 template 占位 + 强警告「必须人工改写为 condition」，不产出 conditions**；仅 `condition` 类型节点的 `condition:key`→`case_i`（按 branches 顺序）+ normal→`else`，非 condition 源的 `condition:` 边（审批门 approved/rejected、classifier 类别）降级为普通边并警告改写为 interrupt 后接 condition + `{{approved}}`；rules[] 尽力映射 SpEL（eq/neq/gt/gte/lt/lte/contains/notContains/startsWith/endsWith/isEmpty/isNotEmpty），logic=or 用 `||`，语义不保证等价（不改则恒走 else）；**变量引用重写**：外部 `{{currentInput}}`→`{{input.currentInput}}`、start `{{id.param}}`→`{{input.param}}`、setvar `{{id.var}}`→`{{var}}`、其他 `{{id.field}}`→`{{id_output}}`
+- **http 头**：外部 `headersTemplate` 是「每行 Key: Value」字符串，按行解析成 Map（非法行登记警告并跳过）——`HttpNodeHandler` 只认 Map，原样透传 String 会被静默忽略；已是 Map 则原样保留；空白字符串视为合法「无请求头」，静默返回空 Map 不告警。`topK` 数字字符串归一为 Integer，避免运行期回落默认 5
+- **建议 inputSchema**：CompanyRag 运行期只认调用方按 inputSchema 传入的 params（`WorkflowTool` 把 params 整体挂 `input` 键），**无 `currentInput` 内置键**。转换器扫描**转换后 config 里运行期真正会取值的 `{{input.X}}` 引用**（含 `{{currentInput.X}}` 重写、start 字段未声明 params、input 节点 outputKey、end 裸 `outputVariable:"input.X"` 四种形态；取 `X` 的 head），连同所有 start.params 汇总成建议 schema，把每个被引用键声明为必填并登记强警告。**点分引用 `{{input.a.b}}` 的 head 声明为 `object`（运行期 `resolveValue` 要求该键是 Map/List），warnings 保留完整路径；若 start.params 已把该键声明为 string 则自动升级并告警。****扫描范围按 `NodeSpecHandler` 的渲染键白名单收窄**（如 template 只读 `config.template`、condition 只读 `conditions[].expression`、interrupt/start 不读 config）；`start.params`、`textprocess.ops/inputTemplate`、`merge.sources/outputField`、`classifier.sourceCategories`、`human.approvalTitle` 等仅供人工迁移、运行期不读，其中的占位符不再补成必填入参。只扫 config 不扫 label，避免展示文案造成假阳性；required 去重；占位符字符集与 `VariableResolver.PLACEHOLDER` 同源（字母/数字/下划线/点/中划线，须闭合 `}}`），形态像引用但运行期不解析的串（含 `$`/中文/未闭合）只登记警告不补 schema。否则 validator 只看 head=input 会 0-error 放行、运行期恒空串或原样输出字面量。导入弹窗把该值带入表单，管理员仍需按实际入参核对
+- **未知字段宽容**：镜像 DTO 三层均 `@JsonIgnoreProperties(ignoreUnknown = true)`，与源系统 `CanvasGraphDTO/WorkflowNode/WorkflowEdge` 契约一致；layout / selected / markerEnd / targetHandle 等多余字段不会让整次导入 400
+- **执行件可用性**：end 的 `outputVariable` 从 `{{...}}` 提取时，`input.*` 保留完整点分路径（`VariableResolver` 支持 Map 点分取值），`*_output.field` 取 head（节点输出是 String）；merge/textprocess/classifier 降级为 template 时写入显式 `[需人工改写]` 占位文本，避免 `_output` 恒空串而 validator 0 error 的静默错
+- **必须人工处理**：外部 `approvalRoles` 是业务角色且自报语义，CompanyRag 不认 → 产出 `approverGroup: ""` 占位，导入后必须填本租户真实分组 id（保存期先由 `GraphSpecValidator` 规则 3 拒绝空占位，再由 `validateApproverGroupsExist` 校验 id 存在性）；字段粒度丢失、error 边、外部专属类型等均进 warnings
+- **异常**：`canvasJson` 缺失/非字符串 ⇒ 400；超过 1,048,576 字符 ⇒ 400；JSON 解析失败 ⇒ 400；请求体根节点非 object（数组/字符串等，`HttpMessageNotReadableException`）⇒ 400，不再落 500 兜底
+
 ## Agent
 
 ### POST /api/agent/chat

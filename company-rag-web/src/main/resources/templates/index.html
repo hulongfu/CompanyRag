@@ -129,7 +129,7 @@
             <button class="hdr-btn" v-if="role === 'admin'" :class="{ active: currentTab === 'user' }" @click="currentTab = 'user'">🛠 管理</button>
             <button class="hdr-btn" v-if="role === 'admin'" @click="goAuditLog">📋 日志</button>
             <button class="hdr-btn" @click="goApprovalCenter">🛂 审批中心</button>
-            <button class="hdr-btn" @click="goWorkflowDefinitions" title="工作流定义管理">🧩 工作流</button>
+            <button class="hdr-btn" v-if="role === 'admin'" @click="goWorkflowDefinitions" title="工作流定义管理">🧩 工作流</button>
             <button class="hdr-btn" v-if="role === 'admin'" @click="goMcpStatus" title="MCP 服务器状态">🌐</button>
             <button class="hdr-btn" @click="goEval">📊 评估</button>
             <button class="hdr-btn" v-if="role !== 'viewer'" @click="showUpload = true">📤 上传文件</button>

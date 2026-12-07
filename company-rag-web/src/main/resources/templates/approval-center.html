@@ -41,7 +41,7 @@
         <div style="margin-bottom: 10px;">
             <el-select v-model="groupFilter" size="small" clearable placeholder="全部审批分组"
                        style="width: 200px;" @change="loadDocPending">
-                <el-option v-for="g in groupOptions" :key="g.id" :label="g.name" :value="g.id" />
+                <el-option v-for="g in groupOptions" :key="g.id" :label="g.name" :value="g.id"></el-option>
             </el-select>
         </div>
         <el-tabs v-model="activeTab" @tab-change="onTabChange">
@@ -655,11 +655,31 @@ createApp({
             const need = Object.values(instGraph.value).filter(g => g && defNames.value[g] == null);
             if (!need.length) return;
             try {
-                const res = await AuthClient.apiFetch('/api/workflow/definitions?page=1&size=200', { headers: authHeaders() });
-                const json = await res.json();
-                const records = json && json.data && Array.isArray(json.data.records) ? json.data.records : [];
+                // service 的 MAX_PAGE_SIZE=100 会把 size=200 静默归一成 100：
+                // 定义超过 100 条时流程名会退化成 graphId，与"给审批人可读名称"的初衷矛盾。
+                // 按 total 逐页拉全量；50 页（5000 条）上限防止异常 total 造成失控循环。
+                const size = 100;
                 const m = {};
-                for (const d of records) m[d.graphId] = d.name || d.graphId;
+                let page = 1, pages = 1;
+                do {
+                    const res = await AuthClient.apiFetch('/api/workflow/definitions?page=' + page + '&size=' + size, { headers: authHeaders() });
+                    const json = await res.json();
+                    // 逐页拉全量时若某页失败（401/403/限流），不能把该页当成 total=0 提前收尾，
+                    // 否则后面的流程名静默退化成 graphId —— 正是本函数要修的现象。
+                    if (!json || json.code !== 200) {
+                        console.error('加载流程定义名称失败：第 ' + page + ' 页返回 ' + (json ? json.code : '无响应'));
+                        break;
+                    }
+                    const data = json.data || {};
+                    const records = Array.isArray(data.records) ? data.records : [];
+                    for (const d of records) m[d.graphId] = d.name || d.graphId;
+                    const total = Number(data.total || 0);
+                    pages = Math.max(1, Math.ceil(total / size));
+                    page++;
+                } while (page <= pages && page <= 50);
+                if (pages > 50) {
+                    console.warn('流程定义超过 ' + (size * 50) + ' 条，仅加载前 50 页名称');
+                }
                 defNames.value = m;
             } catch (e) { console.error('加载流程定义名称失败', e); }
         }

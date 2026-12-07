@@ -22,7 +22,10 @@
     <header class="app-header">
         <h1>⚙️ CompanyRag 管理后台</h1>
         <div>
-            <button class="hdr-btn" @click="goWorkflow">🧩 工作流定义</button>
+            <!-- 页面路由 /workflow-definitions 必须 permitAll（顶级导航带不出 JWT header），
+                 页面挂载时按 localStorage.role 自行拦截并跳回首页；这里隐藏按钮只是避免普通用户
+                 扑空一次。权限边界以写 API 的 @PreAuthorize("hasRole('ADMIN')") 为准，v-if 不作安全控制。 -->
+            <button class="hdr-btn" v-if="role === 'admin'" @click="goWorkflow">🧩 工作流定义</button>
             <button class="hdr-btn" @click="goEval">📊 回答评估</button>
             <button class="hdr-btn" @click="goHome">← 返回首页</button>
         </div>
@@ -46,6 +49,8 @@ createApp({
         // 全部来自真实接口，加载中显示「—」而不是演示数字：写死的统计会被当成线上实况。
         // 「查询次数」当前没有对应接口（/api/eval/stats 是评估统计，口径不同），故不展示。
         const stats = ref({ documents: '—', chunks: '—', tenants: '—' });
+        // 与 index.html 同源：仅用于隐藏工作流定义入口，不构成鉴权（服务端 ADMIN-only 才是边界）
+        const role = ref(localStorage.getItem('role') || 'user');
         function authHeaders(extra) {
             const h = { 'X-Tenant-Id': localStorage.getItem('currentTenantId') || '1', ...(extra || {}) };
             const token = localStorage.getItem('token');
@@ -81,7 +86,7 @@ createApp({
         function goHome() { window.location.href = '/'; }
         function goEval() { window.location.href = '/eval'; }
         function goWorkflow() { window.location.href = '/workflow-definitions'; }
-        return { stats, goHome, goEval, goWorkflow };
+        return { stats, role, goHome, goEval, goWorkflow };
     }
 }).use(ElementPlus).mount('#app');
 </script>

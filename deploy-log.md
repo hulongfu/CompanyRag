@@ -2104,4 +2104,32 @@ Agent 可选工作流第一期（设计 `docs/superpowers/specs/2026-10-27-agent
   - 补记提交（本条所在提交 553756e）推送结果，同时**更正上文 origin 欠账登记**：`git push origin main` 实跑 **exit=0**，回显 `50484b3..553756e  main -> main`，说明修复提交 50484b3 此前已到达 origin（上文 `origin=128` 是首次推送那一次的实测结果，网络恢复后由本次补记推送一并覆盖，#51 不存在 origin 欠账，#49 遗留的 origin 状态亦已随 `50484b3` 到达而清偿）；`git push gitee main` 实跑 exit=0，回显 `50484b3..553756e`，两次推送均触发 pre-push 门禁实跑并通过、未使用 `--no-verify`。推送后 `git ls-remote gitee refs/heads/main` 与 `git ls-remote origin refs/heads/main` 均实测 `553756ee7762640037bcefa02e1fde627207b997`，与本地 HEAD 逐字一致，`git log origin/main..HEAD` 与 `git log gitee/main..HEAD` 均为空，**gitee 与 github 两侧同时闭环、无悬挂、无落后**。
   - 上述「两侧闭环」仅对补记提交 553756e 成立；本更正所在提交 746e596 的推送结果另行登记：`git push gitee main` 实跑 exit=0，回显 `553756e..746e596  main -> main`，pre-push 门禁实跑通过、未使用 `--no-verify`；`git push origin main` 实跑**失败**（`Failed to connect to github.com port 443 after 21207 ms`，网络故障，非代码问题），github 侧登记为落后 1 个提交（746e596），待网络恢复后单独推送即可，不改动任何代码。
 
+### 待提交登记 #52（审阅整改，未提交）
+
+- record_no:              52（预登记）
+- task_id:                canvas-json-import-review-fix
+- task_name:              外部画布 JSON 导入链路（S1–S5 / W1–W5）+ 二次审阅整改（静默错、读端点裁剪、异常归一化）+ 三次运行期整改（currentInput 假映射、http 头丢失、topK 归一）+ 四次整改（建议 schema 扫描所有 input.X 引用、required 去重、空 headers 静默）+ 五次整改（建议 schema 按运行期渲染键白名单收窄、占位符正则与 VariableResolver 同源、畸形引用告警不补字段）+ 六次整改（本地运行点击工作流 403：移除页面级 @PreAuthorize，改前端 role 门禁 + API 硬门禁）+ 七次整改（审核复核：点分引用 schema 头类型/完整路径、过时文档注释、guardAdmin 守卫、审批中心分页异常路径）
+- commit_hash:            见本条提交（随后 docs 提交补记 hash）
+- branch:                 main
+- remote:                 待推送 gitee/main 与 origin/main
+- changed_files:
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/dsl/imports/CanvasGraphDto.java（新增，S1：三层 @JsonIgnoreProperties(ignoreUnknown=true)，与源系统契约对齐）
+  - company-rag-workflow/src/main/java/com/company/rag/workflow/dsl/imports/CanvasGraphImporter.java（新增：classifier 降级 template + 强警告；conditionSources 只认 condition；renderRules 映射 SpEL + logic=or；二次整改——outputVariable 保留 input 点分路径、merge/textprocess 写显式占位 template、elseCount 按源分组、human 警告文案对齐、branchKey 缺 key 跳过、删除 4 个死分支并修正 9+5 口径；三次整改——Result 增 suggestedInputSchema、currentInput 补必填声明+强警告、headersTemplate 按行解析 Map、topK 数字串归一；四次整改——buildSuggestedInputSchema 改为扫描转换后 config 的所有 {{input.X}}（含 head、end 裸 outputVariable、currentInput 后缀、start 字段、input.outputKey 四种形态），只扫 config 不扫 label、required 用 Set 去重、空 headersTemplate 静默返回空 Map；五次整改——新增 RENDERED_KEYS 按 NodeSpec.type 枚举运行期真正经 VariableResolver 的 config 键（template 只 template、condition 只 conditions[].expression、end 裸 outputVariable 特例、start/interrupt 空集），迁移辅助字段不再补进建议 schema；INPUT_PATH 正则与 VariableResolver.PLACEHOLDER 同源并校验闭合，INPUT_LIKE 捕获含 $/中文/未闭合的畸形引用只告警不补字段；七次整改——referenced 改为 head→完整路径 Map，点分引用 {{input.a.b}} 的 head 声明为 object 并保留完整路径告警，start.params 已声明 string 时自动升级并告警，类/方法 javadoc 同步白名单口径）
+  - company-rag-workflow/src/test/java/com/company/rag/workflow/dsl/imports/CanvasGraphImporterTest.java（新增：S1 宽容字段、classifier 降级、审批门边、SpEL 映射、outputVariable 两类路径、else 按源、缺 key、convert×validator 参数化 6 例；四次整改——4 种 input 引用形态参数化回归、label 假阳性/required 去重、空 headers 静默；五次整改——新增 6 例：textprocess.inputTemplate / merge.sources / start.params.description 三类迁移字段不补、llm.userPrompt 与 condition.expression 真引用仍补、畸形 {{input.a$b}} 告警不补；七次整改——新增 2 例：点分引用 head=object 且警告保留完整路径、start.params 的 string 被点分引用时升级为 object）
+  - company-rag-web/src/main/java/com/company/rag/web/controller/WorkflowDefinitionController.java（W5：canvasJson 1,048,576 字符 fail-fast + 注释边界澄清；二次整改——list/detail 对非 ADMIN 裁剪 specJson/inputSchema；三次整改——import-canvas 返回体增 suggestedInputSchema）
+  - company-rag-web/src/test/java/com/company/rag/web/controller/WorkflowDefinitionControllerTest.java（新增控制器单测：超限守卫、写端点 ADMIN 守卫、非 ADMIN 读端点裁剪；六次整改——definitionPage 断言从「必须有 @PreAuthorize」反转为「必须没有」，防页面级门禁复辟）
+  - company-rag-common/src/main/java/com/company/rag/common/exception/GlobalExceptionHandler.java（二次整改：HttpMessageNotReadableException → 400，非 object body 不再落 500）
+  - company-rag-common/src/test/java/com/company/rag/common/exception/GlobalExceptionHandlerTest.java（新增请求体不可解析 400 用例）
+  - company-rag-web/src/main/resources/templates/workflow-definitions.html（新增导入弹窗；S2：openCreate/openEdit 清 importWarnings；三次整改——doImport 用 suggestedInputSchema 带入表单，不再硬编码空 schema；六次整改——新增 guardAdmin()，onMounted 按 localStorage.role 拦截非 admin 并 replace 回 /index；七次整改——doImport 注释同步为渲染键白名单口径）
+  - company-rag-web/src/main/resources/templates/admin.html（W3：工作流按钮 v-if="role === 'admin'" + role 同源；七次整改——注释同步：页面路由 permitAll、前端 role 拦截才是现行口径）
+  - company-rag-web/src/main/resources/templates/approval-center.html（恢复分组筛选与 el-option 显式闭合；二次整改：loadDefNames 按 total 分页拉全量，不再 size=200 被 100 上限截断；七次整改——逐页检查 json.code，某页失败即停止并保留已取数据，超 50 页登记 warn）
+  - company-rag-web/src/main/resources/templates/index.html（恢复分组管理卡片/弹窗/JS）
+  - company-rag-web/src/main/java/com/company/rag/web/controller/PageController.java（定义页 ADMIN-only；六次整改——移除该路由的 @PreAuthorize 与 import：JWT 只从 Authorization header 提取，window.location.href 顶级导航带不出，admin 点击入口必得 403 JSON）
+  - frontend-tests/test/in-dom-template-guard.test.js（守卫扩展到 templates/*.html；新增 admin.html 入口门禁守卫；七次整改——注释同步 permitAll 口径、用例名去掉「吃 403 错误页」、新增定义页 guardAdmin 必须在 onMounted 先于 load 的守卫）
+  - README.md（W1：鉴权描述同步、移除遗留风险 #6、补外部画布导入说明；七次整改——修正 :268「页面均 hasRole('ADMIN')」错误结论为 permitAll + 前端 role 门禁，建议 schema 补点分引用 object 口径）
+  - .gientech/harness/api-contracts.md（契约同步：权限分野、读端点裁剪、宽容字段、字符上限边界、classifier/分支/SpEL/占位口径、非 object body 400；七次整改——建议 schema 补点分引用 head=object 与 string 自动升级口径）
+  - deploy-log.md（本条）
+- verification:           后端聚焦测试（common 5 + workflow 66 + web 18 + bootstrap 6 = 95；含转换器 37、控制器 18、校验器 20、条件节点 9、页面白名单 6）、前端全量 95/95、`git diff --check` RC=0，均实跑通过；运行期闭环探针 D:/tmp/ReviewProbe5.java 实测建议 schema 含 currentInput 必填、按 schema 传参后 resolveText 取到真实值、headers 解析为 Map、topK=8；D:/tmp/ReviewProbe9.java 实测真实样例建议 schema 同时含 userName/question/currentInput 三个必填键、三者 resolveText 均取到真实值；D:/tmp/ReviewProbe12.java 实测五次整改后 textprocess/merge/start.params.description 迁移字段不再污染建议 schema、{{input.a$b}} 只告警不补字段，且 end 裸 outputVariable 真引用仍补；D:/tmp/ReviewProbe13.java 实测七次整改前 {{input.user.name}} 被声明为 string 且警告截断为 {{input.user}}、按 schema 传字符串运行期取空串，整改后 head=object 且警告保留完整路径；未跑全仓 mvn test、未跑 -Pintegration-test、未跑任何 *IT.java（沿用前序条目纪律）
+- status:                 七次整改完成、窄范围测试全绿；用户已授权提交与推送，commit_hash 与两侧推送结果由随后 docs 提交补记并闭合本条。
+
 
